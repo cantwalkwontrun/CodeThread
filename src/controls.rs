@@ -1,5 +1,10 @@
+use super::*;
 impl Studio {
-    fn background_controls(ui: &mut Ui, s: &mut Scene) -> bool {
+    pub(super) fn background_controls(
+        ui: &mut Ui,
+        s: &mut Scene,
+        palettes: &mut crate::palettes::PalettePanel,
+    ) -> bool {
         use crate::{Background::*, Fit};
         title(ui, "BACKGROUND");
         let mut pick = false;
@@ -24,7 +29,7 @@ impl Studio {
         });
         if s.background != Transparent {
             ui.horizontal(|ui| {
-                ui.color_edit_button_srgb(&mut s.palette[0]);
+                palettes.swatch(ui, &mut s.palette, 0);
                 ui.label("Background colour");
             });
         } else {
@@ -43,25 +48,44 @@ impl Studio {
                     ui.selectable_value(&mut s.fit, kind, label);
                 }
             });
-            value(ui, "Opacity", &mut s.picture_opacity, 0.0..=1.);
-            ui.small("Scene saves include the original image. Switching away removes it.");
+            value_reset(
+                ui,
+                "Opacity",
+                &mut s.picture_opacity,
+                0.0..=1.,
+                ORIGINAL.picture_opacity,
+            );
+            ui.small("Scene saves include the original image and any embedded metadata. Switching away removes it.");
         }
         pick
     }
-    fn git_controls(&mut self, ui: &mut Ui) {
+    pub(super) fn git_controls(&mut self, ui: &mut Ui) {
         ui.checkbox(&mut self.opt.ignore, "Respect .gitignore files");
         let live = !self.opt.branch.is_empty() || !self.opt.range.is_empty();
+        let zip = self.source_tab == 0
+            && self.pending.is_some()
+            && self
+                .local_path
+                .as_deref()
+                .is_some_and(|p| project::extension(p) == "zip");
+        if zip {
+            ui.small("ZIPs contain a snapshot. Discard this preview to compare Git revisions.");
+            return;
+        }
+        if live && self.source_tab == 0 {
+            ui.small("Use a Git folder or clear comparison to enable ZIP import.");
+        }
         CollapsingHeader::new(if live{"Git comparison · active"}else{"Git comparison"}).id_salt("git-compare").show(ui,|ui|{
         ui.small("Choose a Git folder or remote. Leave blank for working files or the remote default branch.");
-        ui.label("Branch");
-        ui.add(TextEdit::singleline(&mut self.opt.branch).hint_text("e.g. main"));
-        ui.label("Commit range");
-        ui.add(TextEdit::singleline(&mut self.opt.range).hint_text("TO or FROM..TO, e.g. HEAD~10..HEAD"));
+        let l=ui.label("Branch");
+        ui.add(TextEdit::singleline(&mut self.opt.branch).hint_text("e.g. main")).labelled_by(l.id);
+        let l=ui.label("Commit range");
+        ui.add(TextEdit::singleline(&mut self.opt.range).hint_text("TO or FROM..TO, e.g. HEAD~10..HEAD")).labelled_by(l.id);
         ui.small("HEAD follows the selected branch. TO alone includes its full available history. FROM is excluded. Remote refs must be in the branch's recent history.");
         if ui.button("Clear comparison").clicked(){self.opt.branch.clear();self.opt.range.clear();}
     });
     }
-    fn details(ui: &mut Ui, w: &Workflow, filter: &mut String) {
+    pub(super) fn details(ui: &mut Ui, w: &Workflow, filter: &mut String) {
         let p = &w.profile;
         let local = &p.local;
         for root in &local.roots {
@@ -73,12 +97,25 @@ impl Studio {
         if !p.history_note.is_empty() {
             ui.colored_label(AMBER, &p.history_note);
         }
-        ui.label(format!(
-            "{} included · {} excluded · {} parsed",
-            local.included.len(),
-            local.excluded.len(),
-            p.parsed
-        ));
+        let included = if local.included.is_empty() {
+            w.files as usize
+        } else {
+            local.included.len()
+        };
+        if let Some(excluded) = p.excluded_entries {
+            ui.label(format!(
+                "{included} included · {excluded} excluded · {} parsed",
+                p.parsed
+            ));
+        } else {
+            ui.label(format!(
+                "{included} included · {} skipped · {} parsed",
+                w.skipped, p.parsed
+            ));
+            if p.recorded == 0 {
+                ui.small("Reimport to count exclusions in this older scene.");
+            }
+        }
         for (lang, n) in &p.languages {
             ui.label(format!("{lang}   {n}"));
         }
@@ -100,9 +137,11 @@ impl Studio {
                 });
         }
         if local.included.is_empty() && local.excluded.is_empty() {
+            ui.small("Local lists are unavailable. Reimport the source to see file paths and original labels.");
             return;
         }
-        ui.add(TextEdit::singleline(filter).hint_text("Find files or links"));
+        ui.add(TextEdit::singleline(filter).hint_text("Find files or links"))
+            .on_hover_text("Filter imported files and links");
         let q = filter.trim().to_lowercase();
         for (label, paths) in [
             ("Included files", &local.included),
@@ -131,7 +170,7 @@ impl Studio {
             for e in &p.edges{
                 if let(Some(a),Some(b))=(local.paths.get(e.from),local.paths.get(e.to)){
                     if !q.is_empty()&&!a.to_lowercase().contains(&q)&&!b.to_lowercase().contains(&q){continue}
-                    let kind=if e.imports>0{"Import path"}else if e.from==e.to{"Same file"}else{"Inferred"};
+                    let kind=if local.direct_imports.contains(&(e.from,e.to)){"Relative import"}else if e.imports>0{"Inferred import"}else if e.from==e.to{"Same file"}else{"Inferred"};
                     ui.label(format!("{kind} · {} calls\n{a} → {b}",e.calls));
                     shown+=1;if shown>=200{ui.small("Showing 200 matches. Filter to narrow the list.");break}
                 }
@@ -139,25 +178,42 @@ impl Studio {
         });
     });
     }
-    fn import_panel(&mut self, ui: &mut Ui) {
+    pub(super) fn import_panel(&mut self, ui: &mut Ui) {
         if let Some(w) = &self.pending {
             title(ui, "IMPORT PREVIEW");
-            ui.label(&w.name);
-            let mut accept = false;
-            let mut discard = false;
-            ui.horizontal(|ui| {
-                accept = ui.button("Use project").clicked();
-                discard = ui.button("Discard").clicked();
-            });
+            ui.add(Label::new(&w.name).wrap());
+            if let Some(stamp) = &self.stamp {
+                ui.small(stamp.summary());
+            }
+            if self.stamp.as_ref().is_some_and(|s| s.tab() == 0)
+                && let Some(p) = &self.local_path
+            {
+                ui.add(Label::new(p.display().to_string()).wrap());
+            }
+            if w.profile.recorded > 0 {
+                ui.label(format!(
+                    "{} retained / {} recorded events",
+                    w.profile.trace.len(),
+                    w.profile.recorded
+                ));
+            }
             let local = &w.profile.local;
             let mut rerun = false;
-            if local.folder.is_some() || local.url.is_some() {
+            let same_origin = self.stamp.as_ref().is_some_and(|s| s.matches_origin(self));
+            if same_origin
+                && (local.folder.is_some() || local.url.is_some())
+                && !(self.source_tab == 0
+                    && self
+                        .local_path
+                        .as_deref()
+                        .is_some_and(|p| project::extension(p) == "zip"))
+            {
                 ui.collapsing("Compare revisions",|ui|{
                     ComboBox::from_id_salt("branches").width(250.).selected_text(if self.opt.branch.is_empty(){"Current / default"}else{&self.opt.branch}).show_ui(ui,|ui|{
                         for b in std::iter::once(&String::new()).chain(&local.branches){
                             if ui.selectable_value(&mut self.opt.branch,b.clone(),if b.is_empty(){"Current / default"}else{b}).changed(){self.opt.range.clear();}
                         }
-                    });
+                    }).response.on_hover_text("Comparison branch");
                     let range=self.opt.range.trim();
                     let (a,b)=range.split_once("..").unwrap_or(("",if range.is_empty(){"HEAD"}else{range}));
                     let mut pair=[a.to_string(),b.to_string()];
@@ -170,7 +226,7 @@ impl Studio {
                                     let id=item.split_whitespace().next().unwrap_or("");
                                     ui.selectable_value(&mut pair[i],id.to_owned(),id).on_hover_text(item);
                                 }
-                            });
+                            }).response.on_hover_text(*label);
                         }
                     });
                     if pair[0]!=a || pair[1]!=b {
@@ -182,17 +238,37 @@ impl Studio {
                     rerun=ui.button("Reload comparison").clicked();
                 });
             }
+            let fresh = self.stamp.as_ref() == Some(&self.stamp());
+            if !fresh {
+                ui.colored_label(AMBER, "Source or settings changed. Reload before applying.");
+            }
+            let (accept, discard) = ui
+                .horizontal_wrapped(|ui| {
+                    let accept = ui.add_enabled(fresh, Button::new("Use project")).clicked();
+                    if same_origin && ui.button("Reload").clicked() {
+                        rerun = true;
+                    }
+                    (accept, ui.button("Discard").clicked())
+                })
+                .inner;
             Self::details(ui, w, &mut self.filter);
             if rerun {
-                if let Some(url) = local.url.clone() {
+                if self.source_tab == 1 {
+                    let url = self.url.trim().to_owned();
                     let opt = self.opt.clone();
                     let auth = self.auth;
-                    self.start(ui.ctx(), "Reading source", 0, move |_, c| {
+                    self.import(ui.ctx(), move |_, c| {
                         project::remote(&url, auth, &opt, || c.load(Ordering::Relaxed))
                             .map(ResultKind::Preview)
                     });
-                } else if let Some(path) = local.folder.clone() {
-                    self.scan_local(ui.ctx(), path, true);
+                } else if let Some(path) =
+                    if self.opt.range.is_empty() && self.opt.branch.is_empty() {
+                        self.local_path.clone()
+                    } else {
+                        local.folder.clone().or_else(|| self.local_path.clone())
+                    }
+                {
+                    self.scan_local(ui.ctx(), path);
                 }
                 return;
             }
@@ -205,32 +281,65 @@ impl Studio {
             }
         }
     }
-    fn connect_ui(&mut self, ui: &mut Ui) {
+    pub(super) fn copy_code(&mut self) {
+        if let Some(r) = &self.receiver {
+            let result = arboard::Clipboard::new().and_then(|mut c| {
+                #[cfg(windows)]
+                {
+                    use arboard::SetExtWindows;
+                    c.set().exclude_from_monitoring().text(r.token.clone())
+                }
+                #[cfg(not(windows))]
+                {
+                    c.set_text(r.token.clone())
+                }
+            });
+            self.note(
+                result
+                    .map(|_| "Window code copied. Paste it into your editor.".into())
+                    .map_err(|_| {
+                        "Clipboard unavailable. Select Reveal window code and copy it manually."
+                            .into()
+                    }),
+            );
+        }
+    }
+    pub(super) fn connect_ui(&mut self, ui: &mut Ui) {
         if self.receiver.is_some() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Copy window code").clicked() {
-                    ui.ctx()
-                        .copy_text(self.receiver.as_ref().unwrap().token.clone());
+                    self.copy_code();
                 }
                 if ui.button("Disconnect").clicked() {
                     self.receiver = None;
+                    self.reveal = false;
                 }
             });
-            ui.small("Local refresh enabled. Use CodeThreadConnect in Neovim or Connect to window in VS Code.");
+            ui.checkbox(&mut self.reveal, "Reveal window code");
+            if self.reveal
+                && let Some(r) = &self.receiver
+            {
+                ui.add(
+                    Label::new(RichText::new(&r.token).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
+            }
+            ui.small("Keep this code private. Use CodeThreadConnect in Neovim or Connect to window in VS Code.");
         } else if ui.button("Enable IDE refresh").clicked() {
             match crate::bridge::Receiver::enable(ui.ctx().clone()) {
                 Ok(r) => {
-                    ui.ctx().copy_text(r.token.clone());
                     self.receiver = Some(r);
-                    self.note(Ok("Window code copied. Paste it into your editor.".into()));
+                    self.copy_code();
                 }
                 Err(e) => self.note(Err(e)),
             }
         }
     }
-    fn inspector(&mut self, ctx: &Context) {
+    pub(super) fn inspector(&mut self, ctx: &Context) {
         let mut open = true;
-        Window::new("Event inspector").open(&mut open).default_pos(pos2(18.,76.)).default_height(220.).default_width(397.).vscroll(true).max_height(500.).show(ctx,|ui|{
+        Window::new("Event inspector").open(&mut open).default_pos(pos2(18.,76.)).default_height(350.).default_width(397.).vscroll(true).max_height(500.).show(ctx,|ui|{
+        if ui.button(if self.playing{"Freeze"}else{"Resume"}).clicked(){self.toggle_playback();}
         let s=&self.scene;
         let p=&s.workflow.profile;
 
@@ -238,28 +347,31 @@ impl Studio {
         let (pulses,names)=if s.mode==Mode::Evolution{(&p.commits,&p.local.commits)}else{(&p.trace,&p.local.trace)};
         ui.horizontal(|ui|{
             ui.label(format!("{}   ·   {:.3} s",s.mode.label(),self.time));
-            if ui.button(if self.playing{"Freeze"}else{"Resume"}).clicked(){self.playing = !self.playing;}
+            ui.label(match s.mode{Mode::Obsidian=>"Simulated", Mode::Architectural=>"Inferred",Mode::Execution=>"Recorded sample",Mode::Evolution=>"Git history"});
         });
         if matches!(s.mode,Mode::Execution|Mode::Evolution)&& !pulses.is_empty(){
-            let last=pulses.len()-1;self.selected_event=self.selected_event.min(last);
+            ui.strong("Selected event");let last=pulses.len()-1;self.selected_event=self.selected_event.min(last);
             let mut seek=false;
             ui.horizontal(|ui|{
                 if ui.button("Previous").clicked(){self.selected_event=self.selected_event.saturating_sub(1);seek=true;}
                 let mut index=self.selected_event+1;
-                if ui.add(DragValue::new(&mut index).range(1..=last+1)).changed(){self.selected_event=index-1;seek=true;}
+                if ui.add(DragValue::new(&mut index).range(1..=last+1)).on_hover_text("Selected event number").changed(){self.selected_event=index-1;seek=true;}
                 ui.label(format!("/ {}",last+1));
                 if ui.button("Next").clicked(){self.selected_event=(self.selected_event+1).min(last);seek=true;}
                 if ui.button("Locate").clicked(){seek=true;}
             });
             let x=&pulses[self.selected_event];
-            if seek{self.time=(x.start as f64+0.5*x.duration.clamp(0.018,1.)as f64).rem_euclid(1.)*period;self.playing=false;}
+            if seek{self.time=crate::mapping::locate(x,s) as f64/s.rate();self.last=None;self.playing=false;}
             if let Some(name)=names.get(self.selected_event){ui.label(name);}
-            ui.label(format!("Lane {} · start {:.3} s · duration {:.3} s",x.lane+1,x.start as f64*period,x.duration as f64*period));
-            ui.small("Retry and verification are reported only by the simulation. Recorded labels are available during the original import.");
+            ui.label(format!("Lane {} · source start {:.3} s · source duration {:.3} s",x.lane+1,x.start as f64*period,x.duration as f64*period));
+            ui.small(format!("Visual duration {:.3} s. Short pulses span at least two frames. Up to 40 active pulses are shown, prioritising distinct threads.",crate::mapping::display_duration(x,s.count()) as f64*period));
         }
         ui.separator();
-        let events=s.traffic(s.phase((self.time*s.rate())as u32) as f32);
-        ui.label(format!("{} active pulses",events.len()));
+        let events=s.traffic(s.phase(s.frame_at(self.time)) as f32);
+        if matches!(s.mode,Mode::Execution|Mode::Evolution) && events.len()>=40 && !events.iter().any(|e|e.source==self.selected_event){
+            ui.colored_label(AMBER,"The selected event is outside the 40 displayed pulses at this frame.");
+        }
+        ui.label(format!("{} active pulses · frame {}",events.len(),s.frame_at(self.time)));
         for e in &events{
             let desc=match s.mode{
                 Mode::Obsidian=>format!("{} · {}",activity::STAGES[e.source%12],e.status),
@@ -268,12 +380,12 @@ impl Studio {
             };
             if ui.selectable_label(false,desc).clicked(){self.playing=false;self.selected_event=e.source;}
             let lane=if s.mode==Mode::Obsidian&&(7.0..=9.).contains(&e.position){activity::LANES[e.lane].into()}else{format!("Lane {}",e.lane+1)};
-            ui.small(format!("{lane} · {} · {:.3} s + {:.3} s",if e.reverse{"return"}else{"forward"},e.start as f64*period,e.duration as f64*period));
+            ui.small(format!("{lane} · {} · source {:.3} s · visible {:.3} s",if e.reverse!=s.reverse{"return"}else{"forward"},e.start as f64*period,e.duration as f64*period));
         }
     });
         self.inspect = open;
     }
-    fn output(&mut self, ui: &mut Ui) {
+    pub(super) fn output(&mut self, ui: &mut Ui) {
         let s = &mut self.scene;
         title(ui, "OUTPUT SIZE");
         ui.horizontal_wrapped(|ui| {
@@ -300,17 +412,26 @@ impl Studio {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Width");
-            ui.add(DragValue::new(&mut s.width).range(64..=32768).speed(2.));
-            ui.label("Height");
-            ui.add(DragValue::new(&mut s.height).range(64..=32768).speed(2.));
+            let l = ui.label("Width");
+            ui.add(DragValue::new(&mut s.width).range(64..=32768).speed(2.))
+                .labelled_by(l.id);
+            let l = ui.label("Height");
+            ui.add(DragValue::new(&mut s.height).range(64..=32768).speed(2.))
+                .labelled_by(l.id);
             if ui.button("Swap").clicked() {
                 std::mem::swap(&mut s.width, &mut s.height);
             }
         });
-        title(ui, "TIME AND MOTION");
+        if !s.width.is_multiple_of(2) || !s.height.is_multiple_of(2) {
+            ui.colored_label(AMBER, "Width and height must be even.");
+            if ui.button("Round up to even").clicked() {
+                s.width += s.width % 2;
+                s.height += s.height % 2;
+            }
+        }
+        title(ui, "LOOP TIMING");
         ui.horizontal(|ui| {
-            ui.label("FPS");
+            let l = ui.label("FPS");
             ComboBox::from_id_salt("rates")
                 .width(100.)
                 .selected_text(s.rate_name())
@@ -342,25 +463,34 @@ impl Studio {
                         if ui.selectable_label(s.rate_name() == r, r).clicked() {
                             s.set_rate(r).unwrap();
                             self.rate = r.into();
+                            self.rate_error = None;
                         }
                     }
-                });
-            let edit = ui.add(TextEdit::singleline(&mut self.rate).desired_width(85.));
-            if (ui.button("Apply").clicked() || edit.lost_focus())
-                && let Err(e) = s.set_rate(&self.rate)
-            {
-                self.rate = s.rate_name();
-                self.note = e;
-                self.error = true;
+                })
+                .response
+                .labelled_by(l.id);
+            let edit = ui
+                .add(TextEdit::singleline(&mut self.rate).desired_width(85.))
+                .on_hover_text("Custom frame rate");
+            if edit.changed() {
+                self.rate_error = Some("Apply the new frame rate.".into());
+            }
+            if ui.button("Apply").clicked() || edit.lost_focus() {
+                self.rate_error = s.set_rate(&self.rate).err();
             }
         });
+        if let Some(e) = &self.rate_error {
+            ui.colored_label(AMBER, e);
+        }
         ui.horizontal(|ui| {
-            ui.label("Seconds");
-            ui.add(DragValue::new(&mut s.seconds).range(1..=3600));
-            ui.label("Export loops");
-            ui.add(DragValue::new(&mut s.repeats).range(1..=100));
+            let l = ui.label("Seconds");
+            ui.add(DragValue::new(&mut s.seconds).range(1..=3600))
+                .labelled_by(l.id);
+            let l = ui.label("Export loops");
+            ui.add(DragValue::new(&mut s.repeats).range(1..=100))
+                .labelled_by(l.id);
         });
-        value(ui, "Speed ×", &mut s.speed, 0.125..=32.);
+        motion::speed(ui, s);
         ui.label(
             RichText::new(format!(
                 "{} frames · {:.3} s · {:.3} fps",
@@ -371,26 +501,124 @@ impl Studio {
             .color(AMBER),
         );
         if s.background != crate::Background::Transparent {
-            value(ui, "Quality (CRF)", &mut s.crf, 0..=51);
-            ui.small("H.264 MP4 · lower CRF gives higher quality");
+            value_reset(ui, "Quality (CRF)", &mut s.crf, 0..=51, ORIGINAL.crf);
+            ui.small("CodeThread.mp4 · H.264 · lower CRF gives higher quality");
         } else {
-            ui.small("ProRes 4444 MOV · transparent background");
+            ui.small("CodeThread.mov · ProRes 4444 preserves transparency.");
+            if ui.button("Use solid background for MP4").clicked() {
+                s.background = crate::Background::Solid;
+            }
         }
         title(ui, "EXPORT PREFLIGHT");
         ui.label(export::estimate(s));
         ui.small("Excludes encoder and driver memory. Test large settings first. PNG sequences bypass video limits.");
-        if !self.preflight.is_empty() {
-            ui.small("Last test result");
-            ui.label(&self.preflight);
+        let ready = s.video_ready().is_ok() && self.rate_error.is_none();
+        if let Err(e) = s.video_ready() {
+            ui.colored_label(AMBER, e);
         }
         let mut test = false;
-        let mut sequence = false;
         let mut check = false;
+        let mut sequence = false;
+        let mut ends = false;
+        let mut sample = false;
         ui.horizontal_wrapped(|ui| {
-            test = ui.button("Test encode").clicked();
-            check = ui.button("Check loop").clicked();
-            sequence = ui.button("PNG sequence").clicked();
+            test = ui.add_enabled(ready, Button::new("Test encode")).clicked();
+            check = ui
+                .add_enabled(ready && s.count() >= 4, Button::new("Check loop"))
+                .clicked();
+            sequence = ui
+                .add_enabled(
+                    s.validate().is_ok() && self.rate_error.is_none(),
+                    Button::new("PNG sequence"),
+                )
+                .clicked();
+            ends = ui.add_enabled(ready, Button::new("Compare ends")).clicked();
+            sample = ui
+                .add_enabled(ready, Button::new("Render up to 2 s"))
+                .clicked();
         });
+        for (i, result) in self.checks.iter().enumerate() {
+            if let Some((old, msg)) = result {
+                let stale = old != s || self.rate_error.is_some();
+                let format = if old.background == crate::Background::Transparent {
+                    "MOV"
+                } else {
+                    "MP4"
+                };
+                ui.colored_label(
+                    if stale { AMBER } else { MUTED },
+                    format!(
+                        "{}{} · {} × {} · {} fps · {format}",
+                        if i == 0 { "Encoder" } else { "Loop" },
+                        if stale { " (out of date)" } else { "" },
+                        old.width,
+                        old.height,
+                        old.rate_name()
+                    ),
+                );
+                ui.label(msg);
+            }
+        }
+        if let Some((old, images)) = &self.ends {
+            if old != s || self.rate_error.is_some() {
+                ui.colored_label(AMBER, "Comparison out of date");
+            }
+            ui.columns(2, |cols| {
+                for (i, col) in cols.iter_mut().enumerate() {
+                    col.label(if i == 0 { "Last frame" } else { "First frame" });
+                    col.add(
+                        Image::new(&images[i])
+                            .max_width(col.available_width())
+                            .max_height(170.),
+                    );
+                }
+            });
+        }
+        if ends {
+            let scene = s.preview(640);
+            self.start(ui.ctx(), "Comparing ends", 2, move |p, c| {
+                let mut r = Renderer::new()?;
+                let mut image = |f| {
+                    if c.load(Ordering::Relaxed) {
+                        return Err("Cancelled".to_owned());
+                    }
+                    let data = r.draw_preview(&scene, f)?;
+                    p.fetch_add(1, Ordering::Relaxed);
+                    Ok(ColorImage::from_rgba_unmultiplied(
+                        [scene.width as usize, scene.height as usize],
+                        &data,
+                    ))
+                };
+                Ok(ResultKind::Ends([image(scene.count() - 1)?, image(0)?]))
+            });
+            return;
+        }
+        if sample {
+            let ext = if s.background == crate::Background::Transparent {
+                "mov"
+            } else {
+                "mp4"
+            };
+            if let Some(path) = save_dialog(ext, &format!("CodeThread-test.{ext}")) {
+                let s = s.clone();
+                let count = s.total().min((2. * s.rate()).floor() as u32);
+                self.start(ui.ctx(), "Rendering test", count, move |p, c| {
+                    export::encode(
+                        &path,
+                        &s,
+                        &mut Renderer::new()?,
+                        count,
+                        |i| {
+                            p.store(i, Ordering::Relaxed);
+                            !c.load(Ordering::Relaxed)
+                        },
+                        c,
+                    )?;
+                    Ok(ResultKind::Saved(path))
+                });
+            }
+            return;
+        }
         if test || check || sequence {
             if let Err(e) = s.validate() {
                 self.note(Err(e));
@@ -398,26 +626,32 @@ impl Studio {
             }
             let s = s.clone();
             if test {
-                self.preflight.clear();
+                self.checks[0] = None;
                 self.start(
                     ui.ctx(),
                     "Testing encoder",
                     s.total().min(3),
                     move |p, c| {
-                        export::preflight(
-                            &s,
-                            |i| {
-                                p.store(i, Ordering::Relaxed);
-                                !c.load(Ordering::Relaxed)
-                            },
-                            c,
-                        )
-                        .map(ResultKind::Check)
+                        Ok(ResultKind::Check(
+                            0,
+                            export::preflight(
+                                &s,
+                                |i| {
+                                    p.store(i, Ordering::Relaxed);
+                                    !c.load(Ordering::Relaxed)
+                                },
+                                c,
+                            ),
+                        ))
                     },
                 );
             } else if check {
+                self.checks[1] = None;
                 self.start(ui.ctx(), "Checking loop", 0, move |_, c| {
-                    export::check_loop(&s, &mut Renderer::new()?, c).map(ResultKind::Check)
+                    Ok(ResultKind::Check(
+                        1,
+                        export::check_loop(&s, &mut Renderer::new()?, c),
+                    ))
                 });
             } else if let Some(folder) = rfd::FileDialog::new()
                 .set_title("Choose parent for a new sequence folder")

@@ -10,7 +10,7 @@ pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
         eframe::icon_data::from_png_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/logo.png")))
             .expect("Build-generated CodeThread wordmark");
     ctx.load_texture(
-        "Slipstitch",
+        "CodeThread",
         egui::ColorImage::from_rgba_unmultiplied(
             [image.width as usize, image.height as usize],
             &image.rgba,

@@ -22,31 +22,33 @@ function activate(context) {
   const register = (key, f) => context.subscriptions.push(
     vscode.commands.registerCommand('codethread.' + key, () => f().catch(error))
   );
-  let target, automatic = false;
+  let target, automatic = false, generation = 0;
   register('connect', async () => {
     const code = await vscode.window.showInputBox({prompt:'Paste the code copied by Activity → IDEs → Enable IDE refresh', password:true});
     if (!code) return;
     if (!/^\d{1,5}-[a-f0-9]{32}$/.test(code.trim())) throw Error('Invalid window code');
-    target = code.trim(); automatic = false;
+    generation++; target = code.trim(); automatic = false;
     vscode.window.showInformationMessage('CodeThread window selected. Send a buffer, selection or project.');
   });
-  register('disconnect', async () => { target = undefined; automatic = false; });
+  register('disconnect', async () => { generation++; target = undefined; automatic = false; });
   register('auto', async () => {
     if (!target) throw Error('Connect to a CodeThread window first.');
     automatic = !automatic;
     vscode.window.showInformationMessage('CodeThread refresh on save ' + (automatic ? 'enabled for the active editor' : 'disabled'));
   });
-  async function open(args, source) {
+  async function open(args, source, requested = generation) {
+    if (requested !== generation) return;
+    const destination = target;
     const saved = context.globalState.get('exe');
     const exe = saved && fs.existsSync(saved) ? saved : await pick();
     if (!exe) return;
-    const destination = target;
+    if (requested !== generation) return;
     if (destination) args = ['--refresh',destination,...args];
     const child = spawn(exe, args, { cwd: path.dirname(exe), shell: false,
       windowsHide: false, stdio: [source === undefined ? 'ignore' : 'pipe', 'ignore', 'ignore'] });
     child.on('error', error);
     if (destination) child.on('exit', code => {
-      if (code && target === destination) {
+      if (code && requested === generation && target === destination) {
         automatic = false;
         error(Error('Refresh failed. Check the buffer size and reconnect if the window closed.'));
       }
@@ -81,13 +83,14 @@ function activate(context) {
     })
   );
   register('project', async () => {
+    const requested = generation;
     let uri = vscode.workspace.workspaceFile;
     if (!uri || uri.scheme !== 'file') {
       const folders = vscode.workspace.workspaceFolders || [];
       uri = folders.length === 1 ? folders[0].uri : (await vscode.window.showWorkspaceFolderPick())?.uri;
     }
     if (!uri || uri.scheme !== 'file') throw new Error('Open a local folder or saved workspace.');
-    await open(['--open', uri.fsPath]);
+    await open(['--open', uri.fsPath], undefined, requested);
   });
 }
 module.exports = { activate };

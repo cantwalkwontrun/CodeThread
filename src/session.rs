@@ -1,0 +1,368 @@
+use super::*;
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct Preferences {
+    pub paused: bool,
+    large: bool,
+    pub restore: bool,
+    pub last: Option<PathBuf>,
+}
+impl Preferences {
+    fn path() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("CodeThread/preferences.json"))
+    }
+    pub fn read() -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    fn write(&self) -> Result<(), String> {
+        let path = Self::path().ok_or("Preferences directory unavailable")?;
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(path, serde_json::to_vec(self).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
+    }
+    pub fn apply(&self, ctx: &Context) {
+        ctx.global_style_mut(|s| {
+            s.text_styles.insert(
+                TextStyle::Small,
+                FontId::proportional(if self.large { 14. } else { 12. }),
+            );
+        });
+    }
+}
+pub(super) enum Action {
+    Open(PathBuf),
+    Exit,
+}
+#[derive(PartialEq)]
+pub(super) struct Stamp(usize, project::Options, String, bool, usize, u64);
+impl Studio {
+    pub(super) fn import_options(&self) -> project::Options {
+        match self.source_tab {
+            0 | 1 => self.opt.clone(),
+            4 => project::Options {
+                ignore: self.opt.ignore,
+                ..Default::default()
+            },
+            _ => Default::default(),
+        }
+    }
+    pub(super) fn stamp(&self) -> Stamp {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        if self.source_tab == 2 {
+            self.text.hash(&mut hash);
+        }
+        Stamp(
+            self.source_tab,
+            self.import_options(),
+            if self.source_tab == 1 {
+                self.url.clone()
+            } else {
+                String::new()
+            },
+            self.source_tab == 1 && self.auth,
+            if self.source_tab == 2 {
+                self.text_language
+            } else {
+                0
+            },
+            hash.finish(),
+        )
+    }
+    pub(super) fn import(
+        &mut self,
+        ctx: &Context,
+        f: impl FnOnce(&AtomicU32, &AtomicBool) -> Result<ResultKind, String> + Send + 'static,
+    ) {
+        self.pending = None;
+        self.stamp = Some(self.stamp());
+        self.refresh = false;
+        self.start(ctx, "Reading source", 0, f);
+    }
+    pub(super) fn preferences(&mut self, ui: &mut Ui) {
+        ui.menu_button("Options",|ui|{
+            let mut change=ui.checkbox(&mut self.prefs.paused,"Start paused").changed();
+            change|=ui.checkbox(&mut self.prefs.large,"Larger guidance text").changed();
+            change|=ui.checkbox(&mut self.prefs.restore,"Reopen last saved scene").changed();
+            ui.set_max_width(260.);
+            ui.small("Reopening stores the scene path on this PC. Scenes may contain project data and images.");
+            if change{
+                self.prefs.apply(ui.ctx());
+                self.prefs.last=if self.prefs.restore {self.current_path.clone()}else{None};
+                if let Err(e)=self.prefs.write(){ self.note(Err(e)); }
+            }
+            ui.separator();
+            ui.checkbox(&mut self.lock_seconds,"Keep elapsed time when retiming");
+            ui.small("Space plays or pauses. Arrow keys step frames. F11 toggles Cinema. Right-click a slider to reset it.");
+        });
+    }
+    pub(super) fn remember(&mut self, p: PathBuf) {
+        self.current_path = Some(p.clone());
+        if self.prefs.restore {
+            self.prefs.last = Some(p);
+            if let Err(e) = self.prefs.write() {
+                self.note(Err(e));
+            }
+        }
+    }
+    pub(super) fn loaded(&mut self, s: Scene, p: PathBuf) {
+        self.palettes.loaded(&s.palette);
+        self.rate = s.rate_name();
+        self.scene = s;
+        self.baseline = self.scene.clone();
+        self.rate_error = None;
+        self.filter.clear();
+        self.saved = None;
+        self.pending = None;
+        self.time = 0.;
+        self.selected_event = 0;
+        self.key_index = 0;
+        self.visual_undo = None;
+        self.camera_undo = None;
+        self.inspect = false;
+        self.ends = None;
+        self.checks = [None, None];
+        self.trace_offer = None;
+        self.note(Ok("Scene loaded".into()));
+        self.remember(p);
+    }
+    pub(super) fn open(&mut self, ctx: &Context, path: PathBuf) {
+        self.loading = Some(path.clone());
+        self.trace_offer = None;
+        self.start(ctx, "Opening scene", 0, move |_, _| {
+            Ok(ResultKind::Loaded(Box::new(export::load(&path)?), path))
+        });
+        self.job.as_mut().unwrap().cancellable = false;
+    }
+    pub(super) fn save_scene(&mut self, ctx: &Context, action: Option<Action>) {
+        if self.rate_error.is_some() {
+            self.confirm = action;
+            self.page = 3;
+            return;
+        }
+        if let Some(path) = save_dialog("json", "Weave.json") {
+            self.resume = action;
+            self.confirm = None;
+            let scene = self.scene.clone();
+            self.start(ctx, "Saving scene", 0, move |_, _| {
+                export::save(&path, &scene)?;
+                Ok(ResultKind::SceneSaved(path))
+            });
+            self.job.as_mut().unwrap().cancellable = false;
+        } else {
+            self.confirm = action;
+        }
+    }
+    pub(super) fn dirty(&self) -> bool {
+        self.scene != self.baseline || self.take.is_some() || self.rate_error.is_some()
+    }
+    pub(super) fn request(&mut self, ctx: &Context, action: Action) {
+        if self.dirty() {
+            if self.cinema {
+                self.toggle(ctx);
+            }
+            self.hidden = false;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            self.confirm = Some(action);
+        } else {
+            self.proceed(ctx, action);
+        }
+    }
+    pub(super) fn proceed(&mut self, ctx: &Context, action: Action) {
+        match action {
+            Action::Open(path) => self.open(ctx, path),
+            Action::Exit => {
+                self.committed_exit = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+    pub(super) fn dialogs(&mut self, ctx: &Context) {
+        if self.confirm.is_some() {
+            let m = Modal::new(Id::unique("unsaved")).show(ctx, |ui| {
+                ui.heading("Unsaved changes");
+                if self.take.is_some() {
+                    ui.label("Cancel to finish or discard your camera take before saving.");
+                } else if self.rate_error.is_some() {
+                    ui.colored_label(
+                        AMBER,
+                        "Cancel and correct the frame rate in Output before saving.",
+                    );
+                } else {
+                    ui.label("Save your scene before continuing?");
+                }
+                ui.horizontal(|ui| {
+                    if self.take.is_none()
+                        && ui
+                            .add_enabled(self.rate_error.is_none(), Button::new("Save as…"))
+                            .clicked()
+                    {
+                        let a = self.confirm.take();
+                        self.save_scene(ctx, a);
+                    }
+                    if ui.button("Discard changes").clicked()
+                        && let Some(a) = self.confirm.take()
+                    {
+                        self.proceed(ctx, a);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm = None;
+                    }
+                });
+            });
+            if m.should_close() {
+                self.confirm = None;
+            }
+            self.last = None;
+        }
+        if let Some(path) = self.trace_offer.clone() {
+            let m = Modal::new(Id::unique("trace-offer")).show(ctx, |ui| {
+                ui.heading("Execution trace detected");
+                ui.label("Review this trace in Activity? Your scene will stay open.");
+                if ui.button("Import trace").clicked() {
+                    self.trace_offer = None;
+                    self.page = 2;
+                    self.source_tab = 3;
+                    self.import(ctx, move |_, c| {
+                        project::trace(&path, || c.load(Ordering::Relaxed)).map(ResultKind::Preview)
+                    });
+                }
+                if ui.button("Cancel").clicked() {
+                    self.trace_offer = None;
+                }
+            });
+            if m.should_close() {
+                self.trace_offer = None;
+            }
+        }
+        if self.details_open && !self.cinema {
+            Window::new("Status details")
+                .open(&mut self.details_open)
+                .default_width(420.)
+                .vscroll(true)
+                .show(ctx, |ui| {
+                    ui.label(&self.note);
+                    if let Err(e) = self.scene.video_ready() {
+                        ui.colored_label(AMBER, e);
+                    }
+                    if let Some(e) = &self.preview_error {
+                        ui.colored_label(AMBER, e);
+                    }
+                    if let Some(p) = &self.saved {
+                        ui.label(p.display().to_string());
+                    }
+                });
+        }
+    }
+    fn copy_section(&mut self, page: usize, src: Scene) {
+        let s = &mut self.scene;
+        macro_rules! copy{($($f:ident),*)=>{$(s.$f=src.$f;)*}}
+        if page == 0 {
+            copy!(
+                filaments,
+                samples,
+                sections,
+                straight,
+                square,
+                profile_square,
+                scale,
+                volume,
+                facets,
+                twist,
+                split,
+                seed,
+                knots,
+                radii,
+                auto_detail
+            );
+        } else {
+            copy!(palette, thread, exposure, bloom, energy);
+            self.palettes.loaded(&s.palette);
+        }
+    }
+    pub(super) fn reset_panel(&mut self, ui: &mut Ui) {
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(if self.page == 0 {
+                    "Reset shape"
+                } else {
+                    "Reset light"
+                })
+                .on_hover_text(
+                    "Keeps motion, camera, background type, picture, activity and output.",
+                )
+                .clicked()
+            {
+                self.visual_undo = Some((self.page, self.scene.clone()));
+                self.copy_section(self.page, Scene::default());
+            }
+            if self
+                .visual_undo
+                .as_ref()
+                .is_some_and(|(page, _)| *page == self.page)
+                && ui.button("Undo reset").clicked()
+                && let Some((page, old)) = self.visual_undo.take()
+            {
+                self.copy_section(page, old);
+            }
+        });
+    }
+    pub(super) fn retime(&mut self, old: f64) {
+        let new = self.scene.period();
+        if new != old {
+            self.time = if self.lock_seconds {
+                self.time
+                    .min((self.scene.count() - 1) as f64 / self.scene.rate())
+            } else {
+                self.time / old * new
+            };
+            self.last = None;
+        }
+    }
+    pub(super) fn seek_frame(&mut self, f: u32) {
+        self.playing = false;
+        self.time = f.min(self.scene.count() - 1) as f64 / self.scene.rate();
+        self.last = None;
+    }
+}
+
+impl Stamp {
+    pub(super) fn matches_origin(&self, app: &Studio) -> bool {
+        self.0 == app.source_tab
+            && match self.0 {
+                0 => app.local_path.is_some(),
+                1 => self.2 == app.url && self.3 == app.auth,
+                _ => false,
+            }
+    }
+    pub fn tab(&self) -> usize {
+        self.0
+    }
+    pub fn summary(&self) -> String {
+        let source = ["Local", "Git", "Text", "Trace", "IDE"][self.0];
+        if self.0 > 1 {
+            return source.into();
+        }
+        format!(
+            "{} {} · {} · {}",
+            source,
+            self.2,
+            if self.1.branch.is_empty() {
+                "Current / default"
+            } else {
+                &self.1.branch
+            },
+            if self.1.range.is_empty() {
+                "Latest"
+            } else {
+                &self.1.range
+            }
+        )
+    }
+}

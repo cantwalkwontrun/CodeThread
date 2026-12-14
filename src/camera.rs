@@ -6,9 +6,17 @@ pub struct Key {
     pub phase: f64,
     pub view: [f32; 3],
 }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum Ease {
+    #[default]
+    Smooth,
+    Linear,
+    InOut,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Camera {
+    pub ease: Ease,
     pub view: [f32; 3],
     pub automate: bool,
     pub sweep: f32,
@@ -22,6 +30,7 @@ pub struct Camera {
 impl Default for Camera {
     fn default() -> Self {
         Self {
+            ease: Ease::default(),
             view: [0., 0., 1.],
             automate: false,
             sweep: 32.,
@@ -76,6 +85,14 @@ impl Camera {
         let [a, b, c, d] = [i - 2, i - 1, i, i + 1].map(key);
         let span = c.0 - b.0;
         let u = (phase - b.0) / span;
+        if self.ease != Ease::Smooth {
+            let v = if self.ease == Ease::InOut {
+                u * u * (3. - 2. * u)
+            } else {
+                u
+            };
+            return std::array::from_fn(|j| b.1[j] + (c.1[j] - b.1[j]) * v as f32);
+        }
         std::array::from_fn(|j| {
             let slope = |p: (f64, [f32; 3]), q: (f64, [f32; 3])| {
                 (f64::from(q.1[j]) - f64::from(p.1[j])) / (q.0 - p.0)

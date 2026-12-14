@@ -45,12 +45,91 @@ fn write_new(
 pub fn save(path: &Path, s: &Scene) -> Result<(), String> {
     s.validate()?;
     s.workflow.profile.validate()?;
-    let json = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
-    write_new(path, |out| out.write_all(&json).map_err(|e| e.to_string()))
+    #[derive(serde::Serialize)]
+    struct Document<'a> {
+        format: &'static str,
+        version: u32,
+        #[serde(flatten)]
+        scene: &'a Scene,
+    }
+    write_new(path, |out| {
+        let mut buf = std::io::BufWriter::new(out);
+        serde_json::to_writer_pretty(
+            &mut buf,
+            &Document {
+                format: "CodeThread",
+                version: 1,
+                scene: s,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        buf.flush().map_err(|e| e.to_string())
+    })
 }
 pub fn load(path: &Path) -> Result<Scene, String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    let s: Scene = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    use serde::Deserializer as _;
+    use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    const TRACE: &str = "This looks like an execution trace. Use Import → Trace.";
+    // Inspect only the top-level keys. A trace may contain millions of nested
+    // events, and even a genuine scene may carry a large embedded image.
+    struct Header;
+    impl<'de> Visitor<'de> for Header {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a CodeThread scene")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<(), A::Error> {
+            Err(A::Error::custom(TRACE))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut format = None;
+            let mut version = None;
+            let needed = [
+                "width",
+                "height",
+                "filaments",
+                "knots",
+                "palette",
+                "samples",
+                "sections",
+            ];
+            let mut missing = [true; 7];
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "traceEvents" => return Err(A::Error::custom(TRACE)),
+                    "format" if format.is_none() => format = Some(map.next_value::<String>()?),
+                    "version" if version.is_none() => version = Some(map.next_value::<u32>()?),
+                    "format" | "version" => {
+                        return Err(A::Error::custom("Duplicate scene header."));
+                    }
+                    _ => {
+                        if let Some(i) = needed.iter().position(|&field| field == key) {
+                            missing[i] = false;
+                        }
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            if !matches!(
+                (format.as_deref(), version),
+                (None, None) | (Some("CodeThread"), Some(1))
+            ) {
+                return Err(A::Error::custom("Unrecognised scene format or version."));
+            }
+            if missing.contains(&true) {
+                return Err(A::Error::custom(
+                    "Choose a CodeThread scene. Use Import for source files or traces.",
+                ));
+            }
+            Ok(())
+        }
+    }
+    let mut input = std::io::BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    serde_json::Deserializer::from_reader(&mut input)
+        .deserialize_any(Header)
+        .map_err(|e| e.to_string())?;
+    input.rewind().map_err(|e| e.to_string())?;
+    let s: Scene = serde_json::from_reader(input).map_err(|e| e.to_string())?;
     s.validate()?;
     s.workflow.profile.validate()?;
     Ok(s)
@@ -85,25 +164,8 @@ pub fn movie(
     progress: impl FnMut(u32) -> bool,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    s.video_ready()?;
     encode(path, s, r, s.total(), progress, cancel)
-}
-
-// Windows package managers can start FFmpeg via a launcher. Terminating the
-// launcher alone can leave its child holding the read end of the input pipe.
-#[cfg(windows)]
-fn encoder_job(child: &std::process::Child) -> Option<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
-    // SAFETY: the job is unnamed and has default security. Its only handle
-    // transfers to OwnedHandle and the borrowed child is live for assignment.
-    unsafe {
-        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if handle.is_null() {
-            return None;
-        }
-        let job = OwnedHandle::from_raw_handle(handle);
-        (AssignProcessToJobObject(handle, child.as_raw_handle()) != 0).then_some(job)
-    }
 }
 
 fn run_encoder(
@@ -120,8 +182,7 @@ fn run_encoder(
         .stderr(log.try_clone().map_err(|e| e.to_string())?)
         .spawn()
         .map_err(|e| format!("FFmpeg is required on PATH. {e}"))?;
-    #[cfg(windows)]
-    let job = encoder_job(&child);
+    let job = crate::child_job::Job::new(&child);
     let mut input = child.stdin.take().unwrap();
     // A pipe write can block while the encoder is stalled. Keep cancellation
     // independent of both writing frames and waiting for the final trailer.
@@ -142,25 +203,14 @@ fn run_encoder(
                         Ok(Some(status)) => return Ok(status),
                         Ok(None) => {}
                         Err(e) => {
-                            let _ = child.kill();
+                            job.terminate(&mut child);
                             let _ = child.wait();
                             return Err(e.to_string());
                         }
                     }
                 }
             }
-            #[cfg(windows)]
-            if let Some(job) = job {
-                use std::os::windows::io::AsRawHandle;
-                // SAFETY: this handle owns the private job created for this encoder.
-                unsafe {
-                    windows_sys::Win32::System::JobObjects::TerminateJobObject(
-                        job.as_raw_handle(),
-                        1,
-                    );
-                }
-            }
-            let _ = child.kill();
+            job.terminate(&mut child);
             child.wait().map_err(|e| e.to_string())
         });
         let result = feed(&mut input);
@@ -187,7 +237,7 @@ fn run_encoder(
     }
     Ok(())
 }
-fn encode(
+pub(crate) fn encode(
     path: &Path,
     s: &Scene,
     r: &mut Renderer,
@@ -408,25 +458,20 @@ fn seam(d: &[f64]) -> Result<String, String> {
     }
 }
 pub fn check_loop(s: &Scene, r: &mut Renderer, cancel: &AtomicBool) -> Result<String, String> {
-    let mut t = s.clone();
-    if t.width.max(t.height) > 1920 {
-        let scale = 1920. / t.width.max(t.height) as f32;
-        let fit = |n: u32| ((n as f32 * scale) as u32 / 2 * 2).max(64);
-        t.width = fit(t.width);
-        t.height = fit(t.height);
-    }
+    s.validate()?;
+    let t = s.preview(1920);
     let n = t.count();
     if n < 4 {
         return Err("Use at least four frames to check loop continuity.".into());
     }
     let span = 5.min(n / 2 - 1);
     check(cancel)?;
-    let mut last = r.draw(&t, n - span - 1)?;
+    let mut last = r.draw_preview(&t, n - span - 1)?;
     let mut deltas = vec![];
     for i in (n - span)..=n + span {
         check(cancel)?;
-        let next = r.draw(&t, i % n)?;
-        if i == n && next != r.draw(&t, n)? {
+        let next = r.draw_preview(&t, i % n)?;
+        if i == n && next != r.draw_preview(&t, n)? {
             return Err("Frame repeat failed".into());
         }
         let diff = last

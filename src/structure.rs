@@ -50,6 +50,7 @@ pub struct Pulse {
 pub struct Profile {
     #[serde(skip)]
     pub local: Local,
+    pub excluded_entries: Option<usize>,
     pub coverage: Vec<[usize; 2]>,
     pub trace_threads: Vec<usize>,
     pub modules: Vec<Module>,
@@ -68,6 +69,7 @@ pub struct Profile {
 // Inspection labels stay in memory and never enter a saved scene or renderer equality.
 #[derive(Debug, Default, Clone)]
 pub struct Local {
+    pub direct_imports: HashSet<(usize, usize)>,
     pub branches: Vec<String>,
     pub folder: Option<std::path::PathBuf>,
     pub url: Option<String>,
@@ -143,7 +145,8 @@ impl Index {
         let p = Path::new(path);
         let mid = self.profile.modules.len();
         self.profile.local.paths.push(path.to_owned());
-        self.langs.push(match language(p).map(|x| x.0) {
+        let parsed = language(p);
+        self.langs.push(match parsed.as_ref().map(|x| x.0) {
             Some("JavaScript" | "TypeScript" | "TSX") => "JS",
             Some("C" | "C++") => "C",
             Some(l) => l,
@@ -165,7 +168,7 @@ impl Index {
             };
             self.modules.entry(stem.to_owned()).or_default().push(mid);
         }
-        let Some((lang, l)) = language(p) else { return };
+        let Some((lang, l)) = parsed else { return };
         if text.is_empty() {
             self.profile.partial += 1;
             return;
@@ -351,6 +354,14 @@ impl Index {
     pub fn finish(mut self) -> Profile {
         let mut edges = BTreeMap::<(usize, usize), (u32, u32)>::new();
         let mut imports = HashSet::new();
+        let paths: HashMap<_, _> = self
+            .profile
+            .local
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.as_str(), i))
+            .collect();
         for (from, s) in self.imports {
             let spec = s
                 .trim()
@@ -362,6 +373,57 @@ impl Index {
                 .next()
                 .unwrap_or(spec);
             let head = spec.split("::{").next().unwrap_or(spec);
+            if self.langs[from] == "JS" && (head.starts_with("./") || head.starts_with("../")) {
+                let mut parts: Vec<_> = self.profile.local.paths[from].split('/').collect();
+                parts.pop();
+                let mut valid = true;
+                for part in head.split('/') {
+                    match part {
+                        "" | "." => {}
+                        ".." => {
+                            if parts.pop().is_none() {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        name => parts.push(name),
+                    }
+                }
+                if valid {
+                    let base = parts.join("/");
+                    for suffix in [
+                        "",
+                        ".ts",
+                        ".tsx",
+                        ".js",
+                        ".jsx",
+                        ".mjs",
+                        ".cjs",
+                        ".mts",
+                        ".cts",
+                        "/index.ts",
+                        "/index.tsx",
+                        "/index.js",
+                        "/index.jsx",
+                        "/index.mjs",
+                        "/index.cjs",
+                    ] {
+                        if let Some(&to) = paths.get(format!("{base}{suffix}").as_str())
+                            && self.langs[to] == "JS"
+                        {
+                            if to != from {
+                                self.profile.local.direct_imports.insert((from, to));
+                            }
+                            if to != from && imports.insert((from, to)) {
+                                edges.entry((from, to)).or_default().1 += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+                // A missing explicit path must never bind to a different folder.
+                continue;
+            }
             let path = head.rsplit('/').next().unwrap_or(head);
             let key = if head.contains("::") {
                 head.rsplit("::")

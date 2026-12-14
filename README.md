@@ -1,37 +1,47 @@
-# CodeThread 0.3.1
+<p align="center">
+  <img src="assets/CodeThread-banner.svg" width="430" alt="CodeThread">
+</p>
+
+# CodeThread
 
 CodeThread turns source code, prose, Git history and execution traces into animated filaments. Edit the scene in the Windows app or render from the command line with the Rust renderer.
 
 ![Obsidian Weave at frame 116](assets/Obsidian.png)
 
-[Download the Windows x64 package](https://github.com/cantwalkwontrun/CodeThread/releases/latest). Extract the entire ZIP and open **CodeThread.exe**. You need a Windows x64 system, a Vulkan or Direct3D 12 capable GPU and desktop OpenGL. No Rust install is required. Video needs FFmpeg on PATH with libx264 for MP4 or prores_ks for transparent MOV. Git on PATH enables repositories and history.
+[Download CodeThread for Windows x64](https://github.com/cantwalkwontrun/CodeThread/releases/latest). Extract the entire ZIP and open **CodeThread.exe**. You need a Windows x64 system, a Vulkan or Direct3D 12 capable GPU and desktop OpenGL. No Rust install is required. Video needs FFmpeg on PATH with libx264 for MP4 or prores_ks for transparent MOV. Git on PATH enables repositories and history.
 
 ## First render
 
-1. **Open scene** → `examples/Violet-Angular.json` to try a 12-second, 60 fps scene. Open `Obsidian.json` for the original 36-second, 1,080-frame look. The example `examples/CodeThread-source.json` visualises this build's own source.
-2. In **Shape**, choose Rounded, Straight, Angular or Square. The sliders below each preset adjust the path between bends, the sharpness of its turns and the outline of each filament bundle independently. **Twist** is the number of spatial windings around the loop. **Drift** controls undulation.
-3. Expand **Movement and turns**. **Spin** changes the winding over time. Plane turns add full turns per loop. Swings oscillate through the chosen XW, YZ and ZW angles. Negative counts reverse direction. Zero turns removes continuous rotation in that plane. Set its angle to zero as well to remove the swing. Large angles or volumes may move the weave beyond the frame.
+1. **Open scene** → `examples/Violet-Angular.json` to try a 12-second, 60 fps scene. Open `Obsidian.json` for the original 36-second, 1,080-frame look. The example `examples/CodeThread-source.json` visualises an earlier snapshot of CodeThread’s source.
+2. In **Shape**, choose Rounded, Straight, Angular or Square. The sliders below each preset adjust the path between bends, the sharpness of its turns and the outline of each filament bundle independently. **Twist** is the number of spatial windings around the loop. **Motion → Geometry → Drift** controls undulation.
+3. Open **Motion → Geometry** and expand **Plane turns and swings**. **Bundle spin** changes the winding over time. Plane turns add full turns per loop. Swings oscillate through the chosen XW, YZ and ZW angles. Negative counts reverse direction. Zero turns removes continuous rotation in that plane. Set its angle to zero as well to remove the swing. Large angles or volumes may move the weave beyond the frame.
 4. Change the palette and background in **Light**. In **Output**, choose dimensions, timing and format. Use **Test encode** to check the actual encoder with up to three full-size frames before committing to a long film.
 5. **Save PNG** captures the selected frame. **Export MP4** or **Export MOV** starts at frame zero. Use fresh filenames. **Save as** saves the scene with the activity profile, motion, colours and output settings.
 
-**Play** and **Pause** share the mint button. **Space** toggles playback. **Stop** (square) returns to frame zero and stays paused. **Restart** (back to start) rewinds while preserving playback. Drag the timeline to scrub. The **Loop** checkbox controls preview repetition. Turn it off to stop on the last frame. Use **F11** or double-click the image for a clean fullscreen view. Press **Esc** to return. The inspector, controls and branding stay out of the film. On Windows, minimising hides the window when the tray icon is available. Preview playback and camera recording pause until you return. An export already in progress continues. Click the icon to restore or use its context menu to exit.
+**Play** and **Pause** share the mint button. **Space** toggles playback. **Stop** (square) returns to frame zero and stays paused. **Restart** (back to start) rewinds while preserving playback. Drag the timeline to scrub, type a frame number starting at zero, enter a time in seconds or step with the left and right arrows. The **Loop** checkbox controls preview repetition. Turn it off to stop on the last frame. Use **F11** or double-click the image for a clean fullscreen view. Press **Esc** to return. The inspector, controls and branding stay out of the film. On Windows, minimising hides the window when the tray icon is available. Preview playback and camera recording pause until you return. An export already in progress continues. Click the icon to restore or use its context menu to exit.
+
+**Options** lets you start paused, enlarge the guidance text or reopen the last scene. Reopening is off by default. Enabling it saves the last scene path under %LOCALAPPDATA%/CodeThread. Unsaved scene changes trigger a prompt before opening a scene or exiting. A failed load leaves your current scene intact. **Save as** writes a versioned scene to a new file. Earlier CodeThread scenes are supported.
 
 ## Camera and motion
 
-Open **Shape → Camera view**. The default view is stationary. **View angle** orbits the projected weave horizontally, **Tilt** moves around it vertically and **Zoom** adjusts framing. The background stays in place.
+Open `examples/Motion-Studio.json` to try a 12-second scene that combines a five-key camera path, an automated sweep and geometry automation. Open **Motion → Camera view**. The default view is stationary. **View angle** orbits the projected weave horizontally, **Tilt** moves around it vertically and **Zoom** adjusts framing. The background stays in place.
 
 * **Automate camera** adds a repeating sweep, tilt and zoom. Use **Full turns** for a continuous orbit. Negative turns reverse direction. Open `examples/Camera-Sweep.json` for a 12-second example. Open `examples/Camera-Path.json` to try a five-keyframe path.
-* **Record camera** starts playback from frame zero. Move the three sliders during one pass. Choose **Stop and keep** to finish early. A full pass reserves the last 8% for a smooth return to the starting view. The app stores up to 4,096 samples and interpolates between them. The take follows the loop even if you change speed or frame rate.
-* **Play recorded camera** enables the saved path. Untick it to try a manual view. Automation is added to the active view and can be toggled independently. **Replace recording** records a new pass. **Reset camera** clears the path.
+* Choose **Rehearse** to practise the move. **Record camera** or **Record new take** starts at frame zero with an optional three-second countdown. Move the sliders until **Stop and review** or the amber return interval at 92%. The last 8% of a full pass closes the path. A preview with at least four frames is required.
+* Choose **Keep take**, **Retake** or **Discard**. Escape discards the draft and restores the old path, playhead and playback state. **Undo camera** restores the preceding camera after a reset or replacement. A stationary pass displays a warning.
+* Select **Manual view** or **Recorded path**. Automation adds a looping sweep to either base. The green readout gives the combined angle, tilt and zoom. Disable **Automate camera** to see the base alone.
+* **Keyframes and easing** allows up to 4,096 keys. Seek, choose **Add key at playhead** and enter the framing. Edit the source frame to move a key within the underlying forward loop. **Go to key** respects reverse playback. Choose smooth, linear or ease-in/out interpolation. Smooth uses a periodic cubic curve with bounded tangents.
 * Use **Save as** to keep the take in a scene. Export MP4, transparent MOV, stills or PNG sequences with the same camera settings. Recording captures the slider movements only. There is no screen capture or audio.
-* For the geometry itself, try **Shape → Automate motion** or open `examples/Automated-Motion.json`. Strength, cycles and the seed control a smooth variation in the 4D angles, drift and spin. Existing scenes leave this off.
+* For the geometry itself, try **Motion → Geometry → Automate motion** or open `examples/Automated-Motion.json`. Strength, cycles and the seed control a smooth variation in the 4D angles, drift and spin. Disabling it remembers the intensity. Original, Gentle, Orbit, Fold and Extreme change geometry movement independently of your camera and scene timing.
 * The sliders reach ±720° on each plane, ±64 twists, drift 0–8, ±128 turns, swings or spins per loop and 0.125–32× speed. Very rapid motion can appear to reverse or stop at low frame rates. Increase fps or reduce the movement.
 
 ## Speed, repeats and resolution
 
-**Speed ×** changes the length of each complete loop for both preview and export. At 2×, a 36-second scene takes 18 seconds. **Export loops** repeats the completed cycle 1 to 100 times. The preview Loop checkbox is independent. Frames per cycle are rounded to the nearest whole frame. The displayed duration accounts for this. Each cycle excludes the repeated endpoint.
+**Loop speed** changes the length of each complete loop for both preview and export. At 2×, a 36-second scene takes 18 seconds. **Export loops** repeats the completed cycle 1 to 100 times. The preview Loop checkbox is independent. Frames per cycle are rounded to the nearest whole frame. The displayed duration accounts for this. Each cycle excludes the repeated endpoint. Changes to speed, frame rate and seconds preserve the position within the cycle. Choose **Options → Keep elapsed time when retiming** to keep elapsed seconds instead. **Reverse** plays all layers backwards and **1×** restores normal speed.
 
 Choose a preset or enter even dimensions from 64 to 32,768 on each axis. Swap width and height for portraits. Enter 1–1,000 fps, including decimals or rational rates such as `60000/1001`. Click **Apply** or press Enter. The preview targets at most 60 fps and uses a reduced resolution. Export generates every requested frame offline. Higher export settings need more time and disk space.
+
+**Compare ends** puts the final frame beside the first. **Render up to 2 s** exports a short clip with your current resolution, rate, codec and camera. One-frame loops can be saved with **Save PNG**. Encoder and loop checks are separate, timestamped and marked out of date after a change. The footer provides job cancellation, **Details** and **Open folder** after a save.
 
 **Output → Check loop** compares the seam against nearby frame changes and checks periodic repetition. This is a diagnostic at up to 1,920 pixels on the longer side. It needs at least four frames. A sharp intentional pulse can raise a warning. For fast turns, review the video at your target frame rate.
 
@@ -52,11 +62,11 @@ In **Light → Colour sets**, pick a collection from the dropdown and click a ca
 
 - **Edit colours** opens all nine roles. Click a swatch to use the picker or click the hex field, type or paste a value such as `#49F4C1` or `#AFD`, then press Enter. Invalid values leave the last valid colour in place.
 - **Copy all** copies nine values. Choose **Paste set**, paste nine hex codes separated by spaces or commas, then choose **Apply colours**. Use the order shown in the editor, from Background to Highlight.
-- **Undo** and **Redo** work on colour changes. **Restore colours** applies the original Obsidian palette. **Reset shape and light** also restores the original shape and material controls, and keeps the selected activity mode.
+- **Undo colour** and **Redo colour** cover palette and background colour edits. **Restore colours** applies the original Obsidian palette. **Reset shape** and **Reset light** each affect one panel and offer **Undo reset**. Camera paths, motion, source data, picture and output survive both resets. Right-click an individual slider to reset its value. Type in the numeric field for precise adjustments.
 - **Save set** stores a named copy in the Saved collection for reuse across projects. Each is a separate file in `%LOCALAPPDATA%\CodeThread\palettes`. To remove a set, select it under Saved, choose **Remove saved set** and confirm. Saved scenes include their own colours.
 - The app theme and branding stay fixed. The output uses additive blending, glow and a background vignette, so sampled pixels can differ from the colour codes.
 
-## Slipstitch branding
+## CodeThread branding
 
 The app uses violet (#AB87FF) brackets and a mint (#49F4C1) thread. The Windows executable embeds a nine-size icon from 16 to 256 pixels, with a dark outline at small sizes. The editor uses the full wordmark. Cinema mode and all image and film exports stay free of branding. The assets folder includes the editable SVG files, transparent PNGs and Windows ICO.
 
@@ -90,13 +100,13 @@ CodeThread begins in Architectural mode for parsed code or multi-file imports in
 
 ## Inspect a project and its activity
 
-**Activity → Local** and **Activity → Git** stage an import before replacing the current visualisation. Review workspace roots, language totals, included files, exclusions and links. Enable **Respect .gitignore files** before scanning to apply repository rules, including nested rule files. Click **Use project** to apply the preview or **Discard** to keep the current scene. Direct IDE snapshots open immediately.
+**Import** opens Activity. Local, Git, Text, Trace and IDE imports all stage a preview before replacing the current visualisation. Review workspace roots, language totals, included files, exclusions and links. Enable **Respect .gitignore files** before scanning to apply repository rules, including nested rule files. Click **Use project** to apply the preview or **Discard** to keep the current scene. Changing the source or scan settings requires a fresh preview. Failed reloads cannot apply an older result. ZIPs are snapshots and cannot use a Git comparison.
 
 **Git comparison** accepts a branch or a range such as `HEAD~10..HEAD`. Choose a local Git folder or import a remote. In the preview expand **Compare revisions**, pick a branch and click **Reload comparison**. Choose the first and last commits, then reload. The first revision is excluded and the second sets the snapshot. Choose only **To** for all available history up to that revision. HEAD and its ancestors follow the selected branch. This uses a Git archive without switching the working tree. Clear the comparison to return to local saved files. Use a single repository folder when comparing refs. A normal multi-root import shows the merged timeline of matching files across roots.
 
-Evolution follows up to 256 first-parent changes per root. Remote analysis fetches one extra commit for the boundary diff. A shallow boundary with no parent, unavailable history and unmatched files are reported. A change with no matching current file is omitted instead of lighting an unrelated file. Use a full local checkout to compare older refs. Scope and warnings appear with the import.
+Evolution follows up to 256 first-parent changes per root. Remote analysis fetches one extra commit for the boundary diff. A shallow boundary with no parent, unavailable history and unmatched files are reported. Pulse strength and direction use additions and deletions from matched paths only. Deletions or old names without a current path match are omitted. Use a full local checkout to compare older refs. Scope and warnings appear with the import.
 
-**Event inspector** pauses the editor and shows active pulses. Use **Previous**, **Next**, the index and **Locate** to seek recorded events or commits. Execution shows trace names, thread IDs and timings. Evolution shows commit IDs and change counts. The simulation labels retries and verification separately. **Keep the Obsidian geometry** uses the fixed master shape while keeping the selected activity source.
+**Event inspector** pauses the editor and shows active pulses. Use **Previous**, **Next**, the index and **Locate** to seek recorded events or commits. Execution shows trace names, thread IDs and timings. Evolution shows commit IDs and change counts. Very short pulses have a minimum two-frame display window, capped at one loop. The inspector separates source timing from visual duration. **Cycles** controls simulated cycles. Dispatch and parallel work share one combined timing weight. The simulation labels retry lanes and verification separately. **Keep the Obsidian geometry** uses the fixed master shape while keeping the selected activity source.
 
 Recorded traces use up to 16,384 events across threads and time windows. **Files, links and coverage** shows retained and recorded counts per thread. At most 40 pulses are drawn together. More than 16,384 distinct threads cannot all be retained. Names, local paths, commit labels and source-level inspection details stay in memory and are omitted from scene saves. Reimport to see those labels again.
 
@@ -108,7 +118,7 @@ In **Activity → IDEs**, choose **Enable IDE refresh**. The copied window code 
 - In Neovim run `:CodeThreadConnect`, paste the code and use the commands below. `:CodeThreadAuto` toggles refresh of the current buffer after saves. `:CodeThreadDisconnect` clears the connection. Use `:CodeThreadSelection` without a range after leaving visual mode for exact selected characters. Explicit ranges always send complete lines, including `:10,30CodeThreadLines`.
 - Other tools can invoke `CodeThread.exe --refresh CODE --open PATH` or use `--refresh CODE --editor-stdin buffer.rs` and close standard input after sending UTF-8. Buffer input is limited to 16 MiB and 15 seconds.
 
-Refresh preserves camera, shape controls, palette and output settings. If the current mode requires unavailable history or a trace, CodeThread uses Architectural mode. The latest update waits while a job is active. Auto-refresh is off by default.
+Review each refresh in Activity. **Use project** preserves the camera, shape, palette, output and playhead, retaining the mode when supported. The latest update waits while a job or review is active. If clipboard transfer fails, choose **Reveal window code** and select the code manually. Keep it private. Auto-refresh is off by default.
 
 ### Connect an editor
 
@@ -120,7 +130,7 @@ In **Activity → IDEs**, choose the editor or use **Add IDE**. Keep the extract
 - `:CodeThreadSelection` sends the last visual selection. You can also supply a range such as `:10,30CodeThreadSelection`.
 - `:CodeThreadProject` finds a project marker near the current file and falls back to the working directory. Supply a local directory to override it.
 
-**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-0.3.1.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
+**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-0.4.0.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
 
 **Visual Studio and JetBrains** — Choose the preset, then use **Copy program** and **Copy arguments** to configure an external tool in your IDE. They pass the saved solution or project folder.
 
@@ -157,7 +167,7 @@ Run these PowerShell examples from the extracted CodeThread directory. Piping th
 .\CodeThread.exe --scene Obsidian.json --palette "Violet Mint" --png Mint.png | Out-Host
 .\CodeThread.exe --scene examples/Violet-Angular.json --width 7680 --height 4320 --preflight | Out-Host
 .\CodeThread.exe --input .\src --ignore --mode architectural --fixed-weave --check-loop | Out-Host
-.\CodeThread.exe --scene Obsidian.json --speed 2 --repeat 3 --fps 60000/1001 --spin -2 --orbits 0,1,0 --mp4 Motion.mp4 | Out-Host
+.\CodeThread.exe --scene Obsidian.json --speed 2 --reverse --repeat 3 --fps 60000/1001 --spin -2 --orbits 0,1,0 --mp4 Motion.mp4 | Out-Host
 .\CodeThread.exe --background transparent --palette "Violet Mint" --png Overlay.png | Out-Host
 .\CodeThread.exe --background transparent --seconds 4 --mov Layer.mov | Out-Host
 .\CodeThread.exe --background "#102039" --picture .\assets\CodeThread.png --fit contain --opacity 0.25 --png Still.png | Out-Host
@@ -184,7 +194,9 @@ cargo test --release --locked
 cargo clippy --release --locked --all-targets -- -D warnings
 ```
 
-The build produces `target\release\CodeThread.exe`. Project loading, analysis, IDE settings and visual mapping live in `src/project.rs`, `src/structure.rs`, `src/ides.rs` and `src/mapping.rs`. Motion and event logic live in `src/scene.rs` and `src/activity.rs`. Rendering uses `src/gpu.rs`, `src/weave.wgsl` and `src/light.wgsl`. The editor and encoder are in `src/studio.rs` and `src/export.rs`. Rebuild after source or shader changes.
+Run `node --test tools/Test-VSCode-bridge.cjs` to exercise reconnection, pending selections and automatic updates without opening an editor. The Windows tray test in `tools/Measure-CodeThread.ps1` launches a visible test window, minimises it and measures its process before restoring and closing it. Run that test only in an interactive desktop session.
+
+The build produces `target\release\CodeThread.exe`. Project loading, analysis, IDE settings and visual mapping live in `src/project.rs`, `src/structure.rs`, `src/ides.rs` and `src/mapping.rs`. Motion and event logic live in `src/scene.rs` and `src/activity.rs`. Rendering uses `src/gpu.rs`, `src/weave.wgsl` and `src/light.wgsl`. The editor is split across `src/studio.rs`, `src/controls.rs`, `src/session.rs`, `src/motion.rs` and `src/transport.rs`. Export lives in `src/export.rs`. Rebuild after source or shader changes.
 
 
 ## Licence

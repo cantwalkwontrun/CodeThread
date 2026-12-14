@@ -43,6 +43,9 @@ impl Profile {
         if p.name.is_empty() || p.variable.is_empty() || p.variable.contains(['"', '\r', '\n']) {
             return Err("Enter an IDE name and path variable without quotes.".into());
         }
+        if matches!(p.input, Input::Buffer | Input::Folder) {
+            p.extension.clear();
+        }
         if !p
             .extension
             .bytes()
@@ -95,6 +98,16 @@ pub struct Editors {
     error: String,
 }
 impl Editors {
+    fn copy(&mut self, text: String) {
+        self.error = if arboard::Clipboard::new()
+            .and_then(|mut c| c.set_text(text))
+            .is_err()
+        {
+            "Unable to access the Windows clipboard. Try copying again.".into()
+        } else {
+            String::new()
+        };
+    }
     pub fn new() -> Self {
         let path =
             std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("CodeThread/ides.json"));
@@ -203,12 +216,13 @@ impl Editors {
         self.update(next, BUILTINS.len() + index)
     }
     fn form(&mut self, ui: &mut Ui, mut p: Profile) {
-        ui.label("IDE name");
+        let l = ui.label("IDE name");
         ui.add(
             egui::TextEdit::singleline(&mut p.name)
                 .hint_text("e.g. Zed")
                 .char_limit(48),
-        );
+        )
+        .labelled_by(l.id);
         ui.horizontal_wrapped(|ui| {
             for (kind, label) in [
                 (Input::Folder, "Project folder"),
@@ -219,20 +233,22 @@ impl Editors {
                 ui.selectable_value(&mut p.input, kind, label);
             }
         });
-        ui.label("IDE path variable");
+        let l = ui.label("IDE path variable");
         ui.add(
             egui::TextEdit::singleline(&mut p.variable)
                 .hint_text("e.g. $ProjectFileDir$")
                 .char_limit(256),
-        );
+        )
+        .labelled_by(l.id);
         match p.input {
             Input::Marker | Input::File => {
-                ui.label("File picker extension (optional)");
+                let l = ui.label("File picker extension (optional)");
                 ui.add(
                     egui::TextEdit::singleline(&mut p.extension)
                         .hint_text("e.g. myproj")
                         .char_limit(32),
-                );
+                )
+                .labelled_by(l.id);
             }
             Input::Buffer => {
                 ui.small(
@@ -271,6 +287,7 @@ impl Editors {
             .chain(self.profiles.iter().map(|p| p.name.as_str()))
             .collect();
         ui.horizontal(|ui| {
+            let label = ui.label("IDE");
             egui::ComboBox::from_id_salt("ide")
                 .width(190.)
                 .selected_text(names[self.selected])
@@ -278,7 +295,9 @@ impl Editors {
                     for (id, name) in names.iter().enumerate() {
                         ui.selectable_value(&mut self.selected, id, *name);
                     }
-                });
+                })
+                .response
+                .labelled_by(label.id);
             if ui
                 .add_enabled(self.path.is_some(), egui::Button::new("Add IDE"))
                 .clicked()
@@ -300,8 +319,7 @@ impl Editors {
                             .to_string_lossy()
                             .replace('\\', "/")
                             .replace('\'', "\\'");
-                        ui.ctx().copy_text(format!("dofile('{name}')"));
-                        self.error.clear();
+                        self.copy(format!("dofile('{name}')"));
                     } else {
                         self.error = "Keep the ide folder alongside CodeThread.exe.".into();
                     }
@@ -312,10 +330,9 @@ impl Editors {
             1 => {
                 ui.small("In VS Code, use Extensions → Install from VSIX, then run CodeThread: Choose CodeThread.exe.");
                 if ui.button("Copy VSIX path").clicked() {
-                    let path = dir.join("CodeThread-VSCode-0.3.1.vsix");
+                    let path = dir.join("CodeThread-VSCode-0.4.0.vsix");
                     if path.is_file() {
-                        ui.ctx().copy_text(path.display().to_string());
-                        self.error.clear();
+                        self.copy(path.display().to_string());
                     } else {
                         self.error = "Keep the packaged VSIX alongside CodeThread.exe.".into();
                     }
@@ -336,10 +353,10 @@ impl Editors {
         ui.small("Create an external tool in the IDE using these values.");
         ui.horizontal(|ui| {
             if ui.button("Copy program").clicked() {
-                ui.ctx().copy_text(exe.display().to_string());
+                self.copy(exe.display().to_string());
             }
             if ui.button("Copy arguments").clicked() {
-                ui.ctx().copy_text(profile.args());
+                self.copy(profile.args());
             }
         });
         ui.monospace(profile.args());
@@ -375,7 +392,16 @@ impl Editors {
                     self.editing = Some(i);
                     self.draft = Some(profile);
                 }
-                if ui.button("Remove profile").clicked() {
+                let remove_id = ui.scope_id().with(("remove-profile", i));
+                let asking = ui.data(|d| d.get_temp::<bool>(remove_id).unwrap_or(false));
+                if !asking && ui.button("Remove profile").clicked() {
+                    ui.data_mut(|d| d.insert_temp(remove_id, true));
+                }
+                if asking && ui.button("Cancel").clicked() {
+                    ui.data_mut(|d| d.remove::<bool>(remove_id));
+                }
+                if asking && ui.button("Confirm removal").clicked() {
+                    ui.data_mut(|d| d.remove::<bool>(remove_id));
                     let mut next = self.profiles.clone();
                     next.remove(i);
                     if let Err(e) = self.update(next, 0) {
@@ -455,4 +481,18 @@ mod tests {
         assert!(b.commit(&profile("Stale A")).is_err());
         assert_eq!(read(&path).unwrap()[1].name, "B");
     }
+}
+
+#[test]
+fn irrelevant_extension_is_removed() {
+    let mut p = Profile {
+        name: "Editor".into(),
+        variable: "$Project$".into(),
+        input: Input::Folder,
+        extension: "*.rs".into(),
+        ..Default::default()
+    };
+    assert!(p.checked().unwrap().extension.is_empty());
+    p.input = Input::File;
+    assert!(p.checked().is_err());
 }

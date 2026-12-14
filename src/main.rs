@@ -4,6 +4,7 @@ mod background;
 mod brand;
 mod bridge;
 mod camera;
+mod child_job;
 use background::{Background, Fit, Picture};
 mod export;
 mod gpu;
@@ -18,7 +19,7 @@ mod structure;
 mod studio;
 use scene::Scene;
 use std::path::{Path, PathBuf};
-const USAGE: &str = "CodeThread 0.3.1   •   Obsidian Weave\nRun without options for the editor.\n--scene FILE.json   --input PATH_OR_ZIP   --repo HTTPS_URL   --private   --trace JSON\n--open PATH   --project-file PATH (open parent folder in editor)   --editor-stdin FILENAME (source on stdin)\n--mode obsidian|architectural|execution|evolution   --manual-detail   --text STRING\n--list-palettes   --palette NAME\n--width N   --height N   --seconds N   --fps N   --seed N\n--filaments N   --sections N   --samples N   --cycles N   --crf N\n--save FILE.json   --png FILE.png   --frame N   --mp4 FILE.mp4\n--background vignette|solid|#RRGGBB|transparent   --picture IMAGE   --fit cover|contain|stretch   --opacity 0..1\n--fps 1..1000 or 60000/1001   --speed 0.125..32   --auto-motion 0..4   --auto-cycles 1..16\n--camera YAW,TILT,ZOOM   --camera-sweep DEGREES   --camera-tilt DEGREES   --camera-push 0..0.8   --camera-cycles N   --camera-turns N   --repeat 1..100\n--twist N   --drift N   --rotation XW,YZ,ZW   --spin N   --orbits XW,YZ,ZW   --swings XW,YZ,ZW   --straight 0..1   --square 0..1   --profile-square 0..1\n--fixed-weave   --branch NAME   --range TO|FROM..TO   --ignore   --refresh CODE --open PATH\n--sequence NEW_FOLDER   --mov ALPHA.mov   --preflight   --check-loop\nExisting output files are protected.";
+const USAGE: &str = "CodeThread 0.4.0   •   Obsidian Weave\nRun without options for the editor.\n--scene FILE.json   --input PATH_OR_ZIP   --repo HTTPS_URL   --private   --trace JSON\n--open PATH   --project-file PATH (open parent folder in editor)   --editor-stdin FILENAME (source on stdin)\n--mode obsidian|architectural|execution|evolution   --manual-detail   --text STRING\n--list-palettes   --palette NAME\n--width N   --height N   --seconds N   --fps N   --seed N\n--filaments N   --sections N   --samples N   --cycles N   --crf N\n--save FILE.json   --png FILE.png   --frame N   --mp4 FILE.mp4\n--background vignette|solid|#RRGGBB|transparent   --picture IMAGE   --fit cover|contain|stretch   --opacity 0..1\n--fps 1..1000 or 60000/1001   --speed 0.125..32   --auto-motion 0..4   --auto-cycles 1..16   --reverse\n--camera YAW,TILT,ZOOM   --camera-sweep DEGREES   --camera-tilt DEGREES   --camera-push 0..0.8   --camera-cycles N   --camera-turns N   --repeat 1..100\n--twist N   --drift N   --rotation XW,YZ,ZW   --spin N   --orbits XW,YZ,ZW   --swings XW,YZ,ZW   --straight 0..1   --square 0..1   --profile-square 0..1\n--fixed-weave   --branch NAME   --range TO|FROM..TO   --ignore   --refresh CODE --open PATH\n--sequence NEW_FOLDER   --mov ALPHA.mov   --preflight   --check-loop\nExisting output files are protected.";
 fn main() {
     let first = std::env::args_os().nth(1);
     if first.is_none()
@@ -91,64 +92,59 @@ fn cli() -> Result<(), String> {
     let mut check = false;
     let mut preflight = false;
     let mut sequence = None;
-    let mut opts = args.iter();
-    let mut auth = false;
-    let mut opt = project::Options::default();
-    while let Some(flag) = opts.next() {
-        match flag.as_str() {
-            "--private" => auth = true,
-            "--ignore" => opt.ignore = true,
-            "--branch" => opt.branch = opts.next().ok_or("Missing branch")?.clone(),
-            "--range" => opt.range = opts.next().ok_or("Missing range")?.clone(),
-            "--preflight" | "--fixed-weave" => {}
-            "--manual-detail" | "--list-palettes" | "--check-loop" => {}
-            _ => {
-                opts.next();
-            }
-        }
+    enum Action<'a> {
+        Fixed,
+        Reverse,
+        Set(&'a String, &'a String),
     }
+    let mut auth = false;
     let mut mode = None;
     let mut manual = false;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--help" || arg == "-h" {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        if arg == "--list-palettes" {
-            for item in palettes::library() {
-                println!("{}", item.name);
+    let mut opt = project::Options::default();
+    let mut actions = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("Missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
             }
-            return Ok(());
+            "--list-palettes" => {
+                for item in palettes::library() {
+                    println!("{}", item.name);
+                }
+                return Ok(());
+            }
+            "--private" => auth = true,
+            "--ignore" => opt.ignore = true,
+            "--branch" => opt.branch = value()?.clone(),
+            "--range" => opt.range = value()?.clone(),
+            "--manual-detail" => manual = true,
+            "--preflight" => preflight = true,
+            "--check-loop" => check = true,
+            "--fixed-weave" => actions.push(Action::Fixed),
+            "--reverse" => actions.push(Action::Reverse),
+            _ => actions.push(Action::Set(arg, value()?)),
         }
-        if arg == "--preflight" {
-            preflight = true;
-            continue;
-        }
-        if arg == "--check-loop" {
-            check = true;
-            continue;
-        }
-        if arg == "--fixed-weave" {
-            s.fixed_weave = true;
-            continue;
-        }
-        if arg == "--ignore" {
-            continue;
-        }
-        if arg == "--private" {
-            continue;
-        }
-        if arg == "--manual-detail" {
-            manual = true;
-            continue;
-        }
-        let v = iter
-            .next()
-            .ok_or_else(|| format!("Missing value for {arg}"))?;
+    }
+    for action in actions {
+        let (arg, v) = match action {
+            Action::Fixed => {
+                s.fixed_weave = true;
+                continue;
+            }
+            Action::Reverse => {
+                s.reverse = true;
+                continue;
+            }
+            Action::Set(a, v) => (a, v),
+        };
         let num = || v.parse::<u32>().map_err(|_| format!("Bad number {v}"));
         match arg.as_str() {
-            "--branch" | "--range" => {}
             "--scene" => s = export::load(Path::new(v))?,
             "--input" if !v.starts_with("https://") => {
                 s.workflow = activity::scan_options(Path::new(v), &opt, || false)?
@@ -182,7 +178,10 @@ fn cli() -> Result<(), String> {
             "--fps" => s.set_rate(v)?,
             "--sequence" => sequence = Some(PathBuf::from(v)),
             "--repeat" => s.repeats = num()?,
-            "--auto-motion" => s.auto_motion = v.parse().map_err(|_| "Bad automation strength")?,
+            "--auto-motion" => {
+                s.mute_motion = false;
+                s.auto_motion = v.parse().map_err(|_| "Bad automation strength")?;
+            }
             "--auto-cycles" => s.auto_cycles = v.parse().map_err(|_| "Bad automation cycles")?,
             "--speed" => s.speed = v.parse().map_err(|_| "Bad speed")?,
             "--straight" => s.straight = v.parse().map_err(|_| "Bad straightness")?,
@@ -288,6 +287,12 @@ fn cli() -> Result<(), String> {
         return Err("Use --mov for transparent video or --mp4 with an opaque background.".into());
     }
     s.validate()?;
+    if movie.is_some() {
+        s.video_ready()?;
+    }
+    if let Some(hint) = s.sampling_hint() {
+        eprintln!("{hint}");
+    }
     let p = &s.workflow.profile;
     let (sections, strands) = s.counts();
     println!(
@@ -398,6 +403,7 @@ mod tests {
     }
     #[test]
     fn renderer() {
+        let _adapter = crate::gpu::test_adapter();
         let mut gpu = gpu::Renderer::new().unwrap();
         let mut s = Scene {
             width: 656,

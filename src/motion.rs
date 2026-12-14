@@ -1,0 +1,649 @@
+use super::*;
+use crate::camera::{Camera, Key as CameraKey};
+
+#[derive(PartialEq, Clone, Copy)]
+enum Stage {
+    Rehearse,
+    Counting,
+    Capture,
+    Review,
+}
+pub(super) struct Take {
+    original: Camera,
+    time: f64,
+    playing: bool,
+    stage: Stage,
+    remaining: f64,
+    keys: Vec<CameraKey>,
+}
+const RETURN: f64 = 0.92;
+impl Take {
+    pub(super) fn label(&self) -> &'static str {
+        match self.stage {
+            Stage::Rehearse => "Rehearsal",
+            Stage::Counting => "Get ready",
+            Stage::Capture => "Recording camera",
+            Stage::Review => "Review take",
+        }
+    }
+    pub(super) fn reviewing(&self) -> bool {
+        self.stage == Stage::Review
+    }
+}
+fn stationary(keys: &[CameraKey]) -> bool {
+    keys.windows(2).all(|pair| pair[0].view == pair[1].view)
+}
+fn source_frame(phase: f64, n: u32) -> u32 {
+    ((phase * n as f64).round() as u32).min(n - 1)
+}
+fn view_sliders(ui: &mut Ui, view: &mut [f32; 3]) {
+    value_reset(
+        ui,
+        "View angle °",
+        &mut view[0],
+        -360.0..=360.,
+        ORIGINAL.camera.view[0],
+    );
+    value_reset(
+        ui,
+        "Tilt °",
+        &mut view[1],
+        -180.0..=180.,
+        ORIGINAL.camera.view[1],
+    );
+    value_reset(
+        ui,
+        "Zoom ×",
+        &mut view[2],
+        0.1..=5.,
+        ORIGINAL.camera.view[2],
+    );
+}
+pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
+    ui.horizontal(|ui| {
+        let label = ui.label("Loop speed");
+        ui.spacing_mut().slider_width = 124.;
+        ui.add(
+            Slider::new(&mut s.speed, 0.125..=32.)
+                .logarithmic(true)
+                .suffix("×")
+                .max_decimals(3),
+        )
+        .labelled_by(label.id);
+        if ui
+            .button("1×")
+            .on_hover_text("Restore normal speed")
+            .clicked()
+        {
+            s.speed = 1.;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut s.reverse, "Reverse");
+        ui.label(format!(
+            "{:.3} s  ·  {} frames per loop",
+            s.period(),
+            s.count()
+        ));
+    });
+    if let Some(msg) = s.sampling_hint() {
+        ui.colored_label(AMBER, msg);
+        if s.count() < 4 && ui.button("Use at least four frames").clicked() {
+            s.speed = 1.;
+            s.seconds = s.seconds.max((4. / s.rate()).ceil() as u32);
+        }
+    }
+}
+
+impl Studio {
+    pub(super) fn begin_take(&mut self, rehearse: bool) {
+        if self.rate_error.is_some()
+            || self.scene.validate().is_err()
+            || self.scene.count() < 4
+            || self.take.is_some()
+            || self.job.is_some()
+            || self.preview_error.is_some()
+        {
+            return;
+        }
+        let camera = &mut self.scene.camera;
+        let original = camera.clone();
+        let initial = original.recorded(0.);
+        camera.replay = false;
+        camera.view = initial;
+        self.take = Some(Take {
+            original,
+            time: self.time,
+            playing: self.playing,
+            stage: if rehearse {
+                Stage::Rehearse
+            } else if self.countdown {
+                Stage::Counting
+            } else {
+                Stage::Capture
+            },
+            remaining: 3.,
+            keys: vec![CameraKey {
+                phase: 0.,
+                view: initial,
+            }],
+        });
+        self.playing = true;
+        self.time = 0.;
+        self.last = None;
+    }
+    pub(super) fn discard_take(&mut self) {
+        if let Some(take) = self.take.take() {
+            self.scene.camera = take.original;
+            self.time = take.time;
+            self.playing = take.playing;
+            self.last = None;
+        }
+    }
+    pub(super) fn keep_take(&mut self) {
+        if !self.take.as_ref().is_some_and(Take::reviewing) {
+            return;
+        }
+        let take = self.take.take().unwrap();
+        self.camera_undo = Some(take.original);
+        self.playing = false;
+        self.time = 0.;
+        self.last = None;
+        self.note(Ok("Take kept. Save as stores the path in the scene.".into()));
+    }
+    pub(super) fn record_view(&mut self, stop: bool) {
+        let n = self.scene.count();
+        let phase = self.frame() as f64 / n as f64;
+        let period = self.scene.period();
+        let Some(take) = &mut self.take else { return };
+        if take.stage != Stage::Capture {
+            return;
+        }
+        let cam = &mut self.scene.camera;
+        let keys = &mut take.keys;
+        if self.time < period * RETURN
+            && let Some(last) = keys.last_mut()
+        {
+            if phase == last.phase {
+                last.view = cam.view;
+            } else if phase > last.phase
+                && (phase - last.phase >= (1. / (60. * period)).max(1. / 4096.) * 0.99999 || stop)
+            {
+                keys.push(CameraKey {
+                    phase,
+                    view: cam.view,
+                });
+            }
+        }
+        if stop || self.time >= period * RETURN {
+            let mut path = std::mem::take(keys);
+            if self.scene.reverse {
+                for k in &mut path[1..] {
+                    k.phase = 1. - k.phase;
+                }
+                path[1..].reverse();
+            }
+            cam.path = Arc::new(path);
+            cam.replay = true;
+            take.stage = Stage::Review;
+            self.playing = true;
+            self.time = 0.;
+            self.last = None;
+            self.key_index = 0;
+        }
+    }
+    pub(super) fn advance_clock(&mut self, dt: f64) {
+        if !self.playing || self.job.is_some() || self.confirm.is_some() {
+            return;
+        }
+        let mut elapsed = dt;
+        if let Some(t) = &mut self.take
+            && t.stage == Stage::Counting
+        {
+            t.remaining -= dt;
+            if t.remaining > 0. {
+                return;
+            }
+            elapsed = -t.remaining;
+            t.stage = Stage::Capture;
+        }
+        self.time += elapsed;
+        let period = self.scene.period();
+        if self.time >= period * RETURN {
+            self.record_view(true);
+        }
+        if self.time >= period {
+            if self.looping || self.take.is_some() {
+                self.time %= period;
+            } else {
+                self.time = (self.scene.count() - 1) as f64 / self.scene.rate();
+                self.playing = false;
+            }
+        }
+    }
+    pub(super) fn take_panel(&mut self, ui: &mut Ui) {
+        let Some(t) = self.take.as_ref() else { return };
+        let stage = t.stage;
+        title(ui, t.label());
+        if self.preview_error.is_some() {
+            ui.colored_label(
+                AMBER,
+                "Preview unavailable. Discard this pass and check the renderer.",
+            );
+        }
+        if stage == Stage::Review {
+            ui.label(format!(
+                "{} keys  ·  {:.2} s loop",
+                self.scene.camera.path.len(),
+                self.scene.period()
+            ));
+            if stationary(&self.scene.camera.path) {
+                ui.colored_label(AMBER,"No manual movement detected. Keeping this replaces the previous path with a stationary view.");
+            }
+            if ui
+                .button(if self.playing {
+                    "Pause review"
+                } else {
+                    "Play review"
+                })
+                .clicked()
+            {
+                self.toggle_playback();
+            }
+            if ui
+                .add_enabled(
+                    self.preview_error.is_none(),
+                    Button::new(RichText::new("Keep take").color(INK)).fill(MINT),
+                )
+                .clicked()
+            {
+                self.keep_take();
+                return;
+            }
+        } else {
+            if stage == Stage::Counting {
+                ui.heading(format!("Starting in {:.0}", t.remaining.ceil()));
+            }
+            if stage == Stage::Rehearse {
+                ui.label("Try a move without recording. Your previous take is safe.");
+            } else {
+                ui.label("Move the sliders. The last 8% returns to your first view.");
+            }
+            ui.add_enabled_ui(stage != Stage::Counting, |ui| {
+                view_sliders(ui, &mut self.scene.camera.view)
+            });
+            if stage == Stage::Capture && ui.button("Stop and review").clicked() {
+                self.record_view(true);
+            }
+        }
+        if matches!(stage, Stage::Review | Stage::Rehearse)
+            && ui
+                .button(if stage == Stage::Review {
+                    "Retake"
+                } else {
+                    "Start recording"
+                })
+                .clicked()
+        {
+            self.discard_take();
+            self.begin_take(false);
+        }
+        if ui.button("Discard   Esc").clicked() {
+            self.discard_take();
+        }
+    }
+    pub(super) fn take_transport(&mut self, ui: &mut Ui) {
+        let Some(t) = &self.take else { return };
+        ui.label(format!(
+            "{}   ·   {:.2} / {:.2} s",
+            t.label(),
+            self.time,
+            self.scene.period()
+        ));
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.), Sense::hover());
+        ui.painter()
+            .rect_filled(bar, 3., Color32::from_rgb(35, 52, 68));
+        let at = |x: f64| bar.left() + bar.width() * x as f32;
+        ui.painter().rect_filled(
+            Rect::from_min_max(pos2(at(RETURN), bar.top()), bar.max),
+            2.,
+            Color32::from_rgb(135, 99, 58),
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                bar.min,
+                pos2(at(self.time / self.scene.period()), bar.bottom()),
+            ),
+            2.,
+            MINT,
+        );
+        ui.small("Amber region   ·   automatic return");
+    }
+    fn key_editor(&mut self, ui: &mut Ui) {
+        let s = &mut self.scene;
+        let n = s.count();
+        let phase = s.phase(s.frame_at(self.time));
+        let now = s.camera.recorded(phase);
+        let c = &mut s.camera;
+        ui.small("Set a view at the playhead. Select a key to edit its time and framing.");
+        if ui.button("Add key at playhead").clicked() {
+            self.camera_undo = Some(c.clone());
+            let keys = Arc::make_mut(&mut c.path);
+            let i = keys.partition_point(|key| key.phase < phase);
+            if let Some(existing) = keys.iter().position(|k| (k.phase - phase).abs() < 1e-9) {
+                self.key_index = existing;
+            } else if keys.len() < 4096 {
+                keys.insert(i, CameraKey { phase, view: now });
+                self.key_index = i;
+            } else {
+                self.error = true;
+                self.note = "The camera path already has 4096 keys.".into();
+            }
+            c.replay = true;
+            self.playing = false;
+        }
+        let len = c.path.len();
+        if len == 0 {
+            return;
+        }
+        self.key_index = self.key_index.min(len - 1);
+        let mut number = self.key_index + 1;
+        let mut seek = false;
+        ui.horizontal(|ui| {
+            let label = ui.label("Key");
+            if ui
+                .add(DragValue::new(&mut number).range(1..=len))
+                .labelled_by(label.id)
+                .changed()
+            {
+                self.key_index = number - 1;
+                seek = true;
+            }
+            ui.label(format!("of {len}"));
+            seek |= ui.button("Go to key").clicked();
+        });
+        let i = self.key_index;
+        let mut k = c.path[i].clone();
+        let rate = s.fps as f64 / s.fps_den as f64;
+        let mut at = source_frame(k.phase, n);
+        ui.horizontal(|ui| {
+            let l = ui.label("Source frame");
+            if ui
+                .add(DragValue::new(&mut at).range(0..=n - 1))
+                .labelled_by(l.id)
+                .changed()
+            {
+                let p = at as f64 / n as f64;
+                if c.path
+                    .iter()
+                    .enumerate()
+                    .any(|(j, x)| i != j && (p - x.phase).abs() < 1e-9)
+                {
+                    ui.colored_label(AMBER, "Key exists");
+                } else {
+                    k.phase = p;
+                    seek = true;
+                }
+            }
+        });
+        view_sliders(ui, &mut k.view);
+        if k != c.path[i] {
+            self.camera_undo = Some(c.clone());
+            let keys = Arc::make_mut(&mut c.path);
+            keys[i] = k.clone();
+            keys.sort_by(|a, b| a.phase.total_cmp(&b.phase));
+            self.key_index = keys.partition_point(|x| x.phase < k.phase);
+            seek = true;
+        }
+        if seek {
+            let frame = source_frame(k.phase, n);
+            self.time = if s.reverse { (n - frame) % n } else { frame } as f64 / rate;
+            self.playing = false;
+            c.replay = true;
+        }
+        if ui.button("Remove selected key").clicked() {
+            self.camera_undo = Some(c.clone());
+            Arc::make_mut(&mut c.path).remove(self.key_index);
+            c.replay = !c.path.is_empty();
+        }
+    }
+    fn camera_panel(&mut self, ui: &mut Ui) {
+        let phase = self.scene.phase(self.frame());
+        let c = &mut self.scene.camera;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut c.replay, false, "Manual view");
+            ui.add_enabled_ui(!c.path.is_empty(), |ui| {
+                ui.selectable_value(&mut c.replay, true, "Recorded path");
+            });
+        });
+        if !c.replay {
+            view_sliders(ui, &mut c.view);
+        }
+        ui.checkbox(&mut c.automate, "Automate camera");
+        if c.automate {
+            ui.small("The sweep adds to the selected view.");
+            value_reset(
+                ui,
+                "Sweep °",
+                &mut c.sweep,
+                -360.0..=360.,
+                ORIGINAL.camera.sweep,
+            );
+            value_reset(
+                ui,
+                "Tilt range °",
+                &mut c.lift,
+                -180.0..=180.,
+                ORIGINAL.camera.lift,
+            );
+            value_reset(
+                ui,
+                "Zoom travel",
+                &mut c.push,
+                0.0..=0.8,
+                ORIGINAL.camera.push,
+            );
+            value_reset(
+                ui,
+                "Sweep cycles",
+                &mut c.cycles,
+                1..=32,
+                ORIGINAL.camera.cycles,
+            );
+            value_reset(
+                ui,
+                "Full turns",
+                &mut c.turns,
+                -32..=32,
+                ORIGINAL.camera.turns,
+            );
+        }
+        let v = c.uniform(phase);
+        ui.label(
+            RichText::new(format!(
+                "View   {:.1}°   /   {:.1}°   /   {:.2}×",
+                v[0].to_degrees(),
+                v[1].to_degrees(),
+                v[2]
+            ))
+            .color(MINT),
+        );
+        let has = !c.path.is_empty();
+        let ready = self.rate_error.is_none()
+            && self.scene.validate().is_ok()
+            && self.scene.count() >= 4
+            && self.preview_error.is_none()
+            && self.texture.is_some()
+            && self.presented.as_ref() == Some(&self.scene.preview(1280));
+        if self.rate_error.is_some() {
+            ui.colored_label(AMBER, "Correct the frame rate in Output before recording.");
+        } else if !ready
+            && (self.scene.validate().is_err()
+                || self.scene.count() < 4
+                || self.preview_error.is_some())
+        {
+            ui.colored_label(
+                AMBER,
+                "Recording needs a valid preview with at least four frames.",
+            );
+        }
+        ui.checkbox(&mut self.countdown, "3 second countdown");
+        ui.add_enabled_ui(ready, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Rehearse").clicked() {
+                    self.begin_take(true);
+                }
+                if ui
+                    .button(if has {
+                        "Record new take"
+                    } else {
+                        "Record camera"
+                    })
+                    .clicked()
+                {
+                    self.begin_take(false);
+                }
+            })
+        });
+        if self.take.is_some() {
+            return;
+        }
+        ui.collapsing("Keyframes and easing", |ui| {
+            ui.horizontal(|ui| {
+                use crate::camera::Ease;
+                ui.label("Easing");
+                for (v, name) in [
+                    (Ease::Smooth, "Smooth"),
+                    (Ease::Linear, "Linear"),
+                    (Ease::InOut, "Ease in/out"),
+                ] {
+                    ui.selectable_value(&mut self.scene.camera.ease, v, name);
+                }
+            });
+            self.key_editor(ui);
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Reset camera").clicked() {
+                self.camera_undo = Some(std::mem::take(&mut self.scene.camera));
+            }
+            if ui
+                .add_enabled(self.camera_undo.is_some(), Button::new("Undo camera"))
+                .clicked()
+                && let Some(cam) = self.camera_undo.take()
+            {
+                self.scene.camera = cam;
+            }
+        });
+    }
+    pub(super) fn motion(&mut self, ui: &mut Ui) {
+        title(ui, "LOOP");
+        speed(ui, &mut self.scene);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.motion_tab, 0, "Geometry");
+            ui.selectable_value(&mut self.motion_tab, 1, "Camera view");
+        });
+        if self.motion_tab == 1 {
+            self.camera_panel(ui);
+            return;
+        }
+        title(ui, "MOVEMENT PRESETS");
+        ui.small("Changes plane motion, drift, spin and automation. Camera, source and timing stay unchanged.");
+        let s = &mut self.scene;
+        ui.horizontal_wrapped(|ui| {
+            for (name, angles, drift, spin, orbits, strength, cycles) in [
+                ("Original", [18., 15., 26.], 1., 1, [0; 3], 0., 1),
+                ("Gentle", [9., 6., 11.], 0.6, 1, [0; 3], 0.45, 1),
+                ("Orbit", [26., 14., 20.], 1.2, -2, [1, 0, 0], 0.7, 1),
+                ("Fold", [70., -42., 68.], 2., 3, [0, 0, -1], 1.25, 2),
+                ("Extreme", [145., 110., -165.], 4., -6, [1, -2, 1], 2.6, 3),
+            ] {
+                let active = s.rotation == angles
+                    && s.motion == drift
+                    && s.spin == spin
+                    && s.orbits == orbits
+                    && s.auto_motion == strength
+                    && s.auto_cycles == cycles
+                    && !s.mute_motion
+                    && s.swings == [1, 1, 2];
+                if ui.selectable_label(active, name).clicked() {
+                    s.rotation = angles;
+                    s.motion = drift;
+                    s.spin = spin;
+                    s.orbits = orbits;
+                    s.swings = [1, 1, 2];
+                    s.auto_motion = strength;
+                    s.mute_motion = false;
+                    s.auto_cycles = cycles;
+                }
+            }
+        });
+        ui.separator();
+        let mut active = !s.mute_motion && s.auto_motion > 0.;
+        if ui.checkbox(&mut active, "Automate motion").changed() {
+            s.mute_motion = !active;
+            if active && s.auto_motion == 0. {
+                s.auto_motion = 1.;
+            }
+        }
+        if active {
+            value_reset(ui, "Strength", &mut s.auto_motion, 0.05..=4., 1.);
+            value_reset(
+                ui,
+                "Geometry cycles",
+                &mut s.auto_cycles,
+                1..=16,
+                ORIGINAL.auto_cycles,
+            );
+            ui.small("The seed sets the rhythm of angles, drift and spin.");
+        }
+        title(ui, "4D MOTION");
+        for (i, name) in ["XW degrees", "YZ degrees", "ZW degrees"]
+            .iter()
+            .enumerate()
+        {
+            value_reset(
+                ui,
+                name,
+                &mut s.rotation[i],
+                -720.0..=720.,
+                ORIGINAL.rotation[i],
+            );
+        }
+        value_reset(ui, "Drift", &mut s.motion, 0.0..=8., ORIGINAL.motion);
+        value_reset(ui, "Bundle spin", &mut s.spin, -128..=128, ORIGINAL.spin);
+        ui.collapsing("Plane turns and swings", |ui| {
+            ui.small(
+                "Whole turns and oscillations per loop. Negative values reverse the direction.",
+            );
+            for (i, plane) in ["XW", "YZ", "ZW"].iter().enumerate() {
+                value_reset(
+                    ui,
+                    &format!("{plane} turns"),
+                    &mut s.orbits[i],
+                    -128..=128,
+                    ORIGINAL.orbits[i],
+                );
+                value_reset(
+                    ui,
+                    &format!("{plane} swings"),
+                    &mut s.swings[i],
+                    -128..=128,
+                    ORIGINAL.swings[i],
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn short_loop_end_and_stationary_draft() {
+    assert_eq!(source_frame(0.99, 10), 9);
+    let mut a = Studio::new().unwrap();
+    a.countdown = false;
+    a.begin_take(false);
+    a.scene.camera.view[0] = 22.;
+    a.record_view(true);
+    assert!(stationary(&a.scene.camera.path));
+    assert_eq!(a.scene.camera.path[0].view[0], 22.);
+}

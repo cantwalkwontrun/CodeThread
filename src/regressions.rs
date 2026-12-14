@@ -184,6 +184,7 @@ fn high_rate() {
 }
 #[test]
 fn backgrounds_and_seeds() {
+    let _adapter = crate::gpu::test_adapter();
     use crate::{Background, gpu::Renderer};
     let mut r = Renderer::new().unwrap();
     let mut s = Scene {
@@ -212,6 +213,7 @@ fn backgrounds_and_seeds() {
 
 #[test]
 fn reverse_lane_and_picture() {
+    let _adapter = crate::gpu::test_adapter();
     use crate::{Background, Picture, gpu::Renderer};
     let mut r = Renderer::new().unwrap();
     let mut scene = Scene {
@@ -291,6 +293,7 @@ fn reject_overflowing_scene() {
 
 #[test]
 fn workflow_pulses_change_the_render_and_repeat_with_automation() {
+    let _adapter = crate::gpu::test_adapter();
     let mut r = crate::gpu::Renderer::new().unwrap();
     let mut s = Scene {
         width: 480,
@@ -307,4 +310,220 @@ fn workflow_pulses_change_the_render_and_repeat_with_automation() {
     let brighter = lit.iter().zip(&unlit).filter(|(x, y)| x > y).count();
     assert!(brighter > 100);
     assert!(brighter < lit.len() / 2);
+}
+
+#[test]
+fn accepted_documents_only() {
+    use crate::export::{load, save};
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("test.json");
+    for json in [
+        "{}",
+        r#"{"name":"package","version":1}"#,
+        r#"{"traceEvents":[]}"#,
+        r#"{"format":"CodeThread","version":10}"#,
+    ] {
+        fs::write(&path, json).unwrap();
+        assert!(load(&path).is_err());
+    }
+    let mut s = load(Path::new("Obsidian.json")).unwrap();
+    for item in fs::read_dir("examples").unwrap() {
+        let file = item.unwrap().path();
+        if file.extension().is_some_and(|e| e == "json") && !file.ends_with("sample-trace.json") {
+            let old = load(&file).unwrap();
+            if file.ends_with("CodeThread-source.json") {
+                assert!(old.workflow.files > 0);
+                assert!(old.workflow.profile.local.included.is_empty());
+            }
+        }
+    }
+    s.auto_motion = 2.7;
+    s.mute_motion = true;
+    s.reverse = true;
+    s.auto_cycles = 3;
+    let path = tmp.path().join("new.json");
+    save(&path, &s).unwrap();
+    assert!(save(&path, &Scene::default()).is_err());
+    let mut loaded = load(&path).unwrap();
+    assert_eq!(loaded, s);
+    s.mute_motion = false;
+    loaded.mute_motion = false;
+    assert_eq!(loaded.movement(0.23), s.movement(0.23));
+}
+#[test]
+fn relative_dotted_import_and_self_return() {
+    let mut index = crate::structure::Index::default();
+    for (file, text) in [
+        ("a.js", "import x from './name.test';"),
+        ("name.test.js", "export default 1;"),
+        ("x/name.test.js", "export default 2;"),
+        ("x/a.js", "import x from './name.test';"),
+        ("z/b.js", "import x from './name.test';"),
+        ("z/i.ts", "import x from './lib';"),
+        ("z/lib/index.ts", "export default 1;"),
+    ] {
+        index.add(file, text, text.len() as u64);
+    }
+    let mut p = index.finish();
+    let imports = p
+        .edges
+        .iter()
+        .filter(|e| e.imports != 0)
+        .map(|e| (e.from, e.to))
+        .collect::<Vec<_>>();
+    assert_eq!(imports, vec![(0, 1), (3, 2), (5, 6)]);
+    p.modules[0].recursive = 1;
+    let mut s = Scene {
+        mode: Mode::Architectural,
+        ..Default::default()
+    };
+    s.workflow.profile = p.into();
+    let events = s.traffic(0.11);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.reverse && e.source == 0 && e.target == 0)
+    );
+}
+#[test]
+fn ignored_deletion_cannot_reverse_git_activity() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    git(p, &["init", "-q"]);
+    fs::write(p.join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(p.join("skip.rs"), "// remove\n".repeat(100)).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-qm", "base"]);
+    fs::write(p.join("main.rs"), "fn main() {}\nfn added() {}\n").unwrap();
+    fs::write(p.join("skip.rs"), "// removed\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-qm", "change"]);
+    fs::write(p.join(".gitignore"), "skip.rs\n").unwrap();
+    let w = activity::scan_options(
+        p,
+        &Options {
+            ignore: true,
+            ..Default::default()
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(w.profile.commits.len(), 2);
+    assert!(!w.profile.commits[1].reverse);
+}
+#[test]
+fn timing_aliases_and_extreme_aspects() {
+    let mut s = Scene {
+        seconds: 1,
+        speed: 32.,
+        ..Default::default()
+    };
+    assert_eq!(s.count(), 1);
+    assert!(s.video_ready().is_err());
+    s.validate().unwrap();
+    s.speed = 1.;
+    s.twist = 64;
+    s.sections = 3;
+    s.samples = 24;
+    assert!(s.sampling_hint().is_some());
+    s.samples = 44;
+    assert!(s.sampling_hint().is_none());
+    s.spin = 15;
+    assert!(s.sampling_hint().is_some());
+    s.spin = 1;
+    s.camera.automate = true;
+    s.camera.turns = 15;
+    assert!(s.sampling_hint().is_some());
+    for (w, h) in [(4096, 64), (64, 4096), (32768, 64)] {
+        s.width = w;
+        s.height = h;
+        for limit in [640, 1280, 1920] {
+            let small = s.preview(limit);
+            let short = small.width.min(small.height) as f64;
+            assert!((short - 64. * limit as f64 / w.max(h) as f64).abs() <= 0.5);
+        }
+    }
+}
+#[test]
+fn only_actual_retry_lane_marked() {
+    let s = Scene::default();
+    let events = s.traffic(s.phase(309) as f32);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.status.contains("retry scheduled"))
+            .map(|e| e.lane)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+}
+#[test]
+fn both_brief_events_illuminate_forward_and_reverse() {
+    let _adapter = crate::gpu::test_adapter();
+    use crate::{gpu::Renderer, mapping::locate};
+    let mut s = Scene {
+        mode: Mode::Execution,
+        width: 640,
+        height: 360,
+        seconds: 1,
+        ..Default::default()
+    };
+    s.workflow = project::trace(Path::new("examples/sample-trace.json"), || false).unwrap();
+    let p = std::sync::Arc::make_mut(&mut s.workflow.profile);
+    p.trace.truncate(2);
+    assert_eq!(p.trace.len(), 2);
+    for (i, x) in p.trace.iter_mut().enumerate() {
+        x.duration = 0.0001;
+        x.start = 0.019 + 0.5 * i as f32;
+    }
+    let mut r = Renderer::new().unwrap();
+    for rate in [24, 30, 60] {
+        s.fps = rate;
+        for reverse in [true, false] {
+            s.reverse = reverse;
+            for (i, x) in s.workflow.profile.trace.iter().enumerate() {
+                let f = locate(x, &s);
+                let events = s.traffic(s.phase(f) as f32);
+                assert!(events.iter().any(|e| e.source == i && e.strength > 0.));
+                if !reverse {
+                    let mut muted = s.clone();
+                    std::sync::Arc::make_mut(&mut muted.workflow.profile).trace[i].strength = 0.;
+                    assert!(r.draw(&s, f).unwrap() != r.draw(&muted, f).unwrap());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn verification_is_relative_to_the_launch() {
+    let s = Scene::default();
+    let mut wrapped = false;
+    for f in 0..s.count() {
+        for e in s.traffic(s.phase(f) as f32) {
+            if e.source == 0 {
+                assert_eq!(e.status, "In progress", "frame {f}");
+            }
+            if e.source == 10 || e.source == 11 {
+                assert_eq!(e.status, "Verified", "frame {f}");
+                wrapped |= f < s.count() / s.cycles;
+            }
+        }
+    }
+    assert!(wrapped);
+}
+#[test]
+fn exclusion_count_survives_scene_save_without_paths() {
+    let d = tempdir().unwrap();
+    fs::create_dir(d.path().join("node_modules")).unwrap();
+    fs::write(d.path().join("hello.rs"), "fn main() {}").unwrap();
+    let scene = Scene {
+        workflow: activity::scan(d.path()).unwrap(),
+        ..Default::default()
+    };
+    let saved = d.path().join("scene.json");
+    crate::export::save(&saved, &scene).unwrap();
+    let loaded = crate::export::load(&saved).unwrap();
+    assert_eq!(loaded.workflow.profile.excluded_entries, Some(1));
+    assert!(loaded.workflow.profile.local.excluded.is_empty());
 }

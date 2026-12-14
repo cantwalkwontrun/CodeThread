@@ -13,6 +13,7 @@ pub struct Renderer {
     compute_bg: BindGroup,
     lines_bg: BindGroup,
     targets: Option<Targets>,
+    routes: Option<(std::sync::Arc<crate::structure::Profile>, u32, bool)>,
 }
 struct Targets {
     images: Vec<TextureView>,
@@ -172,6 +173,7 @@ impl Renderer {
             compute_bg,
             lines_bg,
             targets: None,
+            routes: None,
         })
     }
     fn setup(&self, w: u32, h: u32) -> Targets {
@@ -243,11 +245,19 @@ impl Renderer {
             groups,
         }
     }
+    #[cfg(test)]
     pub fn draw(&mut self, s: &Scene, frame: u32) -> Result<Vec<u8>, String> {
         if s.width > 4096 || s.height > 4096 {
             return Err("Use streaming output above 4096 pixels.".into());
         }
-        self.tile(s, frame, [0, 0, s.width, s.height])
+        s.validate()?;
+        self.draw_preview(s, frame)
+    }
+    // Input is validated before downsampling. Only the internal viewport may be
+    // narrower than the minimum export size.
+    pub fn draw_preview(&mut self, s: &Scene, frame: u32) -> Result<Vec<u8>, String> {
+        let layout = self.prepare(s, frame);
+        self.tile(&layout, [0, 0, s.width, s.height])
     }
     pub fn stream(
         &mut self,
@@ -266,7 +276,7 @@ impl Renderer {
         };
         check()?;
         if s.width <= 4096 && s.height <= 4096 {
-            let data = self.draw(s, frame)?;
+            let data = self.draw_preview(s, frame)?;
             check()?;
             return out.write_all(&data).map_err(|e| e.to_string());
         }
@@ -274,11 +284,8 @@ impl Renderer {
         // are multiples of 64 so mip texels and noise share the global pixel grid.
         let rows = if s.width > 16384 { 1024 } else { 2048 };
         let tw = if s.width > 4096 { 4096 } else { s.width };
-        let th = if s.height > 4096 || s.width > 4096 {
-            rows + 512
-        } else {
-            s.height
-        };
+        let th = rows + 512;
+        let layout = self.prepare(s, frame);
         let mut y = 0;
         while y < s.height {
             check()?;
@@ -289,8 +296,7 @@ impl Renderer {
                 check()?;
                 let px = if tw == s.width { 0 } else { 256u32 };
                 let w = (tw - 2 * px).min(s.width - x);
-                let tile =
-                    self.tile(s, frame, [x.wrapping_sub(px), y.wrapping_sub(256), tw, th])?;
+                let tile = self.tile(&layout, [x.wrapping_sub(px), y.wrapping_sub(256), tw, th])?;
                 for row in 0..h {
                     let start = (((row + 256) * tw + px) * 4) as usize;
                     let dst = ((row * s.width + x) * 4) as usize;
@@ -305,17 +311,7 @@ impl Renderer {
         }
         Ok(())
     }
-    fn tile(&mut self, s: &Scene, frame: u32, [x, y, w, h]: [u32; 4]) -> Result<Vec<u8>, String> {
-        s.validate()?;
-        if self
-            .targets
-            .as_ref()
-            .is_none_or(|t| t.out.width() != w || t.out.height() != h)
-        {
-            self.targets = None;
-            self.targets = Some(self.setup(w, h));
-        }
-        let target = self.targets.as_ref().unwrap();
+    fn prepare(&mut self, s: &Scene, frame: u32) -> Scene {
         let phase = s.phase(frame);
         let (angles, spin) = s.movement(phase);
         let camera = s.camera.uniform(phase);
@@ -324,8 +320,16 @@ impl Renderer {
         let mut layout = s.layout(phase);
         layout.motion = angles[3];
         let s = &layout;
-        self.queue
-            .write_buffer(&self.strands, 0, bytemuck::cast_slice(&s.strands()));
+        let fixed = s.mode == crate::mapping::Mode::Obsidian || s.fixed_weave;
+        if self.routes.as_ref().is_none_or(|(profile, n, flat)| {
+            *n != s.filaments
+                || *flat != fixed
+                || !std::sync::Arc::ptr_eq(profile, &s.workflow.profile)
+        }) {
+            self.queue
+                .write_buffer(&self.strands, 0, bytemuck::cast_slice(&s.strands()));
+            self.routes = Some((s.workflow.profile.clone(), s.filaments, fixed));
+        }
         let mut params = [[0f32; 4]; 16];
         params[15] = camera;
         params[0] = [s.width as f32, s.height as f32, s.scale_px(), phase];
@@ -335,7 +339,7 @@ impl Renderer {
             f32::from_bits(s.seed),
             s.thread,
         ];
-        params[13] = [x as i32 as f32, y as i32 as f32, w as f32, h as f32];
+
         params[14][0] = s.profile_square;
         params[14][1] = match s.background {
             crate::Background::Vignette => 0.,
@@ -363,6 +367,23 @@ impl Renderer {
             pass.set_bind_group(0, &self.compute_bg, &[]);
             pass.dispatch_workgroups((s.steps() * s.filaments).div_ceil(128), 1, 1);
         }
+        self.queue.submit([enc.finish()]);
+        layout
+    }
+    fn tile(&mut self, s: &Scene, [x, y, w, h]: [u32; 4]) -> Result<Vec<u8>, String> {
+        if self
+            .targets
+            .as_ref()
+            .is_none_or(|t| t.out.width() != w || t.out.height() != h)
+        {
+            self.targets = None;
+            self.targets = Some(self.setup(w, h));
+        }
+        let target = self.targets.as_ref().unwrap();
+        let tile = [x as i32 as f32, y as i32 as f32, w as f32, h as f32];
+        self.queue
+            .write_buffer(&self.params, 13 * 16, bytemuck::cast_slice(&tile));
+        let mut enc = self.device.create_command_encoder(&Default::default());
         for (i, view) in target.images.iter().enumerate() {
             let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
                 label: None,
@@ -435,6 +456,7 @@ impl Renderer {
 
 #[test]
 fn tiles_align_with_full_frame() {
+    let _adapter = crate::gpu::test_adapter();
     let mut r = Renderer::new().unwrap();
     let s = Scene {
         width: 1920,
@@ -442,7 +464,7 @@ fn tiles_align_with_full_frame() {
         ..Default::default()
     };
     let full = r.draw(&s, 51).unwrap();
-    let cut = r.tile(&s, 51, [384, 64, 1024, 960]).unwrap();
+    let cut = r.tile(&s, [384, 64, 1024, 960]).unwrap();
     let mut err = 0u64;
     for y in 256..704 {
         let src = ((y + 64) * 1920 + 384 + 256) * 4;
@@ -452,4 +474,42 @@ fn tiles_align_with_full_frame() {
         }
     }
     assert!(err < 512 * 448 / 2, "tile drift {err}");
+}
+
+#[test]
+#[ignore = "manual 8K benchmark"]
+fn render_benchmark() {
+    let _adapter = crate::gpu::test_adapter();
+    let mut r = Renderer::new().unwrap();
+    let s = Scene {
+        width: 7680,
+        height: 4320,
+        ..Default::default()
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut frames = vec![];
+    for f in 0..7 {
+        let t = std::time::Instant::now();
+        r.stream(&s, f, &mut std::io::sink(), &cancel).unwrap();
+        let ms = t.elapsed().as_secs_f64() * 1000.;
+        if f > 0 {
+            frames.push(ms);
+        }
+        println!("frame {f} {ms:.2} ms");
+    }
+    frames.sort_by(f64::total_cmp);
+    println!("median {:.2} ms", (frames[2] + frames[3]) / 2.);
+    if let Ok(file) = std::env::var("CT_BENCH_FRAME") {
+        r.stream(&s, 42, &mut std::fs::File::create(file).unwrap(), &cancel)
+            .unwrap();
+    }
+}
+
+// Integration tests share a single physical adapter. Avoid creating a full set
+// of GPU devices per test thread when the harness runs on many CPU cores.
+#[cfg(test)]
+pub(crate) fn test_adapter() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -46,6 +46,13 @@ function Measure-CodeThreadPhase([string]$phase,[int]$count) {
         if($hit.Count){ ($hit | Measure-Object -Property CookedValue -Maximum).Maximum }
     }
     $gpu=$samples|Measure-Object -Average -Maximum
+    if(!$gpu.Count){throw "No per-process GPU engine samples for $phase"}
+    if([CTProbe]::Tray($proc.Id) -eq 0){throw "Missing tray window in $phase"}
+    if($phase -eq 'minimised'){
+        if([CTProbe]::IsWindowVisible($h)){throw "Window did not hide in the tray"}
+    }elseif(![CTProbe]::IsWindowVisible($h) -or [CTProbe]::IsIconic($h)){
+        throw "Expected visible, restored window in $phase"
+    }
     $obj=[pscustomobject]@{phase=$phase;version=$Label; visible=[CTProbe]::IsWindowVisible($h);minimised=[CTProbe]::IsIconic($h);tray=([CTProbe]::Tray($proc.Id) -ne 0);wallSec=[math]::Round($secs,3);cpuMs=$ms;cpuPercent=[math]::Round($ms/10/$secs/[Environment]::ProcessorCount,5);oneCorePercent=[math]::Round($ms/10/$secs,4);gpuSampleCount=$gpu.Count;gpuAvg=$gpu.Average;gpuPeak=$gpu.Maximum;workingSetMiB=[math]::Round($proc.WorkingSet64/1MB,2)}
     $obj | ConvertTo-Json -Compress | Tee-Object -FilePath (Join-Path $PSScriptRoot "$Label.jsonl") -Append
 }

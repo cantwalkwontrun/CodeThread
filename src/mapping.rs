@@ -56,7 +56,7 @@ impl Scene {
         let filaments = if functions > 0 {
             functions.clamp(56, 352)
         } else {
-            (64 + count.min(32) * 4).min(192)
+            64 + count.min(32) * 4
         };
         (sections, filaments)
     }
@@ -178,8 +178,8 @@ impl Scene {
         let n = p.modules.len().max(1);
         match self.mode {
             Mode::Obsidian => self.workflow.events(phase, self.cycles),
-            Mode::Execution => timeline(&p.trace, n, phase, &p.trace_threads),
-            Mode::Evolution => timeline(&p.commits, n, phase, &[]),
+            Mode::Execution => timeline(&p.trace, n, phase, &p.trace_threads, self.count()),
+            Mode::Evolution => timeline(&p.commits, n, phase, &[], self.count()),
             Mode::Architectural => {
                 let mut out = vec![];
                 let edges = p.edges.len();
@@ -231,7 +231,7 @@ impl Scene {
                         if m.recursive > 0 && j == 0 {
                             out.push(Event {
                                 source: from,
-                                target: to,
+                                target: from,
                                 status: "Inferred route",
                                 start: (phase - t / self.cycles as f32).rem_euclid(1.),
                                 duration: 1. / self.cycles as f32,
@@ -249,10 +249,19 @@ impl Scene {
         }
     }
 }
-fn timeline(events: &[Pulse], n: usize, phase: f32, threads: &[usize]) -> Vec<Event> {
+pub fn display_duration(p: &Pulse, frames: u32) -> f32 {
+    p.duration.max(0.018).max(2. / frames as f32).min(1.)
+}
+pub fn locate(p: &Pulse, s: &Scene) -> u32 {
+    let n = s.count();
+    let middle = p.start as f64 + display_duration(p, n) as f64 * 0.5;
+    let index = (middle * n as f64).round() as u32 % n;
+    if s.reverse { (n - index) % n } else { index }
+}
+fn timeline(events: &[Pulse], n: usize, phase: f32, threads: &[usize], frames: u32) -> Vec<Event> {
     let mut active = vec![];
     for (index, pulse) in events.iter().enumerate() {
-        let t = (phase - pulse.start).rem_euclid(1.) / pulse.duration.clamp(0.018, 1.);
+        let t = (phase - pulse.start).rem_euclid(1.) / display_duration(pulse, frames);
         if t >= 1. {
             continue;
         }
@@ -269,7 +278,7 @@ fn timeline(events: &[Pulse], n: usize, phase: f32, threads: &[usize]) -> Vec<Ev
             target: pulse.to,
             status: "Recorded",
             start: pulse.start,
-            duration: pulse.duration.clamp(0.018, 1.),
+            duration: display_duration(pulse, frames),
             position: (start + sign * length * t).rem_euclid(1.) * 12.,
             width: 0.082,
             lane: pulse.lane,

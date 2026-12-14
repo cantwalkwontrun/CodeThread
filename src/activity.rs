@@ -62,6 +62,14 @@ pub struct Event {
     pub lane: usize,
     pub reverse: bool,
 }
+struct Plan {
+    decision_at: f32,
+    ready: f32,
+    correction: bool,
+    retry: usize,
+    unit: f32,
+    times: [f32; 4],
+}
 impl Workflow {
     fn unit(&self, code: u64) -> f32 {
         (2.05 + 0.24 * ((code >> 8) & 255) as f32 / 255.) / self.weights.iter().sum::<f32>()
@@ -75,86 +83,92 @@ impl Workflow {
     }
     // Verification is committed on the reserved, unaccelerated schedule so
     // an earlier optimisation cannot move the same feedback to a prior pass.
-    fn gate(&self, launch: i32, period: i32) -> (f32, f32, bool) {
-        let id = launch.rem_euclid(period) as usize;
+    fn gate(&self, id: usize) -> Plan {
         let code = self.fingerprint.rotate_right((id * 7) as u32);
         let retry = (code as usize).wrapping_add(id * 3) % 4;
         let correction = id.is_multiple_of(2) || self.repeats > self.tokens / 2;
         let unit = self.unit(code);
-        let decision_at = launch as f32 + unit * self.weights[..4].iter().sum::<f32>();
-        let fork = launch as f32 + unit * self.weights[..7].iter().sum::<f32>();
+        let decision_at = unit * self.weights[..4].iter().sum::<f32>();
+        let fork = unit * self.weights[..7].iter().sum::<f32>();
+        let times = std::array::from_fn(|j| self.branch_time(code, j));
         let joined = (0..4)
-            .map(|j| self.branch_time(code, j) + if j == retry && correction { 0.33 } else { 0. })
+            .map(|j| times[j] + if j == retry && correction { 0.33 } else { 0. })
             .fold(0f32, f32::max);
-        (
+        Plan {
             decision_at,
-            fork + joined + self.weights[9] * unit,
+            ready: fork + joined + self.weights[9] * unit,
             correction,
-        )
+            retry,
+            unit,
+            times,
+        }
     }
-    pub fn improved(&self, launch: i32, period: i32) -> bool {
-        let launch = launch.rem_euclid(period);
-        let first = self.gate(launch - 1, period).0;
-        let now = self.gate(launch, period).0;
-        (launch - 6..launch).any(|old| {
-            let (_, ready, retry) = self.gate(old, period);
-            retry && ready > first && ready <= now
+    fn verified(plans: &[Plan], launch: i32) -> bool {
+        let at = |k: i32| &plans[k.rem_euclid(plans.len() as i32) as usize];
+        let first = at(launch - 1).decision_at - 1.;
+        let now = at(launch).decision_at;
+        (1..=6).any(|offset| {
+            let prev = at(launch - offset);
+            let ready = prev.ready - offset as f32;
+            prev.correction && ready > first && ready <= now
         })
+    }
+    #[cfg(test)]
+    pub fn improved(&self, launch: i32, period: i32) -> bool {
+        let plans: Vec<_> = (0..period as usize).map(|i| self.gate(i)).collect();
+        Self::verified(&plans, launch)
     }
     // Times are measured in launch intervals. All launches repeat cyclically,
     // including jobs that started in the preceding period.
     pub fn events(&self, phase: f32, cycles: u32) -> Vec<Event> {
         let mut out = Vec::new();
         let period = cycles as i32;
-        let now = phase * cycles as f32;
-        let mut segment =
-            |age: f32, start: f32, duration: f32, a: f32, b: f32, lane: usize, power: f32| {
-                let t = (age - start) / duration;
-                if (0.0..1.0).contains(&t) {
-                    let u = t - 0.065 * (2. * std::f32::consts::PI * t).sin();
-                    let launch = (now - age).round() as i32;
-                    let (_, ready, retry) = self.gate(launch, period);
-                    let status = if a == 9. && b == 8. {
-                        "Retry requested"
-                    } else if a == 8. && b == 9. {
-                        "Retry running"
-                    } else if now >= ready {
-                        "Verified"
-                    } else if a == 9. {
-                        "Verifying"
-                    } else if retry && a == 7. {
-                        "Parallel checks · retry scheduled"
-                    } else if (a == 4. || a == 5.) && self.improved(launch, period) {
-                        "Using verified correction"
-                    } else {
-                        "In progress"
-                    };
-                    out.push(Event {
-                        source: a as usize,
-                        target: b as usize,
-                        status,
-                        start: ((launch as f32 + start) / cycles as f32).rem_euclid(1.),
-                        duration: duration / cycles as f32,
-                        position: a + (b - a) * u,
-                        width: if a > b { 0.044 } else { 0.052 },
-                        strength: power * (0.48 + 0.52 * (std::f32::consts::PI * t).sin()),
-                        lane,
-                        reverse: a > b,
-                    });
-                }
-            };
-
+        let now = phase.rem_euclid(1.) * cycles as f32;
+        let plans: Vec<_> = (0..cycles as usize).map(|i| self.gate(i)).collect();
         for launch in (now.floor() as i32 - 5)..=now.floor() as i32 {
             let id = launch.rem_euclid(period) as usize;
             let age = now - launch as f32;
-            let code = self.fingerprint.rotate_right((id * 7) as u32);
-            let retry = (code as usize).wrapping_add(id * 3) % 4;
-            let improve = if self.improved(launch, period) {
-                0.89
-            } else {
-                1.
-            };
-            let unit = self.unit(code);
+            let plan = &plans[id];
+            let retry = plan.retry;
+            let improved = Self::verified(&plans, launch);
+            let improve = if improved { 0.89 } else { 1. };
+            let unit = plan.unit;
+            let mut segment =
+                |age: f32, start: f32, duration: f32, a: f32, b: f32, lane: usize, power: f32| {
+                    let t = (age - start) / duration;
+                    if (0.0..1.0).contains(&t) {
+                        let u = t - 0.065 * (2. * std::f32::consts::PI * t).sin();
+
+                        let status = if a == 9. && b == 8. {
+                            "Retry requested"
+                        } else if a == 8. && b == 9. {
+                            "Retry running"
+                        } else if age >= plan.ready {
+                            "Verified"
+                        } else if a == 9. {
+                            "Verifying"
+                        } else if plan.correction && lane == plan.retry && a == 7. {
+                            "Parallel checks · retry scheduled"
+                        } else if (a == 4. || a == 5.) && improved {
+                            "Using verified correction"
+                        } else {
+                            "In progress"
+                        };
+                        out.push(Event {
+                            source: a as usize,
+                            target: b as usize,
+                            status,
+                            start: ((launch as f32 + start) / cycles as f32).rem_euclid(1.),
+                            duration: duration / cycles as f32,
+                            position: a + (b - a) * u,
+                            width: if a > b { 0.044 } else { 0.052 },
+                            strength: power * (0.48 + 0.52 * (std::f32::consts::PI * t).sin()),
+                            lane,
+                            reverse: a > b,
+                        });
+                    }
+                };
+
             let mut start = 0.;
             for (k, &weight) in self.weights.iter().enumerate().take(7) {
                 let duration = weight * unit * if k == 4 || k == 5 { improve } else { 1. };
@@ -173,10 +187,10 @@ impl Workflow {
             }
             let mut joined = start;
             for j in 0..4 {
-                let duration = self.branch_time(code, j);
+                let duration = plan.times[j];
                 segment(age, start, duration, 7., 9., j, 1.5);
                 let mut end = start + duration;
-                if j == retry && (id.is_multiple_of(2) || self.repeats > self.tokens / 2) {
+                if j == retry && plan.correction {
                     segment(age, end, 0.15, 9., 8., j, 1.25);
                     segment(age, end + 0.15, 0.18, 8., 9., j, 1.7);
                     end += 0.33;
@@ -187,7 +201,7 @@ impl Workflow {
             start = joined;
             for (k, &weight) in self.weights.iter().enumerate().skip(9) {
                 let duration = if k == 9 {
-                    (self.gate(id as i32, period).1 - id as f32 - start).max(weight * unit)
+                    (plan.ready - start).max(weight * unit)
                 } else {
                     weight * unit
                 };
@@ -286,6 +300,7 @@ impl Analyzer {
             |x: u64, total: u64, n: u64| 0.42 + 0.58 * ((x * n) as f32 / total as f32).sqrt();
         self.wf.weights = self.load.map(|x| normalize(x, self.load.iter().sum(), 12));
         self.wf.lanes = self.lanes.map(|x| normalize(x, self.lanes.iter().sum(), 4));
+        self.index.profile.excluded_entries = Some(self.index.profile.local.excluded.len());
         self.wf.profile = Arc::new(self.index.finish());
         Ok(self.wf)
     }
@@ -426,7 +441,9 @@ fn rule(rules: &mut Rules, path: &Path, content: &str) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new(""));
     let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
     for line in content.lines() {
-        builder.add_line(None, line).map_err(|e| e.to_string())?;
+        builder
+            .add_line(None, line)
+            .map_err(|e| format!("{} · {e}", path.display()))?;
     }
     rules.insert(
         dir.to_path_buf(),
@@ -435,6 +452,9 @@ fn rule(rules: &mut Rules, path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 fn excluded(path: &Path, rules: &Rules) -> bool {
+    excluded_as(path, rules, false)
+}
+fn excluded_as(path: &Path, rules: &Rules, dir_entry: bool) -> bool {
     if path.iter().any(|n| omit(&n.to_string_lossy())) {
         return true;
     }
@@ -446,7 +466,7 @@ fn excluded(path: &Path, rules: &Rules) -> bool {
     path.ancestors().any(|entry| {
         for dir in entry.ancestors().skip(1) {
             if let Some(rule) = rules.get(dir) {
-                let m = rule.matched(entry, entry != path);
+                let m = rule.matched(entry, dir_entry || entry != path);
                 if !m.is_none() {
                     return m.is_ignore();
                 }
@@ -477,6 +497,7 @@ pub fn archive(path: &Path, respect: bool, cancel: &impl Fn() -> bool) -> Result
     let mut a = Analyzer::new();
     a.index.profile.local.roots.push(path.display().to_string());
     let mut rules = Rules::new();
+    let mut ignore_files = vec![];
     let mut files = vec![];
     let mut total = 0u64;
     for i in 0..zip.len() {
@@ -505,13 +526,25 @@ pub fn archive(path: &Path, respect: bool, cancel: &impl Fn() -> bool) -> Result
             return Err("ZIP exceeds 1 GiB uncompressed.".into());
         }
         if respect && path.ends_with(".gitignore") {
-            let mut data = String::new();
-            file.take(1_048_576)
-                .read_to_string(&mut data)
-                .map_err(|e| e.to_string())?;
-            rule(&mut rules, &path, &data)?;
+            ignore_files.push((path.components().count(), path, i));
         }
         files.push((key, i));
+    }
+    ignore_files.sort();
+    for (_, path, i) in ignore_files {
+        if cancel() {
+            return Err("Import cancelled".into());
+        }
+        if path.parent().is_some_and(|d| excluded_as(d, &rules, true)) {
+            continue;
+        }
+        let mut data = String::new();
+        zip.by_index(i)
+            .map_err(|e| e.to_string())?
+            .take(1_048_576)
+            .read_to_string(&mut data)
+            .map_err(|e| e.to_string())?;
+        rule(&mut rules, &path, &data)?;
     }
     files.sort();
     for (key, i) in files {
@@ -544,6 +577,11 @@ pub fn scan_options(
 ) -> Result<Workflow, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     if root.is_file() && project::extension(&root) == "zip" {
+        if !opt.branch.trim().is_empty() || !opt.range.trim().is_empty() {
+            return Err(
+                "A ZIP has no Git history. Clear the comparison or choose a repository.".into(),
+            );
+        }
         return archive(&root, opt.ignore, &cancel);
     }
     if !opt.branch.trim().is_empty() || !opt.range.trim().is_empty() {
@@ -565,7 +603,7 @@ pub fn scan_options(
         let mut rules = Rules::new();
         let mut it = walkdir::WalkDir::new(base)
             .follow_links(false)
-            .sort_by_file_name()
+            .sort_by_key(|e| (e.file_name() != ".gitignore", e.file_name().to_owned()))
             .into_iter();
         while let Some(item) = it.next() {
             if cancel() {
@@ -582,7 +620,9 @@ pub fn scan_options(
             };
             let key = path.to_string_lossy().replace('\\', "/");
             if e.depth() != 0
-                && (omit(&e.file_name().to_string_lossy()) || e.file_type().is_symlink())
+                && (omit(&e.file_name().to_string_lossy())
+                    || e.file_type().is_symlink()
+                    || (e.file_type().is_dir() && excluded_as(path, &rules, true)))
             {
                 let suffix = if e.file_type().is_dir() {
                     it.skip_current_dir();

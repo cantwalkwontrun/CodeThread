@@ -304,7 +304,9 @@ impl PalettePanel {
                     for (i, name) in GROUPS.iter().enumerate() {
                         ui.selectable_value(&mut self.group, i, *name);
                     }
-                });
+                })
+                .response
+                .on_hover_text("Colour collection");
             if old != self.group {
                 self.remove = None;
                 if self.group == 6 {
@@ -384,23 +386,30 @@ impl PalettePanel {
             });
         }
     }
+    pub fn swatch(&mut self, ui: &mut Ui, p: &mut Colours, i: usize) {
+        let mut rgb = p[i];
+        if ui
+            .color_edit_button_srgb(&mut rgb)
+            .on_hover_text(ROLES[i])
+            .changed()
+        {
+            let mut next = *p;
+            next[i] = rgb;
+            self.history.apply(p, next, Some(i));
+            self.error.clear();
+        }
+    }
     fn editor(&mut self, ui: &mut Ui, p: &mut Colours) {
         ui.small("Pick a swatch or type a hex value. Enter to apply.");
         Grid::new("colour-editor").spacing([9., 6.]).show(ui, |ui| {
             for (i, role) in ROLES.iter().enumerate() {
-                let mut rgb = p[i];
-                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                    let mut next = *p;
-                    next[i] = rgb;
-                    self.history.apply(p, next, Some(i));
-                    self.error.clear();
-                }
-                ui.allocate_ui_with_layout(
+                self.swatch(ui, p, i);
+                let role_label = ui.allocate_ui_with_layout(
                     vec2(130., 25.),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.set_min_width(130.);
-                        ui.label(*role);
+                        ui.label(*role)
                     },
                 );
                 let mut text = self
@@ -423,7 +432,7 @@ impl PalettePanel {
                         },
                     )
                     .inner;
-                let response = field.response;
+                let response = field.response.response.labelled_by(role_label.inner.id);
                 if response.gained_focus() {
                     use eframe::egui::text::{CCursor, CCursorRange};
                     field.state.cursor.set_char_range(Some(CCursorRange::two(
@@ -473,7 +482,8 @@ impl PalettePanel {
                 TextEdit::multiline(&mut text)
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
-            );
+            )
+            .on_hover_text("Palette hex values");
             let mut close = false;
             ui.horizontal(|ui| {
                 if ui.button("Apply colours").clicked() {
@@ -534,12 +544,14 @@ impl PalettePanel {
         if let Some(mut name) = self.save_name.take() {
             let mut close = false;
             ui.horizontal(|ui| {
-                let r = ui.add(
-                    TextEdit::singleline(&mut name)
-                        .hint_text("Name your set")
-                        .char_limit(32)
-                        .desired_width(148.),
-                );
+                let r = ui
+                    .add(
+                        TextEdit::singleline(&mut name)
+                            .hint_text("Name your set")
+                            .char_limit(32)
+                            .desired_width(148.),
+                    )
+                    .on_hover_text("Colour set name");
                 if ui.button("Save").clicked()
                     || r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
                 {
@@ -565,8 +577,9 @@ impl PalettePanel {
         if !self.error.is_empty() {
             ui.colored_label(Color32::from_rgb(250, 203, 137), &self.error);
         }
-        ui.horizontal(|ui| {
-            for (undo, label) in [(true, "Undo"), (false, "Redo")] {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding.x = 6.;
+            for (undo, label) in [(true, "Undo colour"), (false, "Redo colour")] {
                 let available = if undo {
                     !self.history.undo.is_empty()
                 } else {
@@ -641,5 +654,29 @@ mod tests {
         h.travel(&mut p, true);
         h.apply(&mut p, other, None);
         assert!(h.redo.is_empty());
+    }
+}
+
+#[test]
+fn background_drag_and_palette_share_undo() {
+    let mut h = History::default();
+    let base = builtins()[0].colours;
+    let violet = builtins()[1].colours;
+    let mut p = base;
+    h.apply(&mut p, violet, None);
+    for b in 0..5 {
+        let mut next = p;
+        next[0] = [b, 20, 33];
+        h.apply(&mut p, next, Some(0));
+    }
+    let changed = p;
+    for (undo, want) in [
+        (true, violet),
+        (true, base),
+        (false, violet),
+        (false, changed),
+    ] {
+        h.travel(&mut p, undo);
+        assert_eq!(p, want);
     }
 }

@@ -3,7 +3,7 @@
 local script = debug.getinfo(1, 'S').source:sub(2)
 local packaged = vim.fn.fnamemodify(script, ':p:h:h:h:h') .. '/CodeThread.exe'
 local api = vim.api
-local target, automatic = nil, false
+local target, automatic, generation = nil, false, 0
 local function run(args, input)
   local exe = vim.g.codethread_exe or packaged
   if vim.fn.executable(exe) ~= 1 then
@@ -14,9 +14,11 @@ local function run(args, input)
     table.insert(args, 1, '--refresh')
   end
   table.insert(args, 1, exe)
+  local session = generation
   vim.system(args, { stdin = input, stdout = false, detach = true }, function(res)
     if res.code ~= 0 then
       vim.schedule(function()
+        if session ~= generation then return end
         automatic = false
         vim.notify('CodeThread failed to open. ' .. (res.stderr or ''), vim.log.levels.ERROR)
       end)
@@ -72,9 +74,10 @@ end, {range = true, desc = 'Visualise complete lines'})
 api.nvim_create_user_command('CodeThreadConnect', function()
   local code = vim.fn.inputsecret('Paste CodeThread window code: ')
   if not code:match('^%d+%-%x+$') or #code:match('%x+$') ~= 32 then error('Invalid window code') end
+  generation = generation + 1
   target, automatic = code, false
 end, {})
-api.nvim_create_user_command('CodeThreadDisconnect', function() target, automatic = nil, false end, {})
+api.nvim_create_user_command('CodeThreadDisconnect', function() generation = generation + 1; target, automatic = nil, false end, {})
 api.nvim_create_user_command('CodeThreadAuto', function()
   if not target then error('Connect to a CodeThread window first') end
   automatic = not automatic
@@ -84,7 +87,8 @@ api.nvim_create_autocmd('BufWritePost', {
   group = api.nvim_create_augroup('CodeThreadRefresh', {clear=true}),
   callback = function(args)
     if automatic and target and args.buf == api.nvim_get_current_buf() then
-      vim.cmd('CodeThreadBuffer')
+      local lines = api.nvim_buf_get_lines(args.buf, 0, -1, false)
+      if table.concat(lines, '\n'):find('%S') then send(lines, vim.bo[args.buf].endofline) end
     end
   end,
 })

@@ -181,6 +181,7 @@ fn git(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Git unavailable. {e}"))?;
+    let job = crate::child_job::Job::new(&child);
     let start = Instant::now();
     loop {
         let stop = cancel();
@@ -188,7 +189,7 @@ fn git(
             || start.elapsed() > Duration::from_secs(240)
             || fs::metadata(dest).is_ok_and(|v| v.len() > 1_073_741_824)
         {
-            let _ = child.kill();
+            job.terminate(&mut child);
             let _ = child.wait();
             return Err(if stop {
                 "Import cancelled"
@@ -197,7 +198,11 @@ fn git(
             }
             .into());
         }
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+        if let Some(status) = child.try_wait().map_err(|e| {
+            job.terminate(&mut child);
+            let _ = child.wait();
+            e.to_string()
+        })? {
             return if status.success() {
                 Ok(())
             } else {
@@ -207,7 +212,7 @@ fn git(
         std::thread::sleep(Duration::from_millis(40));
     }
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub branch: String,
     pub range: String,
@@ -497,14 +502,16 @@ pub fn histories(
             {
                 let a = a.parse::<u64>().unwrap_or(0);
                 let d = d.parse::<u64>().unwrap_or(0);
-                if let Some(&m) = map.get(&hash(&format!("{prefix}{path}")))
-                    && (row.target.is_none() || a + d > row.peak)
-                {
-                    row.target = Some(m);
-                    row.peak = a + d;
+                if let Some(&m) = map.get(&hash(&format!("{prefix}{path}"))) {
+                    if row.target.is_none() || a + d > row.peak {
+                        row.target = Some(m);
+                        row.peak = a + d;
+                    }
+                    row.add += a;
+                    row.del += d;
+                } else if a + d > 0 {
+                    notes.push("History totals exclude files absent from the imported snapshot.");
                 }
-                row.add += a;
-                row.del += d;
             }
         }
         if rows.len() > 256 {

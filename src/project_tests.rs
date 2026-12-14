@@ -191,7 +191,7 @@ fn ignored_directories_cannot_be_reopened_by_descendants() {
     let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
     for (name, content) in [
         ("skip/private.rs", "fn excluded() {}"),
-        ("skip/.gitignore", "!private.rs"),
+        ("skip/.gitignore", "{foo"),
         ("hidden/private.rs", "fn excluded() {}"),
         ("allowed/keep.rs", "fn included() {}"),
         ("allowed/skip.rs", "fn excluded() {}"),
@@ -215,6 +215,17 @@ fn ignored_directories_cannot_be_reopened_by_descendants() {
         ignore: true,
         ..Default::default()
     };
+    assert!(
+        activity::scan_options(
+            &archive,
+            &project::Options {
+                branch: "main".into(),
+                ..Default::default()
+            },
+            || false
+        )
+        .is_err()
+    );
     for input in [&folder, &archive] {
         let w = activity::scan_options(input, &opt, || false).unwrap();
         let files: Vec<_> = w

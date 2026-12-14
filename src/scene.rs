@@ -42,6 +42,8 @@ pub struct Scene {
     pub energy: f32,
     pub motion: f32,
     pub auto_motion: f32,
+    pub mute_motion: bool,
+    pub reverse: bool,
     pub auto_cycles: u32,
     pub rotation: [f32; 3],
     pub cycles: u32,
@@ -90,6 +92,8 @@ impl Default for Scene {
             energy: 1.,
             motion: 1.,
             auto_motion: 0.,
+            mute_motion: false,
+            reverse: false,
             auto_cycles: 1,
             rotation: [18., 15., 26.],
             cycles: 4,
@@ -209,6 +213,61 @@ impl Scene {
         }
         Ok(())
     }
+    pub fn preview(&self, limit: u32) -> Self {
+        let mut t = self.clone();
+        let long = self.width.max(self.height);
+        if long > limit {
+            let scale = |x: u32| ((x as f64 * limit as f64 / long as f64).round() as u32).max(1);
+            t.width = scale(self.width);
+            t.height = scale(self.height);
+        }
+        t
+    }
+    pub fn frame_at(&self, time: f64) -> u32 {
+        ((time * self.rate() + 0.00001) as u32) % self.count()
+    }
+    pub fn video_ready(&self) -> Result<(), String> {
+        self.validate()?;
+        if self.count() < 2 {
+            return Err("One frame per loop would create a still. Lower speed, increase duration or use Save PNG.".into());
+        }
+        Ok(())
+    }
+    pub fn sampling_hint(&self) -> Option<String> {
+        let n = self.count();
+        if n < 4 {
+            return Some(format!(
+                "{n} frame(s) per loop. Increase duration or lower speed for a loop check."
+            ));
+        }
+        let points = self.counts().0 * self.samples;
+        if self.twist.unsigned_abs() * 2 >= points {
+            return Some(format!(
+                "Winding may reverse at {points} samples per strand. Increase Samples or reduce Twist."
+            ));
+        }
+        let mut peak = self.spin.unsigned_abs().max(4);
+        for i in 0..3 {
+            peak = peak.max(self.orbits[i].unsigned_abs());
+            if self.rotation[i] != 0. {
+                peak = peak.max(self.swings[i].unsigned_abs());
+            }
+        }
+        if !self.mute_motion && self.auto_motion > 0. {
+            peak = peak.max(3 * self.auto_cycles);
+        }
+        if self.camera.automate {
+            peak = peak
+                .max(self.camera.turns.unsigned_abs())
+                .max(2 * self.camera.cycles);
+        }
+        (2 * peak >= n).then(|| {
+            format!(
+                "Motion may appear to reverse at {n} frames per loop. Use more than {} frames or reduce turns and cycles.",
+                2 * peak
+            )
+        })
+    }
     pub fn count(&self) -> u32 {
         (self.rate() * self.seconds as f64 / self.speed as f64)
             .round()
@@ -258,7 +317,13 @@ impl Scene {
         self.samples * self.sections
     }
     pub fn phase(&self, frame: u32) -> f64 {
-        (frame % self.count()) as f64 / self.count() as f64
+        let n = self.count();
+        let f = frame % n;
+        if self.reverse && f != 0 {
+            (n - f) as f64 / n as f64
+        } else {
+            f as f64 / n as f64
+        }
     }
     // Sample the closed motion curve directly so scrubbing, tile order and
     // rendering speed cannot affect a frame. Reduce angles before GPU upload.
@@ -267,7 +332,11 @@ impl Scene {
         let angle = |n: i32| (phase * f64::from(n)).fract() * TAU;
         let offset = f64::from(self.seed.wrapping_mul(2654435761)) * TAU / 4294967296.;
         let t = angle(self.auto_cycles as i32) + offset;
-        let strength = f64::from(self.auto_motion);
+        let strength = if self.mute_motion {
+            0.
+        } else {
+            f64::from(self.auto_motion)
+        };
         let mut angles = [0.; 4];
         for (i, lag) in [0., 1.3, -0.6].into_iter().enumerate() {
             let wave = t + (i as f64) * TAU / 3.;
@@ -348,8 +417,9 @@ pub fn samples(s: &Scene, phase: f32, bundle_spin: f32, axes: &[bool; 12]) -> Ve
                     * (1. + 0.29 * (TAU * t).sin() * (1.67 * v.floor()).cos())
             };
             let g = (f * 5.).floor() * 0.2;
+            let anchor = shape(g);
             let envelope = shape(f) * (1. - s.facets)
-                + s.facets * (shape(g) + (shape(g + 0.2) - shape(g + 0.0)) * ((f - g) * 5.));
+                + s.facets * (anchor + (shape(g + 0.2) - anchor) * ((f - g) * 5.));
             let b = (u + 11.5) % 12.;
             let breadth =
                 s.radii[b as usize] * (1. - b.fract()) + s.radii[(b as usize + 1) % 12] * b.fract();

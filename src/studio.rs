@@ -16,6 +16,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "motion.rs"]
+mod motion;
+#[path = "session.rs"]
+mod session;
+#[path = "transport.rs"]
+mod transport;
+use session::{Action, Preferences, Stamp};
 const INK: Color32 = Color32::from_rgb(8, 13, 19);
 const PANEL: Color32 = Color32::from_rgb(16, 23, 31);
 const MINT: Color32 = Color32::from_rgb(86, 228, 193);
@@ -24,6 +31,8 @@ const AMBER: Color32 = Color32::from_rgb(250, 203, 137);
 fn theme(ctx: &Context) {
     ctx.set_visuals(Visuals::dark());
     ctx.global_style_mut(|s| {
+        s.text_styles
+            .insert(TextStyle::Small, FontId::proportional(12.));
         s.spacing.item_spacing = vec2(9., 7.);
         s.spacing.button_padding = vec2(11., 7.);
         s.spacing.interact_size = vec2(42., 25.);
@@ -61,6 +70,15 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
                 Ok(tray) => studio.tray = Some(tray),
                 Err(e) => studio.note(Err(format!("Tray icon unavailable. {e}"))),
             }
+            studio.prefs = Preferences::read();
+            studio.prefs.apply(&cc.egui_ctx);
+            studio.playing = !studio.prefs.paused;
+            if input.is_none()
+                && studio.prefs.restore
+                && let Some(path) = studio.prefs.last.clone()
+            {
+                studio.open(&cc.egui_ctx, path);
+            }
             if let Some((path, buffer)) = input {
                 studio.page = 2;
                 let path = match path {
@@ -71,7 +89,8 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
                     }
                 };
                 if buffer {
-                    studio.start(&cc.egui_ctx, "Reading source", 0, move |_, stop| {
+                    studio.source_tab = 4;
+                    studio.import(&cc.egui_ctx, move |_, stop| {
                         let data =
                             crate::bridge::read(std::io::stdin(), stop, Duration::from_secs(15))?;
                         activity::from_buffer(
@@ -80,11 +99,11 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
                         )
                         .map(|mut w| {
                             w.name = String::from("Editor buffer");
-                            ResultKind::Scanned(w)
+                            ResultKind::Preview(w)
                         })
                     });
                 } else {
-                    studio.scan(&cc.egui_ctx, path);
+                    studio.scan_local(&cc.egui_ctx, path);
                 }
             }
             Ok(Box::new(studio))
@@ -93,14 +112,16 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
     .map_err(|e| e.to_string())
 }
 enum ResultKind {
-    Scanned(Workflow),
+    Loaded(Box<Scene>, PathBuf),
+    SceneSaved(PathBuf),
     Preview(Workflow),
-    Refresh(Workflow),
-    Check(String),
+    Ends([ColorImage; 2]),
+    Check(usize, Result<String, String>),
     Picture(crate::Picture),
     Saved(PathBuf),
 }
 struct Job {
+    cancellable: bool,
     rx: mpsc::Receiver<Result<ResultKind, String>>,
     progress: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
@@ -117,17 +138,24 @@ impl PreviewWorker {
         let (tx, req) = mpsc::channel::<(Scene, u32, Context)>();
         let (reply, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut renderer = Renderer::new();
+            let mut renderer = None;
             while let Ok((scene, frame, ctx)) = req.recv() {
-                let result = match &mut renderer {
-                    Ok(r) => r.draw(&scene, frame).map(|data| {
-                        ColorImage::from_rgba_unmultiplied(
-                            [scene.width as usize, scene.height as usize],
-                            &data,
-                        )
-                    }),
-                    Err(e) => Err(e.clone()),
-                };
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match renderer.get_or_insert_with(Renderer::new) {
+                            Ok(r) => r.draw_preview(&scene, frame).map(|data| {
+                                ColorImage::from_rgba_unmultiplied(
+                                    [scene.width as usize, scene.height as usize],
+                                    &data,
+                                )
+                            }),
+                            Err(e) => Err(e.clone()),
+                        }
+                    }))
+                    .unwrap_or_else(|_| {
+                        renderer = None;
+                        Err("Preview renderer stopped unexpectedly. Retry preview.".into())
+                    });
                 if reply.send(result).is_err() {
                     break;
                 }
@@ -167,13 +195,39 @@ struct Studio {
     scene: Scene,
     preview_worker: PreviewWorker,
     texture: Option<TextureHandle>,
+    presented: Option<Scene>,
     cache: Option<(Scene, u32)>,
     page: usize,
     knot: usize,
     time: f64,
     last: Option<Instant>,
     hidden: bool,
-    take: Option<Vec<crate::camera::Key>>,
+    take: Option<motion::Take>,
+    camera_undo: Option<crate::camera::Camera>,
+    countdown: bool,
+    motion_tab: usize,
+    key_index: usize,
+    preview_error: Option<String>,
+    confirm: Option<Action>,
+    resume: Option<Action>,
+    baseline: Scene,
+    current_path: Option<PathBuf>,
+    prefs: Preferences,
+    committed_exit: bool,
+    visual_undo: Option<(usize, Scene)>,
+    stamp: Option<Stamp>,
+    local_path: Option<PathBuf>,
+    refresh: bool,
+    checks: [Option<(Scene, String)>; 2],
+    ends: Option<(Scene, [TextureHandle; 2])>,
+    rate_error: Option<String>,
+    saved: Option<PathBuf>,
+    details_open: bool,
+    reveal: bool,
+    lock_seconds: bool,
+    trace_offer: Option<PathBuf>,
+    loading: Option<PathBuf>,
+    preview_size: Vec2,
     playing: bool,
     cinema: bool,
     job: Option<Job>,
@@ -191,7 +245,7 @@ struct Studio {
     pending: Option<Workflow>,
     looping: bool,
     rate: String,
-    preflight: String,
+
     inspect: bool,
     selected_event: usize,
     filter: String,
@@ -201,11 +255,13 @@ fn title(ui: &mut Ui, t: &str) {
     ui.add_space(6.);
     ui.label(RichText::new(t).color(MINT).size(12.).strong());
 }
-fn value<T: egui::emath::Numeric>(
+static ORIGINAL: std::sync::LazyLock<Scene> = std::sync::LazyLock::new(Scene::default);
+fn value_reset<T: egui::emath::Numeric>(
     ui: &mut Ui,
     name: &str,
     v: &mut T,
     range: std::ops::RangeInclusive<T>,
+    default: T,
 ) {
     ui.horizontal(|ui| {
         let caption = ui
@@ -219,85 +275,17 @@ fn value<T: egui::emath::Numeric>(
             )
             .inner;
         ui.spacing_mut().slider_width = 136.;
-        ui.add(Slider::new(v, range).clamping(SliderClamping::Edits))
+        let response = ui
+            .add(Slider::new(v, range).clamping(SliderClamping::Edits))
             .labelled_by(caption.id);
+        response.context_menu(|ui| {
+            if ui.button(format!("Reset {name}")).clicked() {
+                *v = default;
+                ui.close();
+            }
+        });
     });
 }
-#[derive(Clone, Copy)]
-enum Transport {
-    Restart,
-    Play,
-    Pause,
-    Stop,
-}
-
-impl Transport {
-    fn clicked(self, ui: &mut Ui) -> bool {
-        let (label, tip) = match self {
-            Self::Play => ("Play", "Play · Space"),
-            Self::Pause => ("Pause", "Pause · Space"),
-            Self::Restart => ("Restart", "Return to the start without changing playback"),
-            Self::Stop => ("Stop", "Stop and return to the first frame"),
-        };
-        let response = ui.allocate_response(vec2(42., 32.), Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
-        let style = ui.style().interact(&response);
-        let primary = matches!(self, Self::Play | Self::Pause);
-        let bg = if primary {
-            if response.hovered() {
-                Color32::from_rgb(129, 250, 221)
-            } else {
-                MINT
-            }
-        } else {
-            style.weak_bg_fill
-        };
-        let fg = if primary { INK } else { style.fg_stroke.color };
-        let p = ui.painter();
-        p.rect_filled(response.rect, 6., bg);
-        if response.has_focus() {
-            p.rect_stroke(
-                response.rect.expand(2.),
-                7.,
-                Stroke::new(1., MINT),
-                StrokeKind::Outside,
-            );
-        }
-        let center = response.rect.center();
-        let bar = |x: f32, w: f32, h: f32| {
-            p.rect_filled(
-                Rect::from_center_size(center + vec2(x, 0.), vec2(w, h)),
-                1.,
-                fg,
-            );
-        };
-        let triangle = |left: f32, right: f32| {
-            p.add(Shape::convex_polygon(
-                vec![
-                    center + vec2(left, -7.),
-                    center + vec2(right, 0.),
-                    center + vec2(left, 7.),
-                ],
-                fg,
-                Stroke::NONE,
-            ));
-        };
-        match self {
-            Self::Play => triangle(-5., 7.),
-            Self::Pause => {
-                bar(-4., 4., 14.);
-                bar(4., 4., 14.);
-            }
-            Self::Stop => bar(0., 12., 12.),
-            Self::Restart => {
-                bar(-6., 2., 14.);
-                triangle(7., -4.);
-            }
-        }
-        response.on_hover_text(tip).clicked()
-    }
-}
-
 fn save_dialog(suffix: &str, filename: &str) -> Option<PathBuf> {
     let mut out = rfd::FileDialog::new()
         .add_filter(suffix, &[suffix])
@@ -317,6 +305,7 @@ impl Studio {
             scene: Scene::default(),
             preview_worker: PreviewWorker::new(),
             texture: None,
+            presented: None,
             cache: None,
             page: 0,
             knot: 0,
@@ -324,6 +313,31 @@ impl Studio {
             last: None,
             hidden: false,
             take: None,
+            camera_undo: None,
+            countdown: true,
+            motion_tab: 0,
+            key_index: 0,
+            preview_error: None,
+            confirm: None,
+            resume: None,
+            baseline: Scene::default(),
+            current_path: None,
+            prefs: Preferences::default(),
+            committed_exit: false,
+            visual_undo: None,
+            stamp: None,
+            local_path: None,
+            refresh: false,
+            checks: [None, None],
+            ends: None,
+            rate_error: None,
+            saved: None,
+            details_open: false,
+            reveal: false,
+            lock_seconds: false,
+            trace_offer: None,
+            loading: None,
+            preview_size: Vec2::ZERO,
             playing: true,
             cinema: false,
             job: None,
@@ -340,7 +354,7 @@ impl Studio {
             pending: None,
             looping: true,
             rate: "30".into(),
-            preflight: String::new(),
+
             inspect: false,
             selected_event: 0,
             filter: String::new(),
@@ -354,7 +368,7 @@ impl Studio {
         self.note = res.unwrap_or_else(|e| e);
     }
     fn frame(&self) -> u32 {
-        ((self.time * self.scene.rate() + 0.00001) as u32) % self.scene.count()
+        self.scene.frame_at(self.time)
     }
     fn start(
         &mut self,
@@ -366,7 +380,9 @@ impl Studio {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
+        self.last = None;
         self.job = Some(Job {
+            cancellable: true,
             rx,
             progress: progress.clone(),
             cancel: cancel.clone(),
@@ -382,18 +398,12 @@ impl Studio {
             ctx.request_repaint();
         });
     }
-    fn scan(&mut self, ctx: &Context, path: PathBuf) {
-        self.scan_local(ctx, path, false);
-    }
-    fn scan_local(&mut self, ctx: &Context, path: PathBuf, preview: bool) {
-        let opt = self.opt.clone();
-        self.start(ctx, "Reading source", 0, move |_, c| {
+    fn scan_local(&mut self, ctx: &Context, path: PathBuf) {
+        self.local_path = Some(path.clone());
+        let opt = self.import_options();
+        self.import(ctx, move |_, c| {
             let w = activity::scan_options(&path, &opt, || c.load(Ordering::Relaxed))?;
-            Ok(if preview {
-                ResultKind::Preview(w)
-            } else {
-                ResultKind::Scanned(w)
-            })
+            Ok(ResultKind::Preview(w))
         });
     }
     fn apply_workflow(&mut self, w: Workflow) {
@@ -411,7 +421,9 @@ impl Studio {
                 w.files, w.tokens, w.skipped
             )
         }));
-        self.scene.mode = if w.profile.recorded > 0 {
+        self.scene.mode = if self.refresh && self.scene.mode.reason(&w.profile).is_none() {
+            self.scene.mode
+        } else if w.profile.recorded > 0 {
             Mode::Execution
         } else if self.scene.mode == Mode::Evolution && !w.profile.commits.is_empty() {
             Mode::Evolution
@@ -421,10 +433,12 @@ impl Studio {
             Mode::Obsidian
         };
         self.scene.workflow = w;
-        self.time = 0.;
+        if !self.refresh {
+            self.time = 0.;
+        }
         self.page = 2;
     }
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &Context) {
         if let Some(j) = &self.job {
             let result = j.rx.try_recv();
             if j.cancel.load(Ordering::Acquire)
@@ -432,42 +446,87 @@ impl Studio {
                 && !matches!(&result, Ok(Err(msg)) if msg.starts_with("Sequence stopped.") || msg.starts_with("Worker stopped"))
             {
                 self.job = None;
+                self.last = None;
                 self.note(Ok("Cancelled".into()));
                 return;
             }
             match result {
-                Ok(Ok(ResultKind::Scanned(w))) => {
-                    self.apply_workflow(w);
+                Ok(Ok(ResultKind::Loaded(s, path))) => self.loaded(*s, path),
+                Ok(Ok(ResultKind::SceneSaved(path))) => {
+                    self.baseline = self.scene.clone();
+                    self.remember(path.clone());
+                    self.note(Ok(format!("Scene saved to {}", path.display())));
+                    self.saved = Some(path);
                 }
-                Ok(Ok(ResultKind::Check(msg))) => {
-                    self.preflight = msg.clone();
-                    self.note(Ok(msg));
+                Ok(Ok(ResultKind::Ends(images))) => {
+                    self.ends = Some((
+                        self.scene.clone(),
+                        images.map(|im| {
+                            ctx.load_texture("Loop boundary", im, TextureOptions::LINEAR)
+                        }),
+                    ));
+                    self.note(Ok("Last and first frames ready in Output.".into()));
+                }
+                Ok(Ok(ResultKind::Check(i, result))) => {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        % 86400;
+                    let text = format!(
+                        "{:02}:{:02}:{:02} UTC · {}",
+                        stamp / 3600,
+                        stamp / 60 % 60,
+                        stamp % 60,
+                        match &result {
+                            Ok(x) | Err(x) => x,
+                        }
+                    );
+                    self.checks[i] = Some((self.scene.clone(), text));
+                    self.note(
+                        result
+                            .map(|_| "Check complete. See Output for the tested settings.".into())
+                            .map_err(|_| "Check failed. See Output for details.".into()),
+                    );
                 }
                 Ok(Ok(ResultKind::Picture(pic))) => {
                     self.scene.picture = Some(pic);
                     self.scene.background = crate::Background::Picture;
-                    self.note(Ok("Picture loaded. Scene saves include the picture.".into()));
+                    self.note(Ok(
+                        "Picture loaded. Scene saves include the original image and its metadata."
+                            .into(),
+                    ));
                 }
                 Ok(Ok(ResultKind::Preview(w))) => {
                     self.pending = Some(w);
-                    self.note(Ok("Review the import in Activity.".into()));
+                    self.page = 2;
+                    self.note(Ok(
+                        "Review the import in Activity before applying it.".into()
+                    ));
                 }
-                Ok(Ok(ResultKind::Refresh(w))) => {
-                    let mode = self.scene.mode;
-                    if mode.reason(&w.profile).is_some() {
-                        self.scene.mode = Mode::Architectural;
+                Ok(Ok(ResultKind::Saved(p))) => {
+                    self.note(Ok(format!("Saved {}", p.display())));
+                    self.saved = Some(p);
+                }
+                Ok(Err(e)) => {
+                    self.resume = None;
+                    if e.contains("execution trace") {
+                        self.trace_offer = self.loading.clone();
                     }
-                    self.scene.workflow = w;
-                    self.note(Ok("Refreshed from the connected editor.".into()));
+                    self.note(Err(e));
                 }
-                Ok(Ok(ResultKind::Saved(p))) => self.note(Ok(format!("Saved {}", p.display()))),
-                Ok(Err(e)) => self.note(Err(e)),
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.resume = None;
                     self.note(Err("Worker stopped unexpectedly".into()))
                 }
                 _ => return,
             }
             self.job = None;
+            self.loading = None;
+            self.last = None;
+            if let Some(action) = self.resume.take() {
+                self.proceed(ctx, action);
+            }
         }
     }
     fn render(&mut self, ctx: &Context, movie: bool) {
@@ -514,11 +573,15 @@ impl Studio {
         ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!self.cinema));
     }
     fn top(&mut self, ui: &mut Ui) {
-        if self.take.is_some() {
-            ui.label("Recording a camera pass from the start of the loop");
+        if let Some(take) = &self.take {
+            ui.heading(take.label());
             return;
         }
         ui.horizontal_centered(|ui| {
+            if ui.available_width() < 1100. {
+                ui.spacing_mut().button_padding.x = 6.;
+                ui.spacing_mut().item_spacing.x = 5.;
+            }
             let logo = self
                 .logo
                 .get_or_insert_with(|| crate::brand::logo(ui.ctx()));
@@ -530,28 +593,24 @@ impl Studio {
                         .add_filter("Scene", &["json"])
                         .pick_file()
                 {
-                    match export::load(&p) {
-                        Ok(s) => {
-                            self.palettes.loaded(&s.palette);
-                            self.scene = s;
-                            self.time = 0.;
-                            self.rate = self.scene.rate_name();
-                            self.pending = None;
-                            self.note(Ok("Scene loaded".into()));
-                        }
-                        Err(e) => self.note(Err(e)),
-                    }
+                    self.request(ui.ctx(), Action::Open(p));
                 }
-                if ui.button("Save as").clicked()
-                    && let Some(p) = save_dialog("json", "Weave.json")
+                if ui.button("Import").clicked() {
+                    self.page = 2;
+                }
+                if ui
+                    .add_enabled(self.rate_error.is_none(), Button::new("Save as"))
+                    .clicked()
                 {
-                    self.note(export::save(&p, &self.scene).map(|_| "Scene saved".into()));
+                    self.save_scene(ui.ctx(), None);
                 }
+                self.preferences(ui);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
                     if ui
-                        .add(
+                        .add_enabled(
+                            self.scene.video_ready().is_ok() && self.rate_error.is_none(),
                             Button::new(
                                 RichText::new(
                                     if self.scene.background == crate::Background::Transparent {
@@ -569,7 +628,10 @@ impl Studio {
                     {
                         self.render(ui.ctx(), true);
                     }
-                    if ui.button("Save PNG").clicked() {
+                    if ui
+                        .add_enabled(self.scene.validate().is_ok(), Button::new("Save PNG"))
+                        .clicked()
+                    {
                         self.render(ui.ctx(), false);
                     }
                 });
@@ -583,99 +645,7 @@ impl Studio {
             });
         });
     }
-    fn begin_take(&mut self) {
-        let camera = &mut self.scene.camera;
-        camera.replay = false;
-        self.take = Some(vec![crate::camera::Key {
-            phase: 0.,
-            view: camera.view,
-        }]);
-        self.playing = true;
-        self.time = 0.;
-        self.last = None;
-    }
-    fn record_view(&mut self, stop: bool) {
-        let phase = self.scene.phase(self.frame());
-        let period = self.scene.period();
-        let Some(keys) = &mut self.take else {
-            return;
-        };
-        let camera = &mut self.scene.camera;
-        // Keep the live path bounded, reserving a short smooth return to the first view.
-        if self.time < period * 0.92
-            && phase < 0.92
-            && let Some(last) = keys.last_mut()
-        {
-            if phase == last.phase {
-                last.view = camera.view;
-            } else if phase - last.phase >= (1. / (60. * period)).max(1. / 4096.) * 0.99999 || stop
-            {
-                keys.push(crate::camera::Key {
-                    phase,
-                    view: camera.view,
-                });
-            }
-        }
-        if stop || self.time >= period * 0.92 {
-            camera.path = Arc::new(self.take.take().unwrap());
-            camera.replay = true;
-            self.note(Ok(
-                "Camera take ready. Save the scene to keep it or export the video.".into(),
-            ));
-        }
-    }
-    fn view_sliders(ui: &mut Ui, view: &mut [f32; 3]) {
-        value(ui, "View angle", &mut view[0], -360.0..=360.);
-        value(ui, "Tilt", &mut view[1], -180.0..=180.);
-        value(ui, "Zoom ×", &mut view[2], 0.1..=5.);
-    }
-    fn camera_panel(&mut self, ui: &mut Ui) {
-        let c = &mut self.scene.camera;
-        if !c.path.is_empty() {
-            ui.checkbox(&mut c.replay, "Play recorded camera");
-        }
-        if !c.replay {
-            Self::view_sliders(ui, &mut c.view);
-        }
-        ui.checkbox(&mut c.automate, "Automate camera");
-        if c.automate {
-            value(ui, "Sweep °", &mut c.sweep, -360.0..=360.);
-            value(ui, "Tilt range °", &mut c.lift, -180.0..=180.);
-            value(ui, "Zoom travel", &mut c.push, 0.0..=0.8);
-            value(ui, "Sweep cycles", &mut c.cycles, 1..=32);
-            value(ui, "Full turns", &mut c.turns, -32..=32);
-            ui.small("Adds a looping move to your manual or recorded view.");
-        }
-        let has_path = !c.path.is_empty();
-        let can_record = self.scene.count() >= 4;
-        if ui
-            .add_enabled(
-                can_record,
-                Button::new(if has_path {
-                    "Replace recording"
-                } else {
-                    "Record camera"
-                }),
-            )
-            .clicked()
-        {
-            self.begin_take();
-        }
-        if can_record {
-            ui.small("Move the sliders during one pass. The final 8% returns to the first view. Save as keeps your take.");
-        } else {
-            ui.small("Recording requires at least four frames.");
-        }
-        if ui.button("Reset camera").clicked() {
-            self.scene.camera = Default::default();
-            self.take = None;
-        }
-    }
     fn shape(&mut self, ui: &mut Ui) {
-        ui.collapsing("Camera view", |ui| self.camera_panel(ui));
-        if self.take.is_some() {
-            return;
-        }
         let s = &mut self.scene;
         title(ui, "WEAVE");
         if s.mode != Mode::Obsidian && !s.fixed_weave {
@@ -685,14 +655,35 @@ impl Studio {
             let (sections, strands) = s.counts();
             ui.label(format!("{strands} filaments   /   {sections} sections"));
         } else {
-            value(ui, "Filaments", &mut s.filaments, 4..=1024);
-            value(ui, "Sections", &mut s.sections, 3..=48);
+            value_reset(
+                ui,
+                "Filaments",
+                &mut s.filaments,
+                4..=1024,
+                ORIGINAL.filaments,
+            );
+            value_reset(ui, "Sections", &mut s.sections, 3..=48, ORIGINAL.sections);
         }
-        value(ui, "Samples", &mut s.samples, 24..=256);
+        value_reset(ui, "Samples", &mut s.samples, 24..=256, ORIGINAL.samples);
         ui.small(format!(
             "{} / 4,000,000 points",
             s.counts().0 * s.counts().1 * s.samples
         ));
+        let (sec, strands) = s.counts();
+        let min = s.twist.unsigned_abs() * 2 / sec + 1;
+        let max = (4_000_000 / (sec * strands)).min(256);
+        if s.samples < min || s.samples > max {
+            ui.colored_label(
+                AMBER,
+                format!(
+                    "Use {}–{max} samples for this twist and point budget.",
+                    min.max(24)
+                ),
+            );
+            if min <= max && ui.button("Adjust samples").clicked() {
+                s.samples = s.samples.clamp(min.max(24), max);
+            }
+        }
         ui.horizontal(|ui| {
             for (label, straight, square, profile) in [
                 ("Rounded", 0., 0., 0.),
@@ -713,72 +704,74 @@ impl Studio {
                 }
             }
         });
-        value(ui, "Straightness", &mut s.straight, 0.0..=1.);
-        value(ui, "Squareness", &mut s.square, 0.0..=1.);
-        value(ui, "Square bundle", &mut s.profile_square, 0.0..=1.);
-        value(ui, "Scale", &mut s.scale, 0.3..=1.5);
-        value(ui, "Volume", &mut s.volume, 0.1..=2.5);
-        value(ui, "Faceting", &mut s.facets, 0.0..=1.);
-        value(ui, "Twist", &mut s.twist, -64..=64);
-        value(ui, "Stream split", &mut s.split, 0.0..=2.);
+        value_reset(
+            ui,
+            "Straightness",
+            &mut s.straight,
+            0.0..=1.,
+            ORIGINAL.straight,
+        );
+        value_reset(ui, "Squareness", &mut s.square, 0.0..=1., ORIGINAL.square);
+        value_reset(
+            ui,
+            "Square bundle",
+            &mut s.profile_square,
+            0.0..=1.,
+            ORIGINAL.profile_square,
+        );
+        value_reset(ui, "Scale", &mut s.scale, 0.3..=1.5, ORIGINAL.scale);
+        value_reset(ui, "Volume", &mut s.volume, 0.1..=2.5, ORIGINAL.volume);
+        value_reset(ui, "Faceting", &mut s.facets, 0.0..=1., ORIGINAL.facets);
+        value_reset(ui, "Twist", &mut s.twist, -64..=64, ORIGINAL.twist);
+        value_reset(ui, "Stream split", &mut s.split, 0.0..=2., ORIGINAL.split);
         ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
+            let seed = ui.allocate_ui_with_layout(
                 vec2(108., 25.),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.set_min_width(108.);
-                    ui.label("Random seed");
+                    ui.label("Random seed")
                 },
             );
-            ui.add(DragValue::new(&mut s.seed).range(0..=u32::MAX));
+            ui.add(DragValue::new(&mut s.seed).range(0..=u32::MAX))
+                .labelled_by(seed.inner.id);
+            if ui.button("Reset seed").clicked() {
+                s.seed = 7389;
+            }
         });
         ui.separator();
-        title(ui, "4D MOTION");
-        for (i, plane) in ["XW degrees", "YZ degrees", "ZW degrees"]
-            .iter()
-            .enumerate()
-        {
-            value(ui, plane, &mut s.rotation[i], -720.0..=720.);
-        }
-        value(ui, "Drift", &mut s.motion, 0.0..=8.);
-        let mut auto = s.auto_motion > 0.;
-        if ui.checkbox(&mut auto, "Automate motion").changed() {
-            s.auto_motion = if auto { 1. } else { 0. };
-        }
-        if auto {
-            value(ui, "Strength", &mut s.auto_motion, 0.05..=4.);
-            value(ui, "Cycles", &mut s.auto_cycles, 1..=16);
-            ui.small("Varies plane angles, drift and spin smoothly around your settings. The seed sets the rhythm.");
-        }
-        ui.collapsing("Movement and turns", |ui| {
-            value(ui, "Speed ×", &mut s.speed, 0.125..=32.);
-            value(ui, "Spin", &mut s.spin, -128..=128);
-            ui.small("Signed turns and swings per loop. Negative values reverse direction.");
-            for (i, plane) in ["XW", "YZ", "ZW"].iter().enumerate() {
-                value(ui, &format!("{plane} turns"), &mut s.orbits[i], -128..=128);
-                value(ui, &format!("{plane} swings"), &mut s.swings[i], -128..=128);
-            }
-            ui.small(format!("One loop in {:.3} seconds", s.period()));
-        });
         ui.collapsing("Edit control points", |ui| {
-            value(ui, "Point", &mut self.knot, 0..=11);
+            value_reset(ui, "Point", &mut self.knot, 0..=11, 0);
+            let original = &*ORIGINAL;
             for (i, axis) in ["X", "Y", "Z", "W"].iter().enumerate() {
-                value(ui, axis, &mut s.knots[self.knot][i], -900.0..=900.);
+                value_reset(
+                    ui,
+                    axis,
+                    &mut s.knots[self.knot][i],
+                    -900.0..=900.,
+                    original.knots[self.knot][i],
+                );
             }
-            value(ui, "Radius", &mut s.radii[self.knot], 1.0..=240.);
+            value_reset(
+                ui,
+                "Radius",
+                &mut s.radii[self.knot],
+                1.0..=240.,
+                original.radii[self.knot],
+            );
         });
     }
     fn light(&mut self, ui: &mut Ui) {
         let s = &mut self.scene;
         self.palettes.show(ui, &mut s.palette);
         ui.separator();
-        let pick = Self::background_controls(ui, s);
+        let pick = Self::background_controls(ui, s, &mut self.palettes);
         ui.separator();
         title(ui, "MATERIAL");
-        value(ui, "Thread width", &mut s.thread, 0.2..=3.);
-        value(ui, "Exposure", &mut s.exposure, 0.1..=3.);
-        value(ui, "Bloom", &mut s.bloom, 0.0..=3.);
-        value(ui, "Pulse energy", &mut s.energy, 0.0..=4.);
+        value_reset(ui, "Thread width", &mut s.thread, 0.2..=3., ORIGINAL.thread);
+        value_reset(ui, "Exposure", &mut s.exposure, 0.1..=3., ORIGINAL.exposure);
+        value_reset(ui, "Bloom", &mut s.bloom, 0.0..=3., ORIGINAL.bloom);
+        value_reset(ui, "Pulse energy", &mut s.energy, 0.0..=4., ORIGINAL.energy);
         if pick
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter(
@@ -793,7 +786,15 @@ impl Studio {
         }
     }
     fn flow(&mut self, ui: &mut Ui) {
-        title(ui, "SOURCE");
+        title(ui, "IMPORT");
+        ui.add(
+            Label::new(format!(
+                "Current   ·   {}   /   {}",
+                self.scene.workflow.name,
+                self.scene.mode.label()
+            ))
+            .truncate(),
+        );
         ui.horizontal(|ui| {
             for (i, label) in ["Local", "Git", "Text", "Trace", "IDEs"].iter().enumerate() {
                 ui.selectable_value(&mut self.source_tab, i, *label);
@@ -808,14 +809,26 @@ impl Studio {
                     if ui.button("Folder").clicked()
                         && let Some(p) = rfd::FileDialog::new().pick_folder()
                     {
-                        self.scan_local(ui.ctx(), p, true);
+                        self.scan_local(ui.ctx(), p);
                     }
-                    if ui.button("File or ZIP").clicked()
+                    if ui
+                        .add_enabled(
+                            self.opt.branch.is_empty() && self.opt.range.is_empty(),
+                            Button::new("File or ZIP"),
+                        )
+                        .on_disabled_hover_text("Clear Git comparison to import a file or ZIP.")
+                        .clicked()
                         && let Some(p) = rfd::FileDialog::new().pick_file()
                     {
-                        self.scan_local(ui.ctx(), p, true);
+                        self.scan_local(ui.ctx(), p);
                     }
-                    if ui.button("IDE project").clicked()
+                    if ui
+                        .add_enabled(
+                            self.opt.branch.is_empty() && self.opt.range.is_empty(),
+                            Button::new("IDE project"),
+                        )
+                        .on_disabled_hover_text("Choose a Git folder or clear comparison first.")
+                        .clicked()
                         && let Some(p) = rfd::FileDialog::new()
                             .add_filter(
                                 "IDE projects",
@@ -844,7 +857,7 @@ impl Studio {
                             )
                             .pick_file()
                     {
-                        self.scan_local(ui.ctx(), p, true);
+                        self.scan_local(ui.ctx(), p);
                     }
                 });
                 ui.small("Use a trusted workspace, solution or project folder. Workspace files may reference several folders.");
@@ -854,13 +867,14 @@ impl Studio {
                     TextEdit::singleline(&mut self.url)
                         .desired_width(f32::INFINITY)
                         .hint_text("https://github.com/owner/project"),
-                );
+                )
+                .on_hover_text("Repository HTTPS URL");
                 ui.checkbox(&mut self.auth, "Use Git sign-in for private access");
                 if ui.button("Import repository").clicked() {
                     let url = self.url.trim().to_owned();
                     let auth = self.auth;
                     let opt = self.opt.clone();
-                    self.start(ui.ctx(), "Reading source", 0, move |_, c| {
+                    self.import(ui.ctx(), move |_, c| {
                         project::remote(&url, auth, &opt, || c.load(Ordering::Relaxed))
                             .map(ResultKind::Preview)
                     });
@@ -868,12 +882,18 @@ impl Studio {
                 ui.small("HTTPS clone URLs for GitHub, GitLab and Bitbucket. Use Git Credential Manager for sign-in. Never paste tokens.");
             }
             2 => {
-                ui.add(
-                    TextEdit::multiline(&mut self.text)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(4)
-                        .hint_text("Paste text, Markdown or code..."),
-                );
+                ScrollArea::vertical()
+                    .id_salt("paste")
+                    .max_height(120.)
+                    .show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(&mut self.text)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(4)
+                                .hint_text("Paste text, Markdown or code..."),
+                        )
+                        .on_hover_text("Text or source code");
+                    });
                 const LANGS: [(&str, &str); 13] = [
                     ("Auto", ""),
                     ("Text / Markdown", "txt"),
@@ -897,17 +917,19 @@ impl Studio {
                             for (i, (label, _)) in LANGS.iter().enumerate() {
                                 ui.selectable_value(&mut self.text_language, i, *label);
                             }
-                        });
+                        })
+                        .response
+                        .on_hover_text("Text language");
                     if ui.button("Analyse text").clicked() {
                         let text = self.text.clone();
                         let ext = LANGS[self.text_language].1;
-                        self.start(ui.ctx(), "Reading source", 0, move |_, _| {
+                        self.import(ui.ctx(), move |_, _| {
                             if ext.is_empty() {
                                 activity::from_text(&text)
                             } else {
                                 activity::from_buffer(&text, &format!("selection.{ext}"))
                             }
-                            .map(ResultKind::Scanned)
+                            .map(ResultKind::Preview)
                         });
                     }
                 });
@@ -915,7 +937,7 @@ impl Studio {
             4 => {
                 self.connect_ui(ui);
                 if let Some(path) = self.editors.panel(ui) {
-                    self.scan_local(ui.ctx(), path, true);
+                    self.scan_local(ui.ctx(), path);
                 }
             }
             _ => {
@@ -924,8 +946,8 @@ impl Studio {
                         .add_filter("Chrome Trace Event", &["json"])
                         .pick_file()
                 {
-                    self.start(ui.ctx(), "Reading source", 0, move |_, c| {
-                        project::trace(&path, || c.load(Ordering::Relaxed)).map(ResultKind::Scanned)
+                    self.import(ui.ctx(), move |_, c| {
+                        project::trace(&path, || c.load(Ordering::Relaxed)).map(ResultKind::Preview)
                     });
                 }
                 ui.small("Chrome Trace Event JSON with complete, paired or instant events.");
@@ -1036,45 +1058,73 @@ impl Studio {
             return;
         }
         ui.separator();
-        value(ui, "Cycles", &mut self.scene.cycles, 1..=16);
+        value_reset(
+            ui,
+            "Cycles",
+            &mut self.scene.cycles,
+            1..=16,
+            ORIGINAL.cycles,
+        );
         if self.scene.mode != Mode::Obsidian {
             return;
         }
         title(ui, "PARALLEL STREAMS");
         for (i, name) in activity::LANES.iter().enumerate() {
-            value(ui, name, &mut self.scene.workflow.lanes[i], 0.1..=4.);
+            value_reset(
+                ui,
+                name,
+                &mut self.scene.workflow.lanes[i],
+                0.1..=4.,
+                ORIGINAL.workflow.lanes[i],
+            );
         }
         ui.collapsing("Stage timing weights", |ui| {
             for (i, name) in activity::STAGES.iter().enumerate() {
+                let weights = &mut self.scene.workflow.weights;
+                if i == 8 {
+                    continue;
+                }
                 ui.horizontal(|ui| {
-                    ui.add(
-                        DragValue::new(&mut self.scene.workflow.weights[i])
-                            .range(0.1..=4.)
-                            .speed(0.01),
-                    );
-                    ui.label(*name);
+                    let mut v = if i == 7 {
+                        weights[7] + weights[8]
+                    } else {
+                        weights[i]
+                    };
+                    let range = if i == 7 { 0.2..=8. } else { 0.1..=4. };
+                    let r = ui.add(DragValue::new(&mut v).range(range).speed(0.01));
+                    let l = ui.label(if i == 7 {
+                        "Dispatch + parallel work"
+                    } else {
+                        *name
+                    });
+                    if r.labelled_by(l.id).changed() {
+                        if i == 7 {
+                            weights[7] = v / 2.;
+                            weights[8] = v / 2.;
+                        } else {
+                            weights[i] = v;
+                        }
+                    }
                 });
             }
         });
     }
     fn side(&mut self, ui: &mut Ui) {
         if self.take.is_some() {
-            title(ui, "RECORDING CAMERA");
-            ui.small("Move the view sliders. The recorded path is included in video exports.");
-            Self::view_sliders(ui, &mut self.scene.camera.view);
-            ui.add(
-                ProgressBar::new((self.time / (self.scene.period() * 0.92)) as f32)
-                    .show_percentage(),
-            );
-            let stop = ui.button("Stop and keep").clicked();
-            self.record_view(stop);
+            self.take_panel(ui);
             return;
         }
         ui.horizontal(|ui| {
-            for (id, name) in ["Shape", "Light", "Activity", "Output"].iter().enumerate() {
-                if ui.selectable_label(self.page == id, *name).clicked() {
-                    self.page = id;
-                }
+            ui.spacing_mut().button_padding.x = 7.;
+            ui.spacing_mut().item_spacing.x = 4.;
+            for (id, name) in [
+                (0, "Shape"),
+                (4, "Motion"),
+                (1, "Light"),
+                (2, "Activity"),
+                (3, "Output"),
+            ] {
+                ui.selectable_value(&mut self.page, id, name);
             }
         });
         ui.separator();
@@ -1087,164 +1137,18 @@ impl Studio {
                         0 => self.shape(ui),
                         1 => self.light(ui),
                         2 => self.flow(ui),
+                        4 => self.motion(ui),
                         _ => self.output(ui),
                     }
-                    ui.add_space(12.);
-                    ui.separator();
-                    if ui
-                        .button("Reset shape and light")
-                        .on_hover_text(
-                            "Restore original controls. Keep the current activity mode, source and export settings.",
-                        )
-                        .clicked()
-                    {
-                        let s = &self.scene;
-                        self.scene = Scene {
-                            mode: s.mode,
-                            auto_detail: s.auto_detail,
-                            workflow: s.workflow.clone(),
-                            cycles: s.cycles,
-                            width: s.width,
-                            height: s.height,
-                            fps: s.fps,fps_den:s.fps_den,repeats:s.repeats,speed:s.speed,fixed_weave:s.fixed_weave,
-                            seconds: s.seconds,
-                            crf: s.crf,
-                            ..Scene::default()
-                        };
-                        self.palettes.loaded(&self.scene.palette);
+                    if self.page <= 1 {
+                        self.reset_panel(ui);
                     }
                 });
         });
     }
-    fn toggle_playback(&mut self) {
-        if !self.playing && !self.looping && self.frame() + 1 >= self.scene.count() {
-            self.time = 0.;
-        }
-        self.playing = !self.playing;
-        self.last = None;
-    }
-    fn transport(&mut self, ui: &mut Ui) {
-        if self.take.is_some() {
-            ui.label(format!(
-                "Recording   {:.2} / {:.2} seconds",
-                self.time,
-                self.scene.period() * 0.92
-            ));
-            return;
-        }
-        ui.horizontal(|ui| {
-            if Transport::Restart.clicked(ui) {
-                self.time = 0.;
-            }
-            if (if self.playing {
-                Transport::Pause
-            } else {
-                Transport::Play
-            })
-            .clicked(ui)
-            {
-                self.toggle_playback();
-            }
-            if Transport::Stop.clicked(ui) {
-                self.playing = false;
-                self.time = 0.;
-                self.last = None;
-            }
-            ui.checkbox(&mut self.looping, "Loop");
-            let mut f = self.frame();
-            ui.spacing_mut().slider_width = (ui.available_width() - 178.).max(80.);
-            if ui
-                .add(Slider::new(&mut f, 0..=self.scene.count() - 1).show_value(false))
-                .changed()
-            {
-                self.playing = false;
-                self.time = f as f64 / self.scene.rate();
-            }
-            ui.monospace(format!(
-                "{:06.2} / {} s",
-                self.time,
-                format_args!("{:.2}", self.scene.period())
-            ));
-        });
-        if let Some(j) = &self.job {
-            ui.horizontal(|ui| {
-                ui.label(j.label);
-                if j.total > 0 {
-                    let done = j.progress.load(Ordering::Relaxed);
-                    ui.add(
-                        ProgressBar::new(done as f32 / j.total as f32)
-                            .desired_width((ui.available_width() - 96.).max(75.))
-                            .text(format!("{} / {}", done, j.total)),
-                    );
-                }
-                if (j.total > 0 || j.label == "Reading source") && ui.button("Cancel").clicked() {
-                    j.cancel.store(true, Ordering::Relaxed);
-                }
-            });
-        } else {
-            let res = self.scene.validate();
-            let err = res.is_err() || self.error;
-            let msg = res.err().unwrap_or_else(|| self.note.clone());
-            ui.add(
-                Label::new(RichText::new(&msg).color(if err { AMBER } else { MUTED })).truncate(),
-            )
-            .on_hover_text(&msg);
-        }
-    }
-    fn preview(&mut self, ui: &mut Ui) {
+    fn draw_texture(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();
-        let mut s = self.scene.clone();
-        if s.validate().is_err() {
-            return;
-        }
-        let limit = if self.cinema { 1920. } else { 1280. };
-        let factor = (limit / s.width.max(s.height) as f32).min(1.);
-        let rounded = |v: u32| ((v as f32 * factor / 2.).round() as u32 * 2).max(64);
-        let size = vec2(s.width as f32, s.height as f32);
-        s.width = rounded(s.width);
-        s.height = rounded(s.height);
-        let frame = self.frame();
-        let result = self.preview_worker.poll();
-        if !self.preview_worker.busy
-            && self
-                .cache
-                .as_ref()
-                .is_none_or(|(old, i)| old != &s || frame != *i)
-        {
-            if self
-                .preview_worker
-                .tx
-                .send((s.clone(), frame, ui.ctx().clone()))
-                .is_ok()
-            {
-                self.preview_worker.busy = true;
-                self.cache = Some((s, frame));
-            } else {
-                self.note(Err("GPU preview unavailable".into()));
-                self.playing = false;
-            }
-        }
-        #[cfg(test)]
-        let result = result.or_else(|| self.preview_worker.poll());
-        if let Some(reply) = result {
-            match reply {
-                Ok(image) => {
-                    if let Some(t) = &mut self.texture {
-                        t.set(image, TextureOptions::LINEAR);
-                    } else {
-                        self.texture = Some(ui.ctx().load_texture(
-                            "Weave",
-                            image,
-                            TextureOptions::LINEAR,
-                        ));
-                    }
-                }
-                Err(e) => {
-                    self.note(Err(e));
-                    self.playing = false;
-                }
-            }
-        }
+        let size = self.preview_size;
         if let Some(tex) = &self.texture {
             let scale = (rect.width() / size.x).min(rect.height() / size.y);
             let dst = Rect::from_center_size(rect.center(), size * scale);
@@ -1262,17 +1166,105 @@ impl Studio {
             }
         }
     }
-    fn lifecycle(&mut self, ctx: &Context) {
-        self.poll();
-        if self.closing && self.job.is_none() {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+    fn preview(&mut self, ui: &mut Ui) {
+        if self.scene.validate().is_err() {
+            if self.cinema {
+                self.toggle(ui.ctx());
+                return;
+            }
+            self.draw_texture(ui);
+            ui.colored_label(AMBER, "Preview on hold  ·  showing last valid frame");
             return;
         }
-        if self.job.is_some() && ctx.input(|i| i.viewport().close_requested()) {
-            self.closing = true;
+        let s = self.scene.preview(if self.cinema { 1920 } else { 1280 });
+        let frame = self.frame();
+        let result = self.preview_worker.poll();
+        if matches!(result, Some(Ok(_))) {
+            self.presented = self.cache.as_ref().map(|(s, _)| s.clone());
+        }
+        if !self.preview_worker.busy
+            && self
+                .cache
+                .as_ref()
+                .is_none_or(|(old, i)| old != &s || frame != *i)
+        {
+            if self
+                .preview_worker
+                .tx
+                .send((s.clone(), frame, ui.ctx().clone()))
+                .is_ok()
+            {
+                self.preview_worker.busy = true;
+                self.cache = Some((s, frame));
+            } else {
+                self.preview_error = Some("GPU preview unavailable".into());
+                self.playing = false;
+            }
+        }
+        #[cfg(test)]
+        let result = result.or_else(|| {
+            let next = self.preview_worker.poll();
+            if matches!(next, Some(Ok(_))) {
+                self.presented = self.cache.as_ref().map(|(s, _)| s.clone());
+            }
+            next
+        });
+        if let Some(reply) = result {
+            match reply {
+                Ok(image) => {
+                    self.preview_error = None;
+                    ui.ctx().request_repaint();
+                    self.preview_size =
+                        vec2(image.resolution()[0] as f32, image.resolution()[1] as f32);
+                    if let Some(t) = &mut self.texture {
+                        t.set(image, TextureOptions::LINEAR);
+                    } else {
+                        self.texture = Some(ui.ctx().load_texture(
+                            "Weave",
+                            image,
+                            TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                Err(e) => {
+                    self.preview_error = Some(e);
+                    self.playing = false;
+                }
+            }
+        }
+        self.draw_texture(ui);
+        if self.preview_error.is_some() && self.cinema {
+            self.toggle(ui.ctx());
+            return;
+        }
+        if let Some(e) = &self.preview_error {
+            ui.colored_label(AMBER, format!("Preview stopped · {e}"));
+            if ui.button("Retry preview").clicked() {
+                self.preview_worker = PreviewWorker::new();
+                self.presented = None;
+                self.cache = None;
+            }
+        }
+    }
+    fn lifecycle(&mut self, ctx: &Context) {
+        self.poll(ctx);
+        if self.committed_exit {
+            return;
+        }
+        if self.closing && self.job.is_none() {
+            self.closing = false;
+            self.request(ctx, Action::Exit);
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && (self.job.is_some() || self.dirty()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if let Some(j) = &self.job {
-                j.cancel.store(true, Ordering::Relaxed);
+                self.closing = true;
+                if j.cancellable {
+                    j.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                self.request(ctx, Action::Exit);
             }
         }
     }
@@ -1282,21 +1274,36 @@ impl Studio {
             self.last = None;
             return;
         }
+        let free = self.confirm.is_none() && self.trace_offer.is_none();
+        if free && self.take.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.discard_take();
+        }
+        if free && self.take.is_none() && !ctx.egui_wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                self.seek_frame(self.frame().saturating_sub(1));
+            }
+            if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
+                self.seek_frame(self.frame() + 1);
+            }
+        }
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
-        if self.take.is_none()
+        if free
+            && self.take.is_none()
             && ctx.input(|i| i.key_pressed(Key::F11) || (self.cinema && i.key_pressed(Key::Escape)))
         {
             self.toggle(&ctx);
         }
-        if self.take.is_none()
+        if free
+            && self.take.is_none()
             && !ctx.egui_wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(Key::Space))
         {
             self.toggle_playback();
         }
-        if self.take.is_none()
+        if free
+            && self.take.is_none()
             && self.job.is_none()
             && let Some(p) =
                 ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
@@ -1313,28 +1320,23 @@ impl Studio {
                 });
             } else {
                 self.page = 2;
-                self.scan_local(&ctx, p, true);
+                self.source_tab = 0;
+                self.scan_local(&ctx, p);
             }
         }
         let now = Instant::now();
         let dt = self
             .last
             .replace(now)
-            .map_or(0., |prev| (now - prev).as_secs_f64().min(0.25));
-        if self.playing && self.job.is_none() {
-            self.time += dt;
-            ctx.request_repaint_after(Duration::from_secs_f64(0.8 / self.scene.rate().min(60.)));
-        }
-        if self.take.is_some() && self.time >= self.scene.period() * 0.92 {
-            self.record_view(true);
-        }
-        if self.time >= self.scene.period() {
-            if self.looping {
-                self.time %= self.scene.period();
-            } else {
-                self.time = (self.scene.count() - 1) as f64 / self.scene.rate();
-                self.playing = false;
-            }
+            .map_or(0., |prev| (now - prev).as_secs_f64());
+        self.advance_clock(dt);
+        if self.playing && self.job.is_none() && free {
+            ctx.request_repaint_after(Duration::from_secs_f64(
+                0.8 / self
+                    .scene
+                    .rate()
+                    .clamp(if self.take.is_some() { 30. } else { 1. }, 60.),
+            ));
         }
         if self.take.is_none() && !self.cinema && self.inspect {
             self.inspector(&ctx);
@@ -1342,22 +1344,26 @@ impl Studio {
         if self.take.is_none()
             && self.job.is_none()
             && !self.closing
+            && free
+            && self.pending.is_none()
+            && !self.cinema
             && let Some(item) = self.receiver.as_ref().and_then(|r| r.take())
         {
-            let opt = project::Options {
-                ignore: self.opt.ignore,
-                ..Default::default()
-            };
-            self.start(&ctx, "Reading source", 0, move |_, c| {
+            self.source_tab = 4;
+            let opt = self.import_options();
+            self.import(&ctx, move |_, c| {
                 let w = if let Some(data) = item.data {
-                    activity::from_buffer(&data, &item.path)?
+                    let mut w = activity::from_buffer(&data, &item.path)?;
+                    w.name = "Editor buffer".into();
+                    w
                 } else {
                     activity::scan_options(std::path::Path::new(&item.path), &opt, || {
                         c.load(Ordering::Relaxed)
                     })?
                 };
-                Ok(ResultKind::Refresh(w))
+                Ok(ResultKind::Preview(w))
             });
+            self.refresh = true;
         }
         if !self.cinema {
             Panel::top("header")
@@ -1368,26 +1374,57 @@ impl Studio {
                         .inner_margin(Margin::symmetric(18, 12)),
                 )
                 .show(ui, |ui| self.top(ui));
+            let old = self.scene.period();
             Panel::right("settings")
-                .exact_size(364.)
+                .exact_size(382.)
                 .resizable(false)
                 .frame(Frame::new().fill(PANEL).inner_margin(16))
                 .show(ui, |ui| self.side(ui));
+            self.retime(old);
             Panel::bottom("transport")
-                .exact_size(94.)
+                .exact_size(118.)
                 .frame(
                     Frame::new()
                         .fill(PANEL)
-                        .inner_margin(Margin::symmetric(18, 13)),
+                        .inner_margin(Margin::symmetric(14, 10)),
                 )
                 .show(ui, |ui| self.transport(ui));
         }
         CentralPanel::default()
             .frame(Frame::new().fill(if self.cinema { Color32::BLACK } else { INK }))
-            .show(ui, |ui| self.preview(ui));
+            .show(ui, |ui| {
+                if !self.cinema {
+                    let name = self
+                        .current_path
+                        .as_ref()
+                        .and_then(|p| p.file_stem())
+                        .and_then(|x| x.to_str())
+                        .unwrap_or("Untitled");
+                    let status = if self.dirty() { "  ·  Unsaved" } else { "" };
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!(
+                                "   {name}{status}    /    {}    ·    {}",
+                                self.scene.mode.label(),
+                                self.scene.workflow.name
+                            ))
+                            .color(MUTED),
+                        )
+                        .truncate(),
+                    );
+                    ui.allocate_ui(ui.available_size(), |ui| self.preview(ui));
+                } else {
+                    self.preview(ui);
+                }
+            });
+        if self.take.is_some() {
+            self.record_view(false);
+        }
+        self.dialogs(&ctx);
     }
 }
-include!("controls.rs");
+#[path = "controls.rs"]
+mod controls;
 impl eframe::App for Studio {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
@@ -1420,24 +1457,28 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(ResultKind::Saved("done.mp4".into()))).unwrap();
         studio.job = Some(Job {
+            cancellable: true,
             rx,
             progress: Arc::new(AtomicU32::new(1)),
             cancel: Arc::new(AtomicBool::new(true)),
             total: 1,
             label: "Test",
         });
-        studio.poll();
+        studio.poll(&Context::default());
         assert_eq!(studio.note, "Saved done.mp4");
     }
     #[test]
     fn record_camera_and_replay() {
+        let _adapter = crate::gpu::test_adapter();
         let mut studio = Studio::new().unwrap();
-        studio.begin_take();
+        studio.countdown = false;
+        studio.begin_take(false);
         studio.time = 9.;
         studio.scene.camera.view = [60., -10., 1.4];
         studio.record_view(false);
         studio.time = 34.;
-        studio.record_view(false);
+        studio.record_view(true);
+        studio.keep_take();
         assert!(studio.take.is_none());
         assert!(studio.scene.camera.replay);
         let saved = serde_json::to_vec(&studio.scene).unwrap();
@@ -1449,15 +1490,228 @@ mod tests {
         assert!(frame == r.draw(&s, 270 + s.count()).unwrap());
         assert!(frame != r.draw(&Scene::default(), 270).unwrap());
     }
+
+    #[test]
+    fn draft_discard_review_and_retime() {
+        let mut a = Studio::new().unwrap();
+        a.scene = export::load(std::path::Path::new("examples/Camera-Path.json")).unwrap();
+        a.countdown = false;
+        a.playing = false;
+        a.time = a.scene.period() / 3.;
+        let original = a.scene.clone();
+        let start = a.time;
+        for t in [0.4, 0.98] {
+            a.begin_take(false);
+            a.scene.camera.view[0] = 73.;
+            a.advance_clock(a.scene.period() * t);
+            a.record_view(false);
+            a.discard_take();
+            assert_eq!(a.scene, original);
+            assert!(!a.playing);
+            assert_eq!(a.time, start);
+        }
+        a.scene.width += 1;
+        a.begin_take(false);
+        assert!(a.take.is_none());
+        a.scene.width -= 1;
+        let before = a.scene.period();
+        a.scene.speed *= 2.;
+        a.retime(before);
+        assert!((a.time / a.scene.period() - 1. / 3.).abs() < 1e-8);
+        a.looping = false;
+        a.seek_frame(a.scene.count() - 1);
+        a.toggle_playback();
+        assert_eq!(a.frame(), 0);
+        a.advance_clock(1.25);
+        assert_eq!(a.time, 1.25);
+        for f in 0..a.scene.count() {
+            a.seek_frame(f);
+            assert_eq!(a.frame(), f);
+        }
+    }
+    #[test]
+    fn failed_load_and_import_preserve_current_scene() {
+        let ctx = Context::default();
+        let mut a = Studio::new().unwrap();
+        a.scene.twist = 33;
+        a.request(&ctx, Action::Open("Cargo.toml".into()));
+        assert!(a.confirm.is_some());
+        a.confirm = None;
+        a.open(&ctx, "Cargo.toml".into());
+        let poll = |a: &mut Studio| {
+            for _ in 0..200 {
+                a.poll(&ctx);
+                if a.job.is_none() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("worker timeout")
+        };
+        poll(&mut a);
+        assert!(a.error);
+        assert_eq!(a.scene.twist, 33);
+        assert!(a.dirty());
+        a.pending = Some(Workflow::default());
+        a.stamp = Some(a.stamp());
+        a.opt.ignore = true;
+        assert!(a.stamp.as_ref() != Some(&a.stamp()));
+        a.import(&ctx, |_, _| Err("Failed comparison".into()));
+        poll(&mut a);
+        assert!(a.pending.is_none());
+        assert!(a.error);
+    }
+    #[test]
+    fn scaled_controls_and_camera_keys() {
+        let _adapter = crate::gpu::test_adapter();
+        for scale in [1., 1.5, 2.] {
+            let mut studio = Studio::new().unwrap();
+            studio.playing = false;
+            studio.page = 4;
+            studio.scene.auto_motion = 3.4;
+            let mut h = Harness::builder()
+                .with_size(vec2(1100., 740.))
+                .with_pixels_per_point(scale)
+                .with_context_setup(theme)
+                .with_accessibility_check(true)
+                .build_ui_state(|ui, a: &mut Studio| a.paint(ui), studio);
+            h.run();
+            for mute in [true, false] {
+                h.get_by_label("Automate motion").click();
+                h.run();
+                assert_eq!(h.state().scene.mute_motion, mute);
+                assert_eq!(h.state().scene.auto_motion, 3.4);
+            }
+            h.get_by_label("Camera view").click();
+            h.run();
+            h.get_by_label("Keyframes and easing").click();
+            h.run();
+            h.get_by_label("Add key at playhead").click();
+            h.run();
+            assert_eq!(h.state().scene.camera.path.len(), 1);
+            h.get_by_label("Linear").click();
+            h.run();
+            assert_eq!(h.state().scene.camera.ease, crate::camera::Ease::Linear);
+            h.get_by_label("Output").click();
+            h.run();
+            h.get_by_label("Compare ends");
+            h.state_mut().confirm = Some(Action::Exit);
+            h.run();
+            h.get_by_label("Cancel").click();
+            h.run();
+            assert!(h.state().confirm.is_none());
+            assert!(h.state().dirty());
+        }
+    }
+    #[test]
+    fn stale_ide_and_wrong_origin_cannot_reload() {
+        let mut a = Studio::new().unwrap();
+        a.source_tab = 4;
+        let stamp = a.stamp();
+        a.opt.ignore = true;
+        assert!(stamp != a.stamp());
+        a.source_tab = 1;
+        a.url = "https://github.com/sample/a".into();
+        let git = a.stamp();
+        a.opt.branch = "main".into();
+        assert!(git.matches_origin(&a));
+        a.url.push('b');
+        assert!(!git.matches_origin(&a));
+        a.source_tab = 0;
+        a.local_path = Some("folder".into());
+        assert!(!git.matches_origin(&a));
+        let local = a.stamp();
+        a.source_tab = 1;
+        assert!(!local.matches_origin(&a));
+    }
+    #[test]
+    fn pending_fps_edit_protects_save_and_capture() {
+        let mut a = Studio::new().unwrap();
+        a.rate_error = Some("Invalid rate".into());
+        assert!(a.dirty());
+        a.begin_take(false);
+        assert!(a.take.is_none());
+        a.save_scene(&Context::default(), Some(Action::Exit));
+        assert!(a.confirm.is_some() && a.job.is_none() && !a.committed_exit);
+    }
+    #[test]
+    fn picture_scene_can_load_while_the_editor_processes_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("picture.bmp");
+        image::RgbImage::new(3840, 2160).save(&path).unwrap();
+        let scene = Scene {
+            picture: Some(crate::Picture::load(&path).unwrap()),
+            background: crate::Background::Picture,
+            ..Default::default()
+        };
+        let saved = tmp.path().join("scene.json");
+        export::save(&saved, &scene).unwrap();
+        let ctx = Context::default();
+        let mut a = Studio::new().unwrap();
+        a.open(&ctx, saved);
+        assert!(a.job.is_some());
+        assert!(a.scene.picture.is_none());
+        a.seek_frame(17);
+        assert_eq!(a.frame(), 17);
+        let started = Instant::now();
+        while a.job.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            a.poll(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(a.scene, scene);
+        assert!(!a.dirty());
+    }
+    #[test]
+    fn compact_editor() {
+        let _adapter = crate::gpu::test_adapter();
+        let mut studio = Studio::new().unwrap();
+        studio.playing = false;
+        studio.page = 2;
+        studio.source_tab = 2;
+        studio.text = "Long line of input\n".repeat(2500);
+        let mut h = Harness::builder()
+            .with_size(vec2(920., 595.))
+            .with_theme(Theme::Dark)
+            .with_context_setup(theme)
+            .with_accessibility_check(true)
+            .wgpu()
+            .build_ui_state(|ui, a: &mut Studio| a.paint(ui), studio);
+        h.run();
+        h.get_by_label("Analyse text");
+        if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
+            let mut png = png::Encoder::new(
+                std::fs::File::create(PathBuf::from(dir).join("compact.png")).unwrap(),
+                920,
+                595,
+            );
+            png.set_color(png::ColorType::Rgba);
+            png.write_header()
+                .unwrap()
+                .write_image_data(&h.render().unwrap())
+                .unwrap();
+        }
+        h.get_by_label("Motion").click();
+        h.run();
+        h.get_by_label("Camera view").click();
+        h.run();
+        h.state_mut().scene.width = 1921;
+        h.run();
+        assert!(h.state().texture.is_some());
+        h.get_by_label("Record camera").click();
+        h.run();
+        assert!(h.state().take.is_none());
+    }
     #[test]
     fn editor() {
+        let _adapter = crate::gpu::test_adapter();
         let mut studio = Studio::new().unwrap();
         studio.playing = false;
         let mut h = Harness::builder()
             .with_size(vec2(1320., 810.))
             .with_theme(Theme::Dark)
             .with_context_setup(theme)
-            .with_accessibility_check(false)
+            .with_accessibility_check(true)
             .wgpu()
             .build_ui_state(|ui, app: &mut Studio| app.paint(ui), studio);
         h.state_mut().time = 5.;
@@ -1482,7 +1736,10 @@ mod tests {
         h.get_by_label("Restart").click();
         h.run();
         assert_eq!(h.state().frame(), 0);
-        for (i, name) in ["Shape", "Light", "Activity", "Output"].iter().enumerate() {
+        for (i, name) in ["Shape", "Light", "Activity", "Output", "Motion"]
+            .iter()
+            .enumerate()
+        {
             h.get_by_label(name).click();
             h.run();
             assert_eq!(h.state().page, i);
@@ -1505,8 +1762,8 @@ mod tests {
         let violet = crate::palettes::builtins()[1].colours;
         assert_eq!(h.state().scene.palette, violet);
         for (button, expect) in [
-            ("Undo", Scene::default().palette),
-            ("Redo", violet),
+            ("Undo colour", Scene::default().palette),
+            ("Redo colour", violet),
             ("Next", crate::palettes::builtins()[2].colours),
             ("Prev", violet),
         ] {
@@ -1541,7 +1798,7 @@ mod tests {
         h.key_press(Key::Enter);
         h.run();
         assert_eq!(h.state().scene.palette[1], [222, 252, 154]);
-        h.get_by_label("Undo").click();
+        h.get_by_label("Undo colour").click();
         h.run();
         assert_eq!(h.state().scene.palette, violet);
         h.get_by_label("Restore colours").click();
@@ -1588,11 +1845,12 @@ mod tests {
         h.get_by_label("Violet Mint").click();
         h.run();
         assert_eq!(h.state().scene.palette, violet);
-        h.get_by_label("Reset shape and light").click();
+        h.get_by_label("Reset light").click();
         h.run();
         assert_eq!(h.state().scene.mode, Mode::Architectural);
         assert_eq!(h.state().scene.palette, Scene::default().palette);
-        h.get_by_label("Shape").click();
+        h.state_mut().countdown = false;
+        h.get_by_label("Motion").click();
         h.run();
         h.get_by_label("Camera view").click();
         h.run();
@@ -1603,15 +1861,28 @@ mod tests {
         h.step();
         h.step();
         assert!(h.state().take.is_some());
-        h.get_by_label("Stop and keep").click();
+        h.get_by_label("Stop and review").click();
         h.step();
         h.state_mut().playing = false;
         h.run();
         assert!(h.state().scene.camera.replay);
+        h.get_by_label("Keep take").click();
+        h.run();
+        let before = h.state().scene.camera.clone();
+        h.get_by_label("Shape").click();
+        h.run();
+        h.get_by_label("Reset shape").click();
+        h.run();
+        assert_eq!(h.state().scene.camera, before);
+        h.get_by_label("Undo reset").click();
+        h.run();
+        assert_eq!(h.state().scene.camera, before);
+        h.get_by_label("Motion").click();
+        h.run();
         h.get_by_label("Reset camera").click();
         h.run();
         assert_eq!(h.state().scene.camera, crate::camera::Camera::default());
-        h.get_by_label("Camera view").click();
+        h.get_by_label("Shape").click();
         h.run();
         h.get_by_label("Angular").click();
         h.run();
@@ -1639,6 +1910,7 @@ mod tests {
         h.run();
         let trace =
             project::trace(std::path::Path::new("examples/sample-trace.json"), || false).unwrap();
+        h.state_mut().stamp = Some(h.state().stamp());
         h.state_mut().pending = Some(trace);
         h.run();
         h.get_by_label("Use project").click();
