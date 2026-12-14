@@ -46,13 +46,81 @@ impl Card {
         }
     }
 }
-fn vary(s: &Scene, locks: [bool; 5], seed: u32) -> Scene {
-    let mut t = s.clone();
-    let mut state = seed;
-    let mut rand = || {
+pub(super) fn fresh_seed(previous: u32) -> Result<u32, String> {
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).map_err(|e| format!("Could not generate a seed: {e}"))?;
+    let next = u32::from_le_bytes(bytes);
+    Ok(if next == previous {
+        previous.wrapping_add(1)
+    } else {
+        next
+    })
+}
+
+// Use the same generator as the variation gallery. Draw every parameter
+// in a fixed order so project sizing cannot change the other choices.
+fn random_sequence(mut state: u32) -> impl FnMut() -> f32 {
+    move || {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
         (state >> 8) as f32 / 16777216.
-    };
+    }
+}
+pub(super) fn randomise_threads(s: &mut Scene, seed: u32) {
+    use crate::visual::Family;
+    let mut rand = random_sequence(seed);
+    s.seed = seed;
+    let strands = 64 + (rand() * 237.) as u32;
+    let sections = 6 + (rand() * 17.) as u32;
+    if !s.auto_detail || s.fixed_weave || s.mode == Mode::Obsidian {
+        s.filaments = strands;
+        s.sections = sections;
+    }
+    s.samples = 112 + (rand() * 113.) as u32;
+    s.straight = rand();
+    s.square = rand();
+    s.profile_square = rand();
+    s.scale = 0.72 + rand() * 0.28;
+    s.volume = 0.5 + rand() * 1.05;
+    s.facets = rand();
+    s.twist = (rand() * 25.) as i32 - 12;
+    s.split = 0.25 + rand() * 1.65;
+    for (knot, base) in s.knots.iter_mut().zip(&ORIGINAL.knots) {
+        *knot = std::array::from_fn(|i| base[i] + (rand() - 0.5) * 105.);
+    }
+    s.radii = ORIGINAL
+        .radii
+        .map(|r| (r * (0.65 + rand() * 0.7)).clamp(1., 240.));
+    let v = &mut s.visual;
+    v.family = Family::ALL[(rand() * Family::ALL.len() as f32) as usize];
+    v.auto_frame = true;
+    let knots = [[2, 3], [3, 4], [2, 5], [3, 5], [4, 5], [3, 7], [5, 7]];
+    v.winding = knots[(rand() * knots.len() as f32) as usize];
+    v.frequency = [2, 3, 1 + (rand() * 7.) as i32, 1 + (rand() * 7.) as i32];
+    v.amplitude = std::array::from_fn(|_| 180. + rand() * 310.);
+    v.offset = std::array::from_fn(|_| rand() * 360.);
+    v.harmonic = std::array::from_fn(|_| rand() * 240. - 120.);
+    v.taper = rand() * 0.8;
+    v.contrast = 0.85 + rand() * 0.4;
+    v.grade = (rand() * 5.) as u32;
+    let sets = crate::palettes::builtins();
+    let palette = sets[(rand() * sets.len() as f32) as usize].colours;
+    s.palette[1..].copy_from_slice(&palette[1..]);
+    s.thread = 0.45 + rand() * 1.05;
+    s.exposure = (0.75 + rand() * 0.65) * (164. / s.counts().1 as f32).sqrt().clamp(0.7, 1.5);
+    s.bloom = 0.3 + rand() * 1.45;
+    s.energy = 0.65 + rand() * 1.75;
+    s.rotation = std::array::from_fn(|_| rand() * 150. - 75.);
+    s.orbits = std::array::from_fn(|_| (rand() * 3.) as i32 - 1);
+    s.swings = std::array::from_fn(|_| 1 + (rand() * 3.) as i32);
+    s.motion = 0.45 + rand() * 1.9;
+    s.spin = (rand() * 7.) as i32 - 3;
+    s.auto_motion = 0.15 + rand() * 1.85;
+    s.auto_cycles = 1 + (rand() * 4.) as u32;
+    s.mute_motion = false;
+}
+fn vary(s: &Scene, locks: [bool; 5], seed: u32) -> Scene {
+    let mut t = s.clone();
+    let mut rand = random_sequence(seed);
     if !locks[0] {
         t.volume = 0.55 + rand();
         t.square = rand();
@@ -825,6 +893,34 @@ fn snapshot(dir: PathBuf, s: &Scene) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thread_randomisation_is_bounded_and_repeatable() {
+        let mut base = original();
+        base.workflow = crate::activity::from_buffer("fn main() {}", "main.rs").unwrap();
+        base.mode = Mode::Architectural;
+        base.palette[0] = [23, 37, 43];
+        base.camera.automate = true;
+        base.background = crate::Background::Transparent;
+        for seed in (0u32..64)
+            .map(|i| i.wrapping_mul(2654435761))
+            .chain([u32::MAX, 7389])
+        {
+            let mut a = base.clone();
+            randomise_threads(&mut a, seed);
+            a.validate().unwrap();
+            assert_eq!(a.seed, seed);
+            assert_eq!(a.workflow, base.workflow);
+            assert_eq!(a.camera, base.camera);
+            assert_eq!(a.palette[0], base.palette[0]);
+            assert_eq!(a.background, base.background);
+            assert_eq!(a.animation, base.animation);
+            assert_eq!(a.counts(), base.counts());
+            assert_eq!(a.count(), base.count());
+            let b = a.clone();
+            randomise_threads(&mut a, seed);
+            assert_eq!(a, b);
+        }
+    }
     #[test]
     fn variation_and_recovery() {
         let master = original();

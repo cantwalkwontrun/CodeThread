@@ -683,8 +683,22 @@ impl Studio {
         });
     }
     fn shape(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            title(ui, "WEAVE");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tip = "Vary thread shape, material, colours and motion. Keep source, background, camera, timeline and output. Undo restores the previous look. Use Save as to keep a variation.";
+                if ui.button("Randomise all").on_hover_text(tip).clicked() {
+                    match desk::fresh_seed(self.scene.seed) {
+                        Ok(seed) => {
+                            desk::randomise_threads(&mut self.scene, seed);
+                            self.palettes.loaded(&self.scene.palette);
+                        }
+                        Err(error) => self.note(Err(error)),
+                    }
+                }
+            });
+        });
         let s = &mut self.scene;
-        title(ui, "WEAVE");
         if s.mode != Mode::Obsidian && !s.fixed_weave {
             ui.checkbox(&mut s.auto_detail, "Size weave from project");
         }
@@ -761,19 +775,30 @@ impl Studio {
         value_reset(ui, "Faceting", &mut s.facets, 0.0..=1., ORIGINAL.facets);
         value_reset(ui, "Twist", &mut s.twist, -64..=64, ORIGINAL.twist);
         value_reset(ui, "Stream split", &mut s.split, 0.0..=2., ORIGINAL.split);
-        ui.horizontal(|ui| {
-            let seed = ui.allocate_ui_with_layout(
-                vec2(108., 25.),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_min_width(108.);
-                    ui.label("Random seed")
-                },
-            );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            let caption = ui.label("Seed");
             ui.add(DragValue::new(&mut s.seed).range(0..=u32::MAX))
-                .labelled_by(seed.inner.id);
-            if ui.button("Reset seed").clicked() {
-                s.seed = 7389;
+                .labelled_by(caption.id);
+            if ui
+                .button("Random seed")
+                .on_hover_text("Change only the seed. All other settings stay in place.")
+                .clicked()
+            {
+                match desk::fresh_seed(s.seed) {
+                    Ok(value) => s.seed = value,
+                    Err(error) => {
+                        self.note = error;
+                        self.error = true;
+                    }
+                }
+            }
+            if ui
+                .button("Reset seed")
+                .on_hover_text("Restore the original seed (7389)")
+                .clicked()
+            {
+                s.seed = ORIGINAL.seed;
             }
         });
         ui.separator();
@@ -1967,6 +1992,42 @@ mod tests {
         assert!(h.state().texture.is_some());
         assert!(!h.state().playing);
         assert_eq!(h.state().cache.as_ref().unwrap().1, 0);
+        let master = h.state().scene.clone();
+        h.get_by_label("Random seed").click();
+        h.run();
+        let mut expected = master.clone();
+        expected.seed = h.state().scene.seed;
+        assert_ne!(expected.seed, master.seed);
+        assert_eq!(expected, h.state().scene);
+        h.get_by_label("Reset seed").click();
+        h.run();
+        assert_eq!(master, h.state().scene);
+        h.get_by_label("Randomise all").click();
+        h.run();
+        let variation = h.state().scene.clone();
+        if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
+            let mut png = png::Encoder::new(
+                std::fs::File::create(PathBuf::from(dir).join("variation.png")).unwrap(),
+                1320,
+                810,
+            );
+            png.set_color(png::ColorType::Rgba);
+            png.write_header()
+                .unwrap()
+                .write_image_data(&h.render().unwrap())
+                .unwrap();
+        }
+        assert_ne!(variation.seed, master.seed);
+        assert_ne!(variation.knots, master.knots);
+        assert_eq!(variation.palette[0], master.palette[0]);
+        h.get_by_label("Undo").click();
+        h.run();
+        assert_eq!(h.state().scene, master);
+        h.get_by_label("Redo").click();
+        h.run();
+        assert_eq!(h.state().scene, variation);
+        h.get_by_label("Undo").click();
+        h.run();
         h.get_by_label("Next frame").click();
         h.run();
         assert_eq!(h.state().frame(), 1);
