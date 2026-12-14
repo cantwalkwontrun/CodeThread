@@ -102,7 +102,10 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
                             &path.file_name().unwrap_or_default().to_string_lossy(),
                         )
                         .map(|mut w| {
-                            w.name = String::from("Editor buffer");
+                            Arc::make_mut(&mut w.profile).local.source_title = format!(
+                                "Editor · {}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            );
                             ResultKind::Preview(w)
                         })
                     });
@@ -281,7 +284,7 @@ fn value_reset<T: egui::emath::Numeric>(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.set_min_width(108.);
-                    ui.label(name)
+                    ui.add(Label::new(name).truncate()).on_hover_text(name)
                 },
             )
             .inner;
@@ -824,7 +827,7 @@ impl Studio {
         ui.add(
             Label::new(format!(
                 "Current   ·   {}   /   {}",
-                self.scene.workflow.name,
+                self.scene.workflow.title(),
                 self.scene.mode.label()
             ))
             .truncate(),
@@ -997,7 +1000,7 @@ impl Studio {
             self.playing = false;
         }
         let w = &self.scene.workflow;
-        ui.add(Label::new(RichText::new(&w.name).size(17.)).truncate());
+        ui.add(Label::new(RichText::new(w.title()).size(17.)).truncate());
         let p = &w.profile;
         if w.files > 0 {
             if p.recorded > 0 {
@@ -1084,8 +1087,10 @@ impl Studio {
             ui.checkbox(&mut self.scene.fixed_weave, "Keep the Obsidian geometry");
         }
         if ui.button("Reset to simulation").clicked() {
-            self.scene.workflow = Workflow::default();
-            self.scene.mode = Mode::Obsidian;
+            self.live_ui = Default::default();
+            self.refresh = false;
+            self.apply_workflow(Workflow::default());
+            self.scene.cycles = ORIGINAL.cycles;
             self.note(Ok("Simulation restored".into()));
         }
         if matches!(self.scene.mode, Mode::Execution | Mode::Evolution) {
@@ -1099,21 +1104,77 @@ impl Studio {
             1..=16,
             ORIGINAL.cycles,
         );
-        if self.scene.mode != Mode::Obsidian {
+        let simulated = self.scene.mode == Mode::Obsidian;
+        let w = &mut self.scene.workflow;
+        if !simulated && w.profile.source_lanes.is_empty() {
             return;
         }
         title(ui, "PARALLEL STREAMS");
-        for (i, name) in activity::LANES.iter().enumerate() {
+        if !w.profile.source_lanes.is_empty() {
+            ui.small(if simulated {
+                "Timing weights start from source size."
+            } else {
+                "Primary streams by source size. Parallel work can use all four."
+            });
+        } else if w.files == 0 {
+            ui.small("Simulation only. Import a folder or workspace to map its streams.");
+        }
+        ui.collapsing("Custom labels", |ui| {
+            ui.small(
+                "Only labels you type are saved. Clear a label to restore its automatic name.",
+            );
+            for (i, label) in w.stream_labels.iter_mut().enumerate() {
+                let auto = &w.profile.local.stream_names[i];
+                ui.horizontal(|ui| {
+                    let l = ui.label(activity::LANES[i]);
+                    ui.add(
+                        TextEdit::singleline(label)
+                            .hint_text(auto)
+                            .char_limit(60)
+                            .desired_width(185.),
+                    )
+                    .labelled_by(l.id);
+                });
+            }
+            if simulated {
+                for (i, label) in w.stage_labels.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        let l = ui.label(format!("Stage {}", i + 1));
+                        ui.add(
+                            TextEdit::singleline(label)
+                                .hint_text(activity::STAGES[i])
+                                .char_limit(60)
+                                .desired_width(185.),
+                        )
+                        .labelled_by(l.id);
+                    });
+                }
+            }
+        });
+        if !simulated {
+            for i in 0..4 {
+                ui.horizontal(|ui| {
+                    ui.small(format!("{}  ", i + 1));
+                    ui.add(Label::new(w.stream(i)).truncate())
+                        .on_hover_text(w.stream(i));
+                });
+            }
+            return;
+        }
+        for i in 0..4 {
+            let name = self.scene.workflow.stream(i).to_owned();
             value_reset(
                 ui,
-                name,
+                &name,
                 &mut self.scene.workflow.lanes[i],
                 0.1..=4.,
                 ORIGINAL.workflow.lanes[i],
             );
         }
         ui.collapsing("Stage timing weights", |ui| {
-            for (i, name) in activity::STAGES.iter().enumerate() {
+            for i in 0..12 {
+                let name = self.scene.workflow.stage(i).to_owned();
+                let other = self.scene.workflow.stage(8).to_owned();
                 let weights = &mut self.scene.workflow.weights;
                 if i == 8 {
                     continue;
@@ -1126,11 +1187,12 @@ impl Studio {
                     };
                     let range = if i == 7 { 0.2..=8. } else { 0.1..=4. };
                     let r = ui.add(DragValue::new(&mut v).range(range).speed(0.01));
-                    let l = ui.label(if i == 7 {
-                        "Dispatch + parallel work"
+                    let text = if i == 7 {
+                        format!("{name} + {other}")
                     } else {
-                        *name
-                    });
+                        name
+                    };
+                    let l = ui.add(Label::new(&text).truncate()).on_hover_text(&text);
                     if r.labelled_by(l.id).changed() {
                         if i == 7 {
                             weights[7] = v / 2.;
@@ -1477,7 +1539,13 @@ impl Studio {
             self.import(&ctx, move |_, c| {
                 let w = if let Some(data) = item.data {
                     let mut w = activity::from_buffer(&data, &item.path)?;
-                    w.name = "Editor buffer".into();
+                    Arc::make_mut(&mut w.profile).local.source_title = format!(
+                        "Editor · {}",
+                        std::path::Path::new(&item.path)
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                    );
                     w
                 } else {
                     activity::scan_options(std::path::Path::new(&item.path), &opt, || {
@@ -1530,7 +1598,7 @@ impl Studio {
                             RichText::new(format!(
                                 "   {name}{status}    /    {}    ·    {}",
                                 self.scene.mode.label(),
-                                self.scene.workflow.name
+                                self.scene.workflow.title()
                             ))
                             .color(MUTED),
                         )

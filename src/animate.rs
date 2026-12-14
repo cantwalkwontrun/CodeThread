@@ -166,7 +166,7 @@ pub fn param(s: &Scene, i: usize) -> (String, f64, f64, f64) {
             s.radii[i - 104] as f64,
         ),
         116..=127 => (
-            format!("Stage weight {}", i - 115),
+            format!("Stage {} · {}", i - 115, s.workflow.stage(i - 116)),
             0.1,
             4.,
             s.workflow.weights[i - 116] as f64,
@@ -186,7 +186,7 @@ pub fn param(s: &Scene, i: usize) -> (String, f64, f64, f64) {
             )
         }
         _ => (
-            format!("Lane {}", i - 127),
+            format!("Lane {} · {}", i - 127, s.workflow.stream(i - 128)),
             0.1,
             4.,
             s.workflow.lanes[i - 128] as f64,

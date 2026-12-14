@@ -23,7 +23,8 @@ pub const LANES: [&str; 4] = ["Stream 1", "Stream 2", "Stream 3", "Stream 4"];
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Workflow {
-    pub name: String,
+    pub stream_labels: Box<[String; 4]>,
+    pub stage_labels: Box<[String; 12]>,
     pub profile: Arc<Profile>,
     pub weights: [f32; 12],
     pub lanes: [f32; 4],
@@ -36,7 +37,8 @@ pub struct Workflow {
 impl Default for Workflow {
     fn default() -> Self {
         Self {
-            name: "Simulation".into(),
+            stream_labels: Default::default(),
+            stage_labels: Default::default(),
             profile: Arc::default(),
             weights: [
                 0.64, 0.93, 1.02, 0.8, 1.35, 0.94, 1.2, 1., 1.25, 1.16, 0.78, 0.98,
@@ -71,6 +73,31 @@ struct Plan {
     times: [f32; 4],
 }
 impl Workflow {
+    pub fn title(&self) -> &str {
+        if !self.profile.local.source_title.is_empty() {
+            &self.profile.local.source_title
+        } else if self.files > 0 {
+            "Saved analysis"
+        } else {
+            "Simulation"
+        }
+    }
+    pub fn stream(&self, i: usize) -> &str {
+        let custom = self.stream_labels[i].trim();
+        let auto = &self.profile.local.stream_names[i];
+        if !custom.is_empty() {
+            custom
+        } else if !auto.is_empty() {
+            auto
+        } else {
+            LANES[i]
+        }
+    }
+    pub fn stage(&self, i: usize) -> &str {
+        let custom = self.stage_labels[i].trim();
+        if custom.is_empty() { STAGES[i] } else { custom }
+    }
+
     fn unit(&self, code: u64) -> f32 {
         (2.05 + 0.24 * ((code >> 8) & 255) as f32 / 255.) / self.weights.iter().sum::<f32>()
     }
@@ -295,13 +322,18 @@ impl Analyzer {
             self.load[(self.wf.fingerprint % 12) as usize] = self.symbols;
             self.lanes[(self.wf.fingerprint % 4) as usize] = self.symbols;
         }
-        self.wf.name = name;
+        self.index.profile.local.source_title = name;
         let normalize =
             |x: u64, total: u64, n: u64| 0.42 + 0.58 * ((x * n) as f32 / total as f32).sqrt();
         self.wf.weights = self.load.map(|x| normalize(x, self.load.iter().sum(), 12));
         self.wf.lanes = self.lanes.map(|x| normalize(x, self.lanes.iter().sum(), 4));
         self.index.profile.excluded_entries = Some(self.index.profile.local.excluded.len());
-        self.wf.profile = Arc::new(self.index.finish());
+        let mut profile = self.index.finish();
+        if let Some(sizes) = profile.group_sources() {
+            let total = sizes.iter().sum();
+            self.wf.lanes = sizes.map(|size| normalize(size, total, 4));
+        }
+        self.wf.profile = Arc::new(profile);
         Ok(self.wf)
     }
 }
@@ -719,6 +751,72 @@ pub fn scan_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn routes_by_group_without_serializing_project_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private-project");
+        for (i, name) in ["alpha", "beta", "gamma", "delta", "epsilon"]
+            .iter()
+            .enumerate()
+        {
+            let base = dir.join(name);
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(
+                base.join("main.rs"),
+                format!("fn main() {{}}{}", " ".repeat(10 - i)),
+            )
+            .unwrap();
+        }
+        let mut w = scan(&dir).unwrap();
+        assert_eq!(w.title(), "private-project");
+        assert_eq!(w.stream(0), "alpha");
+        assert_eq!(w.stream(3), "Other (2)");
+        assert_eq!(w.profile.source_lanes, [0, 1, 3, 3, 2]);
+        let scene = crate::scene::Scene {
+            mode: crate::mapping::Mode::Architectural,
+            workflow: w.clone(),
+            ..Default::default()
+        };
+        for event in scene.traffic(0.2) {
+            assert_eq!(event.lane, w.profile.source_lanes[event.source] as usize);
+        }
+        w.stream_labels[1] = "Testing".into();
+        w.stage_labels[3] = "Run".into();
+        let json = serde_json::to_string(&w).unwrap();
+        for private in ["private-project", "alpha", "beta", "main.rs"] {
+            assert!(!json.contains(private));
+        }
+        let mut saved: Workflow = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved.title(), "Saved analysis");
+        assert_eq!(saved.stream(0), "Stream 1");
+        assert_eq!(saved.stream(1), "Testing");
+        assert_eq!(saved.stage(3), "Run");
+        assert_eq!(saved.profile.source_lanes, w.profile.source_lanes);
+        Arc::make_mut(&mut saved.profile).source_lanes[0] = 4;
+        assert!(saved.profile.validate().is_err());
+        assert_eq!(from_text("some text").unwrap().stream(0), "Stream 1");
+        assert_eq!(Workflow::default().title(), "Simulation");
+    }
+    #[test]
+    fn workspace_roots_supply_project_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["client", "server"] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("lib.rs"), "fn run(){}").unwrap();
+        }
+        let file = tmp.path().join("pair.code-workspace");
+        std::fs::write(
+            &file,
+            r#"{"folders":[{"path":"client"},{"path":"server"}]}"#,
+        )
+        .unwrap();
+        let w = scan(&file).unwrap();
+        assert_eq!(
+            [w.stream(0), w.stream(1), w.stream(2)],
+            ["client", "server", "Stream 3"]
+        );
+    }
     #[test]
     fn chunks_unicode_and_cancellation() {
         let dir = std::env::temp_dir().join(format!("codethread-tests-{}", std::process::id()));

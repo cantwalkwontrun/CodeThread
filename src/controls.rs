@@ -181,7 +181,7 @@ impl Studio {
     pub(super) fn import_panel(&mut self, ui: &mut Ui) {
         if let Some(w) = &self.pending {
             title(ui, "IMPORT PREVIEW");
-            ui.add(Label::new(&w.name).wrap());
+            ui.add(Label::new(w.title()).wrap());
             if let Some(stamp) = &self.stamp {
                 ui.small(stamp.summary());
             }
@@ -374,12 +374,12 @@ impl Studio {
         ui.label(format!("{} active pulses · frame {}",events.len(),s.frame_at(self.time)));
         for e in &events{
             let desc=match s.mode{
-                Mode::Obsidian=>format!("{} · {}",activity::STAGES[e.source%12],e.status),
+                Mode::Obsidian=>format!("{} · {}",s.workflow.stage(e.source%12),e.status),
                 Mode::Architectural=>format!("{} → {} · {}",p.local.paths.get(e.source).cloned().unwrap_or_else(||format!("Module {}",e.source+1)),p.local.paths.get(e.target).cloned().unwrap_or_else(||format!("Module {}",e.target+1)),e.status),
                 _=>names.get(e.source).cloned().unwrap_or_else(||format!("Event {} · module {}",e.source+1,e.target+1)),
             };
             if ui.selectable_label(false,desc).clicked(){self.playing=false;self.selected_event=e.source;}
-            let lane=if s.mode==Mode::Obsidian&&(7.0..=9.).contains(&e.position){activity::LANES[e.lane].into()}else{format!("Lane {}",e.lane+1)};
+            let lane=if (s.mode==Mode::Obsidian&&(7.0..=9.).contains(&e.position)) || (s.mode==Mode::Architectural && !p.source_lanes.is_empty()){s.workflow.stream(e.lane).to_owned()}else{format!("Lane {}",e.lane+1)};
             ui.small(format!("{lane} · {} · source {:.3} s · visible {:.3} s",if e.reverse!=s.reverse{"return"}else{"forward"},e.start as f64*period,e.duration as f64*period));
         }
     });

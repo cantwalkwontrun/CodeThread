@@ -125,7 +125,7 @@ The app uses violet (#AB87FF) brackets and a mint (#49F4C1) thread. The Windows 
 
 ## What the light represents
 
-Simulated activity moves through twelve stages. Four independently timed streams split and rejoin. Return pulses travel backwards and retries affect the following cycle.
+CodeThread starts with a neutral simulation. No project is open. Select a folder, Git repository or trusted workspace in **Activity**. Multi-root workspaces use project folder names. Single projects use folders and a root files group, or filenames in a flat directory. The four primary streams are ranked by included bytes. More than four groups share the fourth stream after the three largest. Inferred routes start on their source stream and parallel tasks can fan out. In Obsidian mode, source sizes initialise timing weights for the simulated split. A single file or pasted text uses four simulated streams. The join waits for the slowest branch and any retry. Return pulses travel backwards.
 
 Each strand follows a periodic spline with faceted chords, an expanding cross section and a seeded offset. Opposite windings cross through the same structure. The shader applies orthogonal XW, YZ and ZW rotations, projects 4D to 3D and applies the camera orientation before the final perspective projection. Additive floating-point rendering and a multiscale glow pass preserve fine edges. The four streams share the same continuous path outside the central split.
 
@@ -203,7 +203,7 @@ Tree-sitter parses Rust, Lua, C, C++, C#, Go, Python, Java, JavaScript, TypeScri
 
 Scans stream UTF-8 or BOM-marked UTF-16. Unsupported languages and files over 4 MiB use text analysis. Binary or unreadable files are skipped. The scanner excludes nested symlinks, version-control metadata, common build and dependency folders and names starting with `.env`. Repository .gitignore rules are optional. ZIP imports read entries without extraction, with limits of 100,000 entries, 128 MiB per file and 1 GiB overall. Traces are limited to 128 MiB and sampled to at most 16,384 events.
 
-Analysis and rendering are local. Remote imports contact the selected Git host. Source code, trace arguments, credentials, authors and commit messages are omitted from saved scenes. A scene can still reveal the project basename, fingerprints, structural relationships, change activity and relative timings. Review before sharing.
+Analysis and rendering are local. Remote imports contact the selected Git host. Source code, trace arguments, credentials, authors and commit messages are omitted from saved scenes. Detected project and stream names stay in memory. Saved analyses reopen with neutral labels. **Custom labels** are saved with the scene, so check them before sharing. A scene can still reveal fingerprints, structural relationships, change activity and relative timings. Review before sharing.
 
 ## Command line
 

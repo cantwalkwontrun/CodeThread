@@ -201,7 +201,6 @@
     68.0
   ],
   "workflow": {
-    "name": "Simulation",
     "profile": {
       "coverage": [],
       "trace_threads": [],

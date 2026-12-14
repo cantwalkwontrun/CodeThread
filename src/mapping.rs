@@ -213,6 +213,7 @@ impl Scene {
                     let from = edge.map_or(idx % n, |e| e.from);
                     let to = edge.map_or((idx + 1) % n, |e| e.to);
                     let m = &p.modules[from];
+                    let primary = p.source_lanes.get(from).map_or(i % 4, |v| *v as usize);
                     let gain = (0.8
                         + 0.17 * (m.incoming as f32).ln_1p()
                         + if m.entries > 0 { 0.5 } else { 0. })
@@ -238,7 +239,7 @@ impl Scene {
                             duration: 1. / self.cycles as f32,
                             position: pos,
                             width: 0.065,
-                            lane: (i + j) % 4,
+                            lane: (primary + j) % 4,
                             reverse: false,
                             strength: gain * env,
                         });
@@ -251,7 +252,7 @@ impl Scene {
                                 duration: 1. / self.cycles as f32,
                                 position: (a - u).rem_euclid(1.) * 12.,
                                 width: 0.055,
-                                lane: i % 4,
+                                lane: primary,
                                 reverse: true,
                                 strength: gain * env,
                             });

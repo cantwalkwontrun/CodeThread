@@ -285,14 +285,15 @@ pub fn remote(
     git(path, &args, &path.join("out"), auth, &cancel)?;
     let repo = path.join("project.git");
     let mut w = snapshot(&repo, opt, &cancel)?;
-    w.name = url
+    let source_title = url
         .rsplit('/')
         .next()
         .unwrap_or("project")
         .trim_end_matches(".git")
         .to_string();
     let local = &mut std::sync::Arc::make_mut(&mut w.profile).local;
-    local.roots = vec![w.name.clone()];
+    local.roots = vec![source_title.clone()];
+    local.source_title = source_title;
     local.folder = None;
     local.url = Some(url.clone());
     let refs = path.join("branches");
@@ -338,7 +339,7 @@ pub fn snapshot(
     )
     .map_err(|e| format!("Cannot read revision {end}. Check branch and available history. {e}"))?;
     let mut w = activity::archive(&zip, opt.ignore, cancel)?;
-    w.name = format!(
+    std::sync::Arc::make_mut(&mut w.profile).local.source_title = format!(
         "{} @ {end}",
         root.file_name().unwrap_or_default().to_string_lossy()
     );
@@ -806,13 +807,13 @@ pub(crate) fn trace_rows(
         .modules
         .iter()
         .fold(7389u64, |h, m| h.rotate_left(9) ^ m.key);
+    p.local.source_title = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     Ok(Workflow {
         fingerprint,
-        name: path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
         files: 1,
         profile: std::sync::Arc::new(p),
         ..Default::default()

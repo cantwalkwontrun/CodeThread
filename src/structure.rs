@@ -57,6 +57,8 @@ pub struct Profile {
     pub outcomes: Vec<crate::live::Outcome>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub epochs: Vec<crate::live::Epoch>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source_lanes: Vec<u8>,
     pub modules: Vec<Module>,
     pub functions: Vec<Function>,
     pub edges: Vec<Edge>,
@@ -73,6 +75,8 @@ pub struct Profile {
 // Inspection labels stay in memory and never enter a saved scene or renderer equality.
 #[derive(Debug, Default, Clone)]
 pub struct Local {
+    pub source_title: String,
+    pub stream_names: [String; 4],
     // A profile is immutable after analysis. Avoid rerunning its edge
     // reduction for every tile, time sample and preview frame.
     pub dependency_shape: std::sync::OnceLock<crate::live::Epoch>,
@@ -525,10 +529,76 @@ impl Index {
 }
 
 impl Profile {
+    // Assign related modules to the same primary stream. Only numeric routing
+    // survives a save. Paths and workspace names belong to the active import.
+    pub fn group_sources(&mut self) -> Option<[u64; 4]> {
+        let local = &mut self.local;
+        let mut paths: Vec<&str> = local.paths.iter().map(String::as_str).collect();
+        if paths.len() < 2 {
+            return None;
+        }
+        let multi = local.roots.len() > 1;
+        if !multi {
+            // Unwrap a common archive or project directory.
+            while let Some((dir, _)) = paths[0].split_once('/') {
+                if !paths
+                    .iter()
+                    .all(|p| p.split_once('/').is_some_and(|(d, _)| d == dir))
+                {
+                    break;
+                }
+                for p in &mut paths {
+                    *p = p.split_once('/').unwrap().1;
+                }
+            }
+        }
+        let nested = paths.iter().any(|p| p.contains('/'));
+        let mut totals = BTreeMap::<&str, u64>::new();
+        for (path, module) in paths.iter_mut().zip(&self.modules) {
+            if nested {
+                *path = path.split_once('/').map_or("", |(dir, _)| dir);
+            }
+            *totals.entry(*path).or_default() += module.bytes.max(1);
+        }
+        let mut order: Vec<_> = totals.into_iter().collect();
+        order.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+        let mut sizes = [0; 4];
+        let mut slots = HashMap::new();
+        for (i, (key, bytes)) in order.iter().enumerate() {
+            let lane = i.min(3);
+            slots.insert(*key, lane as u8);
+            sizes[lane] += bytes;
+            if i >= 4 {
+                continue;
+            }
+            let label = if i == 3 && order.len() > 4 {
+                format!("Other ({})", order.len() - 3)
+            } else if multi {
+                let prefix = format!("{key}/");
+                local
+                    .roots
+                    .iter()
+                    .find_map(|s| s.strip_prefix(&prefix))
+                    .and_then(|s| Path::new(s).file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| key.to_string())
+            } else if key.is_empty() {
+                "Root files".into()
+            } else {
+                key.to_string()
+            };
+            local.stream_names[lane] = label;
+        }
+        self.source_lanes = paths.iter().map(|p| slots[p]).collect();
+        Some(sizes)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let n = self.modules.len();
         let f = self.functions.len();
-        if (!self.outcomes.is_empty() && self.outcomes.len() != self.trace.len())
+        if (!self.source_lanes.is_empty()
+            && (self.source_lanes.len() != n || self.source_lanes.iter().any(|&i| i >= 4)))
+            || (!self.outcomes.is_empty() && self.outcomes.len() != self.trace.len())
             || self.epochs.len() > 16
             || self.epochs.iter().any(|e| !e.valid())
             || self

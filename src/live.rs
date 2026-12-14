@@ -742,6 +742,8 @@ impl Monitor {
 // Retain edits made while following a source. Unedited parameters
 // still track the analyser's updated defaults after each save.
 fn preserve_overrides(feed: &mut Feed, current: &Workflow, next: &mut Workflow) {
+    next.stream_labels.clone_from(&current.stream_labels);
+    next.stage_labels.clone_from(&current.stage_labels);
     if let Some((weights, lanes)) = feed.source_weights.replace((next.weights, next.lanes)) {
         for (i, previous) in weights.iter().enumerate() {
             if current.weights[i] != *previous {
