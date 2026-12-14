@@ -260,6 +260,149 @@ impl Options {
         }
     }
 }
+fn clone_remote(
+    path: &Path,
+    url: &str,
+    branch: &str,
+    auth: bool,
+    cancel: &impl Fn() -> bool,
+) -> Result<PathBuf, String> {
+    let mut args = vec![
+        "clone",
+        "--quiet",
+        "--bare",
+        "--single-branch",
+        "--no-tags",
+        "--depth=257",
+    ];
+    if !branch.is_empty() {
+        args.extend(["--branch", branch]);
+    }
+    args.extend(["--", url, "project.git"]);
+    git(path, &args, &path.join("out"), auth, cancel)?;
+    let repo = path.join("project.git");
+
+    Ok(repo)
+}
+
+/// Read each selected repository in an isolated bare store. No checkout or source execution.
+pub fn remote_group(
+    sources: &[(String, String)],
+    auth: bool,
+    opt: &Options,
+    cancel: &impl Fn() -> bool,
+    progress: impl Fn(usize),
+) -> Result<Workflow, String> {
+    if sources.is_empty() {
+        return Err("Choose at least one repository.".into());
+    }
+    if sources.len() == 1 && sources[0].1.is_empty() {
+        return remote(&sources[0].0, auth, opt, cancel);
+    }
+    if !opt.branch.trim().is_empty() || !opt.range.trim().is_empty() {
+        return Err("Clear Git comparison to combine repositories or import a release.".into());
+    }
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut roots = Vec::new();
+    let mut inputs = Vec::new();
+    let mut bytes = 0;
+    let mut skipped = Vec::new();
+    for (i, (raw, tag)) in sources.iter().enumerate() {
+        if cancel() {
+            return Err("Import cancelled".into());
+        }
+        let url = checked_url(raw)?;
+        let name = url.rsplit('/').next().unwrap().trim_end_matches(".git");
+        let dir = scratch.path().join(i.to_string());
+        fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let out = dir.join("out");
+        let root = if tag.is_empty() {
+            clone_remote(&dir, &url, "", auth, cancel).map_err(|e| format!("{name}: {e}"))?
+        } else {
+            let reference = format!("refs/tags/{tag}");
+            git(&dir, &["check-ref-format", &reference], &out, false, cancel)
+                .map_err(|_| "Unsupported release tag.")?;
+            git(&dir, &["init", "--bare", "--quiet"], &out, false, cancel)?;
+            git(
+                &dir,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--depth=257",
+                    "--no-tags",
+                    "--",
+                    &url,
+                    &reference,
+                ],
+                &out,
+                auth,
+                cancel,
+            )
+            .map_err(|e| format!("{name} @ {tag}: {e}"))?;
+            git(
+                &dir,
+                &["update-ref", "HEAD", "FETCH_HEAD^{commit}"],
+                &out,
+                false,
+                cancel,
+            )?;
+            dir.clone()
+        };
+        if sources.len() > 1
+            && tag.is_empty()
+            && git(
+                &root,
+                &["rev-parse", "--verify", "HEAD"],
+                &out,
+                false,
+                cancel,
+            )
+            .is_err()
+        {
+            if cancel() {
+                return Err("Import cancelled".into());
+            }
+            skipped.push(name.to_string());
+            progress(i + 1);
+            continue;
+        }
+        let zip = dir.join("source.zip");
+        git(
+            &root,
+            &["archive", "--format=zip", "HEAD", "--", "."],
+            &zip,
+            false,
+            cancel,
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
+        bytes += fs::metadata(&zip).map_err(|e| e.to_string())?.len();
+        if bytes > 1_073_741_824 {
+            return Err("Combined archives exceed 1 GiB. Select fewer repositories.".into());
+        }
+        roots.push(root);
+        inputs.push((zip, name.to_string()));
+        progress(i + 1);
+    }
+    if inputs.is_empty() {
+        return Err("No repositories with commits were found.".into());
+    }
+    let title = if sources.len() == 1 {
+        format!("{} @ {}", inputs[0].1, sources[0].1)
+    } else {
+        format!("{} repositories", roots.len())
+    };
+    let mut w = activity::archives(&inputs, opt.ignore, cancel, title)?;
+    histories(&roots, &mut w, opt, cancel)?;
+    let p = std::sync::Arc::make_mut(&mut w.profile);
+    p.local.folder = None;
+    if !skipped.is_empty() {
+        p.history_note.push_str(&format!(
+            " Skipped {} repositories without a readable HEAD.",
+            skipped.len()
+        ));
+    }
+    Ok(w)
+}
 pub fn remote(
     raw: &str,
     auth: bool,
@@ -270,20 +413,7 @@ pub fn remote(
     opt.revision()?;
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let path = scratch.path();
-    let mut args = vec![
-        "clone",
-        "--quiet",
-        "--bare",
-        "--single-branch",
-        "--no-tags",
-        "--depth=257",
-    ];
-    if !opt.branch.trim().is_empty() {
-        args.extend(["--branch", opt.branch.trim()]);
-    }
-    args.extend(["--", &url, "project.git"]);
-    git(path, &args, &path.join("out"), auth, &cancel)?;
-    let repo = path.join("project.git");
+    let repo = clone_remote(path, &url, opt.branch.trim(), auth, &cancel)?;
     let mut w = snapshot(&repo, opt, &cancel)?;
     let source_title = url
         .rsplit('/')

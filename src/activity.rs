@@ -520,83 +520,114 @@ fn record(a: &mut Analyzer, name: &str, file: impl std::io::Read, cancel: &impl 
     }
 }
 pub fn archive(path: &Path, respect: bool, cancel: &impl Fn() -> bool) -> Result<Workflow, String> {
-    use std::io::Read;
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    if zip.len() > 100000 {
-        return Err("More than 100,000 ZIP entries.".into());
-    }
-    let mut a = Analyzer::new();
-    a.index.profile.local.roots.push(path.display().to_string());
-    let mut rules = Rules::new();
-    let mut ignore_files = vec![];
-    let mut files = vec![];
-    let mut total = 0u64;
-    for i in 0..zip.len() {
-        if cancel() {
-            return Err("Import cancelled".into());
-        }
-        let Ok(file) = zip.by_index(i) else {
-            a.wf.skipped += 1;
-            continue;
-        };
-        if !file.is_file() || file.is_symlink() {
-            continue;
-        }
-        let Some(path) = file.enclosed_name() else {
-            a.wf.skipped += 1;
-            continue;
-        };
-        let key = path.to_string_lossy().replace('\\', "/");
-        if file.size() > 128 * 1024 * 1024 {
-            a.wf.skipped += 1;
-            a.index.profile.local.excluded.push(key);
-            continue;
-        }
-        total += file.size();
-        if total > 1024 * 1024 * 1024 {
-            return Err("ZIP exceeds 1 GiB uncompressed.".into());
-        }
-        if respect && path.ends_with(".gitignore") {
-            ignore_files.push((path.components().count(), path, i));
-        }
-        files.push((key, i));
-    }
-    ignore_files.sort();
-    for (_, path, i) in ignore_files {
-        if cancel() {
-            return Err("Import cancelled".into());
-        }
-        if path.parent().is_some_and(|d| excluded_as(d, &rules, true)) {
-            continue;
-        }
-        let mut data = String::new();
-        zip.by_index(i)
-            .map_err(|e| e.to_string())?
-            .take(1_048_576)
-            .read_to_string(&mut data)
-            .map_err(|e| e.to_string())?;
-        rule(&mut rules, &path, &data)?;
-    }
-    files.sort();
-    for (key, i) in files {
-        if cancel() {
-            return Err("Import cancelled".into());
-        }
-        if excluded(Path::new(&key), &rules) {
-            a.index.profile.local.excluded.push(key);
-            continue;
-        }
-        let file = zip.by_index(i).map_err(|e| e.to_string())?;
-        let size = file.size();
-        record(&mut a, &key, file.take(size + 1), cancel);
-    }
-    a.finish(
+    archives(
+        &[(path.to_owned(), path.display().to_string())],
+        respect,
+        cancel,
         path.file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned(),
     )
+}
+
+pub(crate) fn archives(
+    inputs: &[(std::path::PathBuf, String)],
+    respect: bool,
+    cancel: &impl Fn() -> bool,
+    title: String,
+) -> Result<Workflow, String> {
+    use std::io::Read;
+    let mut a = Analyzer::new();
+    let mut total = 0u64;
+    let mut entries = 0;
+    for (idx, (path, name)) in inputs.iter().enumerate() {
+        let prefix = prefix(idx, inputs.len());
+        a.index.profile.local.roots.push(format!("{prefix}{name}"));
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        entries += zip.len();
+        if entries > 100000 {
+            return Err("More than 100,000 ZIP entries across the import.".into());
+        }
+        let mut rules = Rules::new();
+        let mut ignore_files = vec![];
+        let mut files = vec![];
+
+        for i in 0..zip.len() {
+            if cancel() {
+                return Err("Import cancelled".into());
+            }
+            let Ok(file) = zip.by_index(i) else {
+                a.wf.skipped += 1;
+                continue;
+            };
+            if !file.is_file() || file.is_symlink() {
+                continue;
+            }
+            let Some(path) = file.enclosed_name() else {
+                a.wf.skipped += 1;
+                continue;
+            };
+            let key = path.to_string_lossy().replace('\\', "/");
+            if file.size() > 128 * 1024 * 1024 {
+                a.wf.skipped += 1;
+                a.index
+                    .profile
+                    .local
+                    .excluded
+                    .push(format!("{prefix}{key}"));
+                continue;
+            }
+            total += file.size();
+            if total > 1024 * 1024 * 1024 {
+                return Err("ZIP exceeds 1 GiB uncompressed.".into());
+            }
+            if respect && path.ends_with(".gitignore") {
+                ignore_files.push((path.components().count(), path, i));
+            }
+            files.push((key, i));
+        }
+        ignore_files.sort();
+        for (_, path, i) in ignore_files {
+            if cancel() {
+                return Err("Import cancelled".into());
+            }
+            if path.parent().is_some_and(|d| excluded_as(d, &rules, true)) {
+                continue;
+            }
+            let mut data = String::new();
+            zip.by_index(i)
+                .map_err(|e| e.to_string())?
+                .take(1_048_576)
+                .read_to_string(&mut data)
+                .map_err(|e| e.to_string())?;
+            rule(&mut rules, &path, &data)?;
+        }
+        files.sort();
+        for (key, i) in files {
+            if cancel() {
+                return Err("Import cancelled".into());
+            }
+            if excluded(Path::new(&key), &rules) {
+                a.index
+                    .profile
+                    .local
+                    .excluded
+                    .push(format!("{prefix}{key}"));
+                continue;
+            }
+            let file = zip.by_index(i).map_err(|e| e.to_string())?;
+            let size = file.size();
+            record(
+                &mut a,
+                &format!("{prefix}{key}"),
+                file.take(size + 1),
+                cancel,
+            );
+        }
+    }
+    a.finish(title)
 }
 #[cfg(test)]
 pub fn scan_with_cancel(root: &Path, cancel: impl Fn() -> bool) -> Result<Workflow, String> {

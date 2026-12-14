@@ -85,6 +85,9 @@ impl Studio {
     pub(super) fn stamp(&self) -> Stamp {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
+        if self.source_tab == 1 {
+            self.git_selection().hash(&mut hash);
+        }
         if self.source_tab == 2 {
             self.text.hash(&mut hash);
         }
@@ -424,7 +427,7 @@ impl Stamp {
         self.0 == app.source_tab
             && match self.0 {
                 0 => app.local_path.is_some(),
-                1 => self.2 == app.url && self.3 == app.auth,
+                1 => self.2 == app.url && self.3 == app.auth && self.5 == app.stamp().5,
                 _ => false,
             }
     }

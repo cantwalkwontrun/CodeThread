@@ -22,6 +22,8 @@ use std::{
 
 #[path = "desk.rs"]
 mod desk;
+#[path = "github.rs"]
+mod github;
 #[path = "keys.rs"]
 mod keys;
 #[path = "motion.rs"]
@@ -127,6 +129,7 @@ enum ResultKind {
     Loaded(Box<Scene>, PathBuf),
     SceneSaved(PathBuf, Box<Scene>),
     Preview(Workflow),
+    Discovery(github::Discovery),
     Ends([ColorImage; 2]),
     Check(usize, Result<String, String>),
     Picture(crate::Picture),
@@ -252,6 +255,7 @@ struct Studio {
     closing: bool,
     text: String,
     text_language: usize,
+    picker: github::Picker,
     url: String,
     auth: bool,
     source_tab: usize,
@@ -385,6 +389,7 @@ impl Studio {
             closing: false,
             text: String::new(),
             text_language: 0,
+            picker: Default::default(),
             url: String::new(),
             auth: false,
             source_tab: 0,
@@ -554,6 +559,7 @@ impl Studio {
                             .into(),
                     ));
                 }
+                Ok(Ok(ResultKind::Discovery(result))) => self.github_result(result),
                 Ok(Ok(ResultKind::Preview(w))) => {
                     self.pending = Some(w);
                     self.page = 2;
@@ -1033,25 +1039,7 @@ impl Studio {
                 });
                 ui.small("Use a trusted workspace, solution or project folder. Workspace files may reference several folders.");
             }
-            1 => {
-                ui.add(
-                    TextEdit::singleline(&mut self.url)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("https://github.com/owner/project"),
-                )
-                .on_hover_text("Repository HTTPS URL");
-                ui.checkbox(&mut self.auth, "Use Git sign-in for private access");
-                if ui.button("Import repository").clicked() {
-                    let url = self.url.trim().to_owned();
-                    let auth = self.auth;
-                    let opt = self.opt.clone();
-                    self.import(ui.ctx(), move |_, c| {
-                        project::remote(&url, auth, &opt, || c.load(Ordering::Relaxed))
-                            .map(ResultKind::Preview)
-                    });
-                }
-                ui.small("HTTPS clone URLs for GitHub, GitLab and Bitbucket. Use Git Credential Manager for sign-in. Never paste tokens.");
-            }
+            1 => self.github_panel(ui),
             2 => {
                 ScrollArea::vertical()
                     .id_salt("paste")
@@ -1353,6 +1341,9 @@ impl Studio {
         ui.add_enabled_ui(self.job.is_none(), |ui| self.tools_row(ui));
         ui.separator();
         ui.add_enabled_ui(self.job.is_none(), |ui| {
+            if self.page != 4 || self.motion_tab == 0 {
+                self.prefs.locks.section_button(ui, self.page);
+            }
             ScrollArea::vertical()
                 .id_salt(self.page)
                 .auto_shrink([false, false])

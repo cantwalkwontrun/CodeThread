@@ -137,6 +137,7 @@ pub(super) fn roll_one(scene: &mut Scene, target: crate::locks::Roll, locks: &Lo
         pick + u32::from(skip && pick >= old)
     };
     match target {
+        Roll::Section(section) => mask = locks.scoped(section),
         Roll::Palette => {
             for i in 1..9 {
                 mask.set(Colour(i), locks.locked(Colour(i)));
@@ -1028,6 +1029,37 @@ mod tests {
             let b = a.clone();
             randomise_threads(&mut a, seed, &Locks::default());
             assert_eq!(a, b);
+        }
+    }
+    #[test]
+    fn section_rolls_respect_locks_and_other_sections() {
+        use crate::locks::{Roll, Section};
+        let base = original();
+        let mut protected = Locks::default();
+        for key in [
+            Field::Filaments,
+            Field::Exposure,
+            Field::Colour(2),
+            Field::Spin,
+            Field::Rotation(1),
+        ] {
+            protected.set(key, true);
+        }
+        for section in [Section::Shape, Section::Light, Section::Motion] {
+            let mut s = base.clone();
+            roll_one(&mut s, Roll::Section(section), &protected, 125);
+            s.validate().unwrap();
+            assert_eq!(s.filaments, base.filaments);
+            assert_eq!(s.exposure, base.exposure);
+            assert_eq!(s.palette[2], base.palette[2]);
+            assert_eq!(s.spin, base.spin);
+            assert_eq!(s.rotation[1], base.rotation[1]);
+            assert_eq!(s.knots != base.knots, section == Section::Shape);
+            assert_eq!(s.seed != base.seed, section == Section::Shape);
+            assert_eq!(s.bloom != base.bloom, section == Section::Light);
+            assert_eq!(s.motion != base.motion, section == Section::Motion);
+            assert_eq!(s.camera, base.camera);
+            assert_eq!(s.workflow, base.workflow);
         }
     }
     #[test]

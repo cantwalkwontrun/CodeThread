@@ -254,13 +254,7 @@ impl Studio {
             Self::details(ui, w, &mut self.filter);
             if rerun {
                 if self.source_tab == 1 {
-                    let url = self.url.trim().to_owned();
-                    let opt = self.opt.clone();
-                    let auth = self.auth;
-                    self.import(ui.ctx(), move |_, c| {
-                        project::remote(&url, auth, &opt, || c.load(Ordering::Relaxed))
-                            .map(ResultKind::Preview)
-                    });
+                    self.import_git(ui.ctx());
                 } else if let Some(path) =
                     if self.opt.range.is_empty() && self.opt.branch.is_empty() {
                         self.local_path.clone()

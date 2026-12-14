@@ -45,7 +45,28 @@ pub enum Field {
     Cycles,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Shape,
+    Motion,
+    Light,
+}
+impl Field {
+    fn section(self) -> Section {
+        use Field::*;
+        match self {
+            Rotation(_) | Orbit(_) | Swing(_) | Drift | Spin | Automate | Strength | Cycles => {
+                Section::Motion
+            }
+            Taper | Contrast | Grade | Colour(_) | Thread | Exposure | Bloom | Energy => {
+                Section::Light
+            }
+            _ => Section::Shape,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Roll {
+    Section(Section),
     One(Field),
     Palette,
 }
@@ -91,12 +112,48 @@ fn dice(ui: &mut Ui, name: &str, group: bool) -> bool {
 pub struct Locks {
     #[serde(skip)]
     pub pending: Option<Roll>,
+    #[serde(skip)]
+    scope: Option<Section>,
     default_locked: bool,
     exceptions: BTreeSet<Field>,
 }
 impl Locks {
     pub fn locked(&self, key: Field) -> bool {
-        self.default_locked ^ self.exceptions.contains(&key)
+        self.scope.is_some_and(|scope| key.section() != scope)
+            || (self.default_locked ^ self.exceptions.contains(&key))
+    }
+    pub fn scoped(&self, section: Section) -> Self {
+        Self {
+            scope: Some(section),
+            ..self.clone()
+        }
+    }
+    pub fn section_button(&mut self, ui: &mut Ui, page: usize) {
+        let (section, label, hint) = match page {
+            0 => (
+                Section::Shape,
+                "Randomise shape",
+                "Geometry, strand count, control points and seed",
+            ),
+            1 => (
+                Section::Light,
+                "Randomise light",
+                "Thread colours, material, grade and pulse energy",
+            ),
+            4 => (
+                Section::Motion,
+                "Randomise motion",
+                "Geometry movement and automation. Keeps the camera and playback speed.",
+            ),
+            _ => return,
+        };
+        if ui
+            .add_enabled(!self.all_locked(), Button::new(label))
+            .on_hover_text(format!("{hint} · Respects locks"))
+            .clicked()
+        {
+            self.pending = Some(Roll::Section(section));
+        }
     }
     pub fn all_locked(&self) -> bool {
         self.default_locked && self.exceptions.is_empty()
