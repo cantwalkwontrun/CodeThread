@@ -452,9 +452,35 @@ impl Studio {
             Ok(ResultKind::Preview(w))
         });
     }
+    fn map_import(scene: &mut Scene, w: Workflow, refresh: bool) {
+        let old = scene.mode;
+        let keep = refresh && old.reason(&w.profile).is_none();
+        let prose = w.profile.recorded == 0
+            && w.profile.parsed == 0
+            && w.files <= 1
+            && w.profile.local.roots.is_empty();
+        let dependencies = scene.live.dependencies;
+        crate::live::apply(scene, w);
+        if refresh {
+            scene.live.dependencies = dependencies;
+        }
+        if keep {
+            scene.mode = old;
+        } else if prose {
+            scene.mode = Mode::Obsidian;
+        }
+    }
+    fn preview_import(&self) -> Option<&Workflow> {
+        self.pending.as_ref().filter(|w| {
+            self.page == 2
+                && !self.cinema
+                && self.take.is_none()
+                && !w.profile.local.roots.is_empty()
+                && w.profile.recorded == 0
+                && self.stamp.as_ref() == Some(&self.stamp())
+        })
+    }
     fn apply_workflow(&mut self, w: Workflow) {
-        self.scene.live.focus = None;
-        self.scene.live.travel = false;
         self.pending = None;
         self.selected_event = 0;
         self.note(Ok(if w.profile.recorded > 0 {
@@ -469,18 +495,7 @@ impl Studio {
                 w.files, w.tokens, w.skipped
             )
         }));
-        self.scene.mode = if self.refresh && self.scene.mode.reason(&w.profile).is_none() {
-            self.scene.mode
-        } else if w.profile.recorded > 0 {
-            Mode::Execution
-        } else if self.scene.mode == Mode::Evolution && !w.profile.commits.is_empty() {
-            Mode::Evolution
-        } else if w.profile.parsed > 0 || w.files > 1 {
-            Mode::Architectural
-        } else {
-            Mode::Obsidian
-        };
-        self.scene.workflow = w;
+        Self::map_import(&mut self.scene, w, self.refresh);
         if !self.refresh {
             self.time = 0.;
         }
@@ -1407,6 +1422,9 @@ impl Studio {
     // exactly four adjacent texels, even at fractional desktop DPI scales.
     fn preview_scene(&self) -> Scene {
         let mut scene = self.scene.clone();
+        if let Some(w) = self.preview_import() {
+            Self::map_import(&mut scene, w.clone(), self.refresh);
+        }
         let source = vec2(scene.width as f32, scene.height as f32);
         let fit = self.preview_pixels / source;
         let size = (source * fit.x.min(fit.y)).round().max(Vec2::splat(1.));
@@ -1751,11 +1769,11 @@ impl Studio {
                     let status = if self.dirty() { "  ·  Unsaved" } else { "" };
                     ui.add(
                         Label::new(
-                            RichText::new(format!(
-                                "   {name}{status}    /    {}    ·    {}",
-                                self.scene.mode.label(),
-                                self.scene.workflow.title()
-                            ))
+                            RichText::new(if let Some(w) = self.preview_import() {
+                                format!("   Import preview    /    {}    ·    Use project to keep this weave", w.title())
+                            } else {
+                                format!("   {name}{status}    /    {}    ·    {}", self.scene.mode.label(), self.scene.workflow.title())
+                            })
                             .color(MUTED),
                         )
                         .truncate(),
@@ -1954,6 +1972,25 @@ mod tests {
         poll(&mut a);
         assert!(a.pending.is_none());
         assert!(a.error);
+    }
+    #[test]
+    fn code_preview_matches_applied_scene_and_discards_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.rs"), "fn main(){go()} fn go(){}").unwrap();
+        let mut app = Studio::new().unwrap();
+        app.page = 2;
+        app.preview_pixels = vec2(800., 450.);
+        let original = app.preview_scene();
+        app.stamp = Some(app.stamp());
+        app.pending = Some(crate::activity::scan(dir.path()).unwrap());
+        let preview = app.preview_scene();
+        assert_eq!(preview.mode, Mode::Architectural);
+        assert!(preview.live.dependencies);
+        assert_ne!(preview.layout(0.).knots, original.layout(0.).knots);
+        let project = app.pending.take().unwrap();
+        assert_eq!(app.preview_scene(), original);
+        app.apply_workflow(project);
+        assert_eq!(app.preview_scene(), preview);
     }
     #[test]
     fn scaled_controls_and_camera_keys() {

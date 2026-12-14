@@ -113,9 +113,9 @@ fn workspace_projects() {
     ] {
         fs::write(d.join(name), data).unwrap();
         let w = activity::scan(&d.join(name)).unwrap();
-        assert_eq!((w.files, w.profile.parsed), (4, 2), "{name}");
+        assert_eq!((w.files, w.profile.parsed), (2, 2), "{name}");
     }
-    assert_eq!(activity::scan(&d.join("first/p.csproj")).unwrap().files, 2);
+    assert_eq!(activity::scan(&d.join("first/p.csproj")).unwrap().files, 1);
 }
 
 #[test]

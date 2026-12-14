@@ -88,14 +88,13 @@ impl Studio {
     pub(super) fn details(ui: &mut Ui, w: &Workflow, filter: &mut String) {
         let p = &w.profile;
         let local = &p.local;
-        for root in &local.roots {
-            ui.label(root);
-        }
-        for scope in &local.scopes {
-            ui.label(format!("Git scope · {scope}"));
-        }
-        if !p.history_note.is_empty() {
-            ui.colored_label(AMBER, &p.history_note);
+        if !p.history_note.is_empty() || !local.scopes.is_empty() {
+            ui.collapsing("Git diagnostics", |ui| {
+                ui.small(&p.history_note);
+                for scope in &local.scopes {
+                    ui.small(scope);
+                }
+            });
         }
         let included = if local.included.is_empty() {
             w.files as usize
@@ -182,10 +181,25 @@ impl Studio {
         if let Some(w) = &self.pending {
             title(ui, "IMPORT PREVIEW");
             ui.add(Label::new(w.title()).wrap());
-            if let Some(stamp) = &self.stamp {
+            let project = w.profile.recorded == 0 && !w.profile.local.roots.is_empty();
+            if project {
+                ui.label(format!(
+                    "{} source files · {} functions · {} links",
+                    w.files,
+                    w.profile.functions.len(),
+                    w.profile.edges.len()
+                ));
+                if self.scene.fixed_weave {
+                    ui.small("Fixed geometry is enabled. Only activity will change.");
+                } else {
+                    ui.small("Code shapes the weave. Pulses simulate inferred flow. Apply before exporting.");
+                }
+            }
+            if !project && let Some(stamp) = &self.stamp {
                 ui.small(stamp.summary());
             }
-            if self.stamp.as_ref().is_some_and(|s| s.tab() == 0)
+            if !project
+                && self.stamp.as_ref().is_some_and(|s| s.tab() == 0)
                 && let Some(p) = &self.local_path
             {
                 ui.add(Label::new(p.display().to_string()).wrap());
@@ -251,7 +265,13 @@ impl Studio {
                     (accept, ui.button("Discard").clicked())
                 })
                 .inner;
-            Self::details(ui, w, &mut self.filter);
+            if project {
+                ui.collapsing("Source files and analysis", |ui| {
+                    Self::details(ui, w, &mut self.filter)
+                });
+            } else {
+                Self::details(ui, w, &mut self.filter);
+            }
             if rerun {
                 if self.source_tab == 1 {
                     self.import_git(ui.ctx());

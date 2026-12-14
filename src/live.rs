@@ -772,13 +772,18 @@ fn refresh(s: &mut Scene, w: Workflow) {
         matches.next().is_none().then_some(index)
     });
     let keep_mode = s.mode.reason(new).is_none().then_some(s.mode);
+    let dependencies = s.live.dependencies;
     apply(s, w);
+    s.live.dependencies = dependencies;
     s.live.focus = focus;
     if let Some(mode) = keep_mode {
         s.mode = mode;
     }
 }
-fn apply(s: &mut Scene, w: Workflow) {
+pub(crate) fn apply(s: &mut Scene, w: Workflow) {
+    if w.profile.recorded == 0 && !w.profile.local.roots.is_empty() {
+        s.live.dependencies = true;
+    }
     s.mode = if w.profile.recorded > 0 {
         Mode::Execution
     } else if s.mode == Mode::Evolution && !w.profile.commits.is_empty() {

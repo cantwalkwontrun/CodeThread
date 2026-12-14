@@ -127,6 +127,7 @@ pub fn language(path: &Path) -> Option<(&'static str, Language)> {
 
 #[derive(Default)]
 pub struct Index {
+    pub(crate) isolate_repositories: bool,
     pub profile: Profile,
     langs: Vec<&'static str>,
     defs: HashMap<String, Vec<usize>>,
@@ -385,6 +386,9 @@ impl Index {
             .enumerate()
             .map(|(i, p)| (p.as_str(), i))
             .collect();
+        // Independently cloned projects can define the same symbol. Resolve within each repository.
+        let root = |i: usize| self.profile.local.paths[i].split('/').next();
+        let related = |a, b| !self.isolate_repositories || root(a) == root(b);
         for (from, s) in self.imports {
             let spec = s
                 .trim()
@@ -432,6 +436,7 @@ impl Index {
                         "/index.cjs",
                     ] {
                         if let Some(&to) = paths.get(format!("{base}{suffix}").as_str())
+                            && related(from, to)
                             && self.langs[to] == "JS"
                         {
                             if to != from {
@@ -458,10 +463,9 @@ impl Index {
                 path.rsplit('.').next().unwrap_or("")
             };
             if let Some(ids) = self.modules.get(key) {
-                let mut candidates = ids
-                    .iter()
-                    .copied()
-                    .filter(|&i| i != from && self.langs[i] == self.langs[from]);
+                let mut candidates = ids.iter().copied().filter(|&i| {
+                    i != from && related(from, i) && self.langs[i] == self.langs[from]
+                });
                 if let Some(to) = candidates.next()
                     && candidates.next().is_none()
                     && imports.insert((from, to))
@@ -476,7 +480,8 @@ impl Index {
             };
             let mut possible = ids.iter().copied().filter(|&id| {
                 let m = self.profile.functions[id].module;
-                self.langs[m] == self.langs[from]
+                related(from, m)
+                    && self.langs[m] == self.langs[from]
                     && (m == from
                         || imports.contains(&(from, m))
                         || matches!(self.langs[from], "Go" | "C" | "C#" | "Java" | "Rust"))

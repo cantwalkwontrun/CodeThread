@@ -106,6 +106,14 @@ impl Scene {
             let [size, branches, refs, threads, bytes] = bins[i];
             let t = i as f32 * TAU / 12.;
             let growth = activity[i].tanh();
+            if s.live.dependencies && self.mode == Mode::Architectural {
+                // Each fold samples a different part of the source fingerprint.
+                let bits = self.workflow.fingerprint.rotate_left(i as u32 * 5);
+                let fold = (bits as u16 as f32 / 65536.) * TAU;
+                k[0] += 54. * fold.cos();
+                k[1] += 42. * fold.sin();
+                k[3] += 60. * (fold + refs.ln_1p()).sin();
+            }
             let gain = 0.84 + 0.09 * bytes.ln_1p() + 0.05 * size.ln_1p();
             s.radii[i] *= (gain + 0.06 * branches.ln_1p()).clamp(0.62, 1.24) * (1. + growth * 0.2);
             // Deform the closed 4D control polygon. Local structure displaces the depth
@@ -211,7 +219,7 @@ impl Scene {
                     };
                     let edge = p.edges.get(idx % edges.max(1));
                     let from = edge.map_or(idx % n, |e| e.from);
-                    let to = edge.map_or((idx + 1) % n, |e| e.to);
+                    let to = edge.map_or(from, |e| e.to);
                     let m = &p.modules[from];
                     let primary = p.source_lanes.get(from).map_or(i % 4, |v| *v as usize);
                     let gain = (0.8
@@ -234,7 +242,11 @@ impl Scene {
                         out.push(Event {
                             source: from,
                             target: to,
-                            status: "Inferred route",
+                            status: if edge.is_some() {
+                                "Inferred route"
+                            } else {
+                                "Source activity"
+                            },
                             start: (phase - t / self.cycles as f32).rem_euclid(1.),
                             duration: 1. / self.cycles as f32,
                             position: pos,

@@ -104,7 +104,7 @@ fn stable_archive_and_ignores() {
         };
         let local = activity::scan_options(&folder, &opt, || false).unwrap();
         let zip = activity::scan_options(&path, &opt, || false).unwrap();
-        assert_eq!(local.files, if ignore { 3 } else { 5 });
+        assert_eq!(local.files, if ignore { 1 } else { 2 });
         assert_eq!(local.fingerprint, zip.fingerprint);
         assert_eq!(local.profile, zip.profile);
     }
@@ -526,4 +526,56 @@ fn exclusion_count_survives_scene_save_without_paths() {
     let loaded = crate::export::load(&saved).unwrap();
     assert_eq!(loaded.workflow.profile.excluded_entries, Some(1));
     assert!(loaded.workflow.profile.local.excluded.is_empty());
+}
+
+#[test]
+fn only_source_drives_the_project_weave() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("README.md"), "fn fake() {}").unwrap();
+    assert!(activity::scan(d).is_err());
+    fs::write(d.join("main.rs"), "fn main(){worker()}").unwrap();
+    fs::write(d.join("lib.rs"), "fn worker(){}").unwrap();
+    let scan = || {
+        let mut s = Scene::default();
+        crate::live::apply(&mut s, activity::scan(d).unwrap());
+        s
+    };
+    let a = scan();
+    for file in [
+        "README.md",
+        "config.json",
+        "LICENSE",
+        "Cargo.lock",
+        "test.min.js",
+        "lib.generated.cs",
+        "banner.svg",
+        ".gitignore",
+        "notes.txt",
+        "data.csv",
+    ] {
+        fs::write(d.join(file), "unrelated content").unwrap();
+    }
+    let b = scan();
+    assert_eq!(b.workflow.files, 2);
+    assert_eq!(a.workflow.fingerprint, b.workflow.fingerprint);
+    assert_eq!(a.layout(0.).knots, b.layout(0.).knots);
+    assert_eq!(a.workflow.profile.links.len(), 1);
+    fs::write(d.join("main.rs"), "fn main(){absent()}").unwrap();
+    let c = scan();
+    assert!(c.workflow.profile.links.is_empty());
+    assert_ne!(a.layout(0.).knots, c.layout(0.).knots);
+    assert!(c.traffic(0.1).iter().all(|e| e.source == e.target));
+    assert_eq!(c.layout(0.).knots, c.layout(1.).knots);
+}
+#[test]
+fn separate_repositories_cannot_supply_missing_functions() {
+    let mut index = crate::structure::Index::default();
+    index.isolate_repositories = true;
+    index.add("root-1/main.rs", "fn main(){run()}", 16);
+    index.add("root-2/lib.rs", "fn run(){}", 10);
+    index.add("root-2/main.rs", "fn main(){run()}", 16);
+    let p = index.finish();
+    assert_eq!(p.edges.len(), 1);
+    assert_eq!((p.edges[0].from, p.edges[0].to), (2, 1));
 }

@@ -313,6 +313,9 @@ impl Analyzer {
         self.previous = prev;
     }
     fn finish(mut self, name: String) -> Result<Workflow, String> {
+        if self.wf.files == 0 && !self.index.profile.local.roots.is_empty() {
+            return Err("No readable source code found. Choose another project or use Text to import prose.".into());
+        }
         if self.wf.tokens == 0 {
             if self.symbols == 0 {
                 return Err("No readable text or code tokens found.".into());
@@ -329,6 +332,21 @@ impl Analyzer {
         self.wf.lanes = self.lanes.map(|x| normalize(x, self.lanes.iter().sum(), 4));
         self.index.profile.excluded_entries = Some(self.index.profile.local.excluded.len());
         let mut profile = self.index.finish();
+        // Preserve file boundaries and relative module identity in addition to source bytes.
+        // Absolute paths, commit metadata and generated root numbers are deliberately absent.
+        if profile.modules.len() > 1 {
+            for (path, module) in profile.local.paths.iter().zip(&profile.modules) {
+                let relative = if profile.local.roots.len() > 1 {
+                    path.split_once('/').map_or(path.as_str(), |(_, rest)| rest)
+                } else {
+                    path.as_str()
+                };
+                self.wf.fingerprint = (self.wf.fingerprint.rotate_left(17)
+                    ^ crate::structure::hash(relative)
+                    ^ module.bytes)
+                    .wrapping_mul(1099511628211);
+            }
+        }
         if let Some(sizes) = profile.group_sources() {
             let total = sizes.iter().sum();
             self.wf.lanes = sizes.map(|size| normalize(size, total, 4));
@@ -437,6 +455,114 @@ fn accept(a: &mut Analyzer, path: &str, file: impl std::io::Read, cancel: &impl 
         a.wf.skipped += 1;
     }
 }
+// Project discovery is deliberately narrower than an explicit text or IDE buffer.
+fn code_path(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if name.contains(".min.")
+        || name.contains(".generated.")
+        || name.contains(".bundle.")
+        || name.ends_with(".g.cs")
+        || name.ends_with(".designer.cs")
+        || name.ends_with(".pb.go")
+        || path.parent().is_some_and(|parent| {
+            parent.iter().any(|part| {
+                matches!(
+                    part.to_string_lossy().to_ascii_lowercase().as_str(),
+                    "generated"
+                        | "third_party"
+                        | "third-party"
+                        | "node_modules"
+                        | "vendor"
+                        | ".github"
+                        | "docs"
+                        | "documentation"
+                )
+            })
+        })
+    {
+        return false;
+    }
+    crate::structure::language(path).is_some()
+        || matches!(
+            name.rsplit_once('.').map(|(_, ext)| ext),
+            Some(
+                "swift"
+                    | "kt"
+                    | "kts"
+                    | "scala"
+                    | "dart"
+                    | "rb"
+                    | "php"
+                    | "pl"
+                    | "pm"
+                    | "r"
+                    | "jl"
+                    | "ex"
+                    | "exs"
+                    | "erl"
+                    | "hs"
+                    | "fs"
+                    | "fsx"
+                    | "vb"
+                    | "m"
+                    | "mm"
+                    | "zig"
+                    | "nim"
+                    | "clj"
+                    | "groovy"
+                    | "pas"
+                    | "asm"
+                    | "s"
+                    | "cu"
+                    | "cuh"
+                    | "sh"
+                    | "bash"
+                    | "zsh"
+                    | "fish"
+                    | "ps1"
+                    | "psm1"
+                    | "bat"
+                    | "cmd"
+                    | "sql"
+                    | "vue"
+                    | "svelte"
+                    | "astro"
+                    | "gd"
+                    | "glsl"
+                    | "wgsl"
+                    | "hlsl"
+                    | "vert"
+                    | "frag"
+                    | "shader"
+                    | "sol"
+                    | "v"
+                    | "vhd"
+                    | "sv"
+                    | "f90"
+                    | "cxx"
+                    | "inl"
+                    | "ipp"
+                    | "cjs"
+                    | "luau"
+                    | "ahk"
+                    | "tcl"
+                    | "d"
+                    | "ml"
+                    | "lisp"
+                    | "el"
+                    | "cljs"
+                    | "coffee"
+                    | "cr"
+                    | "hx"
+                    | "razor"
+                    | "cshtml"
+            )
+        )
+}
 fn omit(name: &str) -> bool {
     matches!(
         name,
@@ -540,6 +666,7 @@ pub(crate) fn archives(
     use std::io::Read;
     let mut a = Analyzer::new();
     let mut total = 0u64;
+    a.index.isolate_repositories = inputs.len() > 1;
     let mut entries = 0;
     for (idx, (path, name)) in inputs.iter().enumerate() {
         let prefix = prefix(idx, inputs.len());
@@ -609,7 +736,7 @@ pub(crate) fn archives(
             if cancel() {
                 return Err("Import cancelled".into());
             }
-            if excluded(Path::new(&key), &rules) {
+            if !code_path(Path::new(&key)) || excluded(Path::new(&key), &rules) {
                 a.index
                     .profile
                     .local
@@ -696,7 +823,7 @@ fn collect_files(
             return Err("Import cancelled".into());
         }
         let name = format!("{prefix}{key}");
-        if folder && excluded(Path::new(&key), &rules) {
+        if folder && (!code_path(Path::new(&key)) || excluded(Path::new(&key), &rules)) {
             a.index.profile.local.excluded.push(name);
             continue;
         }
@@ -853,11 +980,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("codethread-tests-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let input = format!("{}é check save retry", "a ".repeat(65535) + "x");
-        let path = dir.join("ok.txt");
+        let path = dir.join("ok.rs");
         std::fs::write(&path, &input).unwrap();
         let mut bad = input.as_bytes().to_vec();
         bad.push(0);
-        let malformed = dir.join("broken.bin");
+        let malformed = dir.join("broken.rs");
         std::fs::write(&malformed, bad).unwrap();
         let w = scan(&dir).unwrap();
         let from_clip = from_text(&input).unwrap();

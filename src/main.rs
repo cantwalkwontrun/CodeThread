@@ -162,10 +162,11 @@ fn cli() -> Result<(), String> {
         let num = || v.parse::<u32>().map_err(|_| format!("Bad number {v}"));
         match arg.as_str() {
             "--scene" => s = export::load(Path::new(v))?,
-            "--input" if !v.starts_with("https://") => {
-                s.workflow = activity::scan_options(Path::new(v), &opt, || false)?
-            }
-            "--input" | "--repo" => s.workflow = project::remote(v, auth, &opt, || false)?,
+            "--input" if !v.starts_with("https://") => live::apply(
+                &mut s,
+                activity::scan_options(Path::new(v), &opt, || false)?,
+            ),
+            "--input" | "--repo" => live::apply(&mut s, project::remote(v, auth, &opt, || false)?),
             "--trace" => {
                 s.workflow = project::trace(Path::new(v), || false)?;
                 s.mode = mapping::Mode::Execution;

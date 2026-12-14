@@ -141,7 +141,11 @@ The default scene uses 164 filaments, 12 sections, 144 samples per section and s
 
 ## Import a project or text
 
-Open **Activity**. CodeThread reads a snapshot each time you import. Use **Analysis details** to see how much was parsed. You can also open the bundled `examples/CodeThread-source.json` with **Open scene** to see CodeThread visualising its own Rust and shader source.
+Open **Activity**. CodeThread reads a snapshot each time you import.
+
+Project imports use recognised source files. Documentation, manifests, lockfiles, data, assets and common generated or vendored files are excluded from the weave. Detection uses file names and paths, so unusual source extensions can be missed. Choose **Text** or open an individual file explicitly to read other text.
+
+The canvas previews the project before you commit to it. Choose **Use project** to keep the weave and enable export of that scene, or **Discard** to return to the previous view. Expand **Source files and analysis** to inspect the file list and inferred links. With the same scene settings, the same source produces the same Architectural weave. Dependency shape, file sizes, branches and the source fingerprint shape the folds. Pulses follow inferred imports and calls within each repository. When no links resolve, pulses show local activity. Use **Execution** with a trace for observed runtime behaviour. Use **Analysis details** to see how much was parsed. You can also open the bundled `examples/CodeThread-source.json` with **Open scene** to see CodeThread visualising its own Rust and shader source.
 
 - **Local** reads a file, folder, ZIP, IDE workspace or solution. Drop a file or directory onto the window for the same result. **IDE project** opens the project file picker. Use **Folder** to read an entire checkout, including saved changes.
 - **GitHub accounts** — open **Activity → Git**, paste an HTTPS user or organisation URL and press Enter or **List repositories**. The picker uses curl and the public GitHub API to list repositories owned by that account in order of most recent push. Choose **One**, **Several** or **All**. Filtering changes the visible list only. **Releases** lets you choose a published source tag instead of the default branch. Choose **Import selected**, review the preview and click **Use project**. A combined import keeps separate project roots, with a shared 100,000 entry and 1 GiB uncompressed archive budget. Clear Git comparison before combining repositories or choosing a release. Refresh to see new pushes and releases. GitHub API rate limits apply.
@@ -210,7 +214,7 @@ Local VS Code and Sublime Text workspace files can declare several folders. Visu
 
 Tree-sitter parses Rust, Lua, C, C++, C#, Go, Python, Java, JavaScript, TypeScript and TSX. Modules represent files. Calls are estimated from names, scope and inferred imports. Ambiguous calls may be omitted and dynamic dispatch can be misidentified. Strongly connected groups reveal possible recursion. Source analysis never runs the imported program. Use a recorded trace for actual runtime activity.
 
-Scans stream UTF-8 or BOM-marked UTF-16. Unsupported languages and files over 4 MiB use text analysis. Binary or unreadable files are skipped. The scanner excludes nested symlinks, version-control metadata, common build and dependency folders and names starting with `.env`. Repository .gitignore rules are optional. ZIP imports read entries without extraction, with limits of 100,000 entries, 128 MiB per file and 1 GiB overall. Traces are limited to 128 MiB and sampled to at most 16,384 events.
+Scans stream UTF-8 or BOM-marked UTF-16. Recognised source types without a parser and files over 4 MiB use text analysis. Binary or unreadable files are skipped. The scanner excludes nested symlinks, version-control metadata, common build and dependency folders and names starting with `.env`. Repository .gitignore rules are optional. ZIP imports read entries without extraction, with limits of 100,000 entries, 128 MiB per file and 1 GiB overall. Traces are limited to 128 MiB and sampled to at most 16,384 events.
 
 Analysis and rendering are local. Remote imports contact the selected Git host. Source code, trace arguments, credentials, authors and commit messages are omitted from saved scenes. Detected project and stream names stay in memory. Saved analyses reopen with neutral labels. **Custom labels** are saved with the scene, so check them before sharing. A scene can still reveal fingerprints, structural relationships, change activity and relative timings. Review before sharing.
 
@@ -237,7 +241,7 @@ Run these PowerShell examples from the extracted CodeThread directory. Piping th
 .\CodeThread.exe --help | Out-Host
 ```
 
-Load a scene before applying overrides. CLI renders default to Obsidian Weave unless a scene or trace sets the mode. Use `--mode` to override it, `--private` for configured Git credentials and `--manual-detail` for manual counts. Use even dimensions from 64 to 32768 pixels per axis, 1 to 1000 fps, 1 to 3600 seconds and 1 to 16 launches per loop. The product of filaments, sections and samples must stay at or below four million. Large exports depend on available GPU and system memory, disk space and encoder support. Extreme settings can move the weave outside the frame.
+Load a scene before applying overrides. CLI project imports default to Architectural. Without an import or scene the default is Obsidian Weave. Use `--mode` to override it, `--private` for configured Git credentials and `--manual-detail` for manual counts. Use even dimensions from 64 to 32768 pixels per axis, 1 to 1000 fps, 1 to 3600 seconds and 1 to 16 launches per loop. The product of filaments, sections and samples must stay at or below four million. Large exports depend on available GPU and system memory, disk space and encoder support. Extreme settings can move the weave outside the frame.
 
 Use `--range TO` or `--range FROM..TO` to select history. For camera movement and automation, try these examples.
 

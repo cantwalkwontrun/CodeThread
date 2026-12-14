@@ -307,7 +307,10 @@ pub fn remote_group(
     let mut inputs = Vec::new();
     let mut bytes = 0;
     let mut skipped = Vec::new();
-    for (i, (raw, tag)) in sources.iter().enumerate() {
+    // Push dates can change after a documentation edit. Keep analysis order stable.
+    let mut ordered = sources.iter().collect::<Vec<_>>();
+    ordered.sort();
+    for (i, (raw, tag)) in ordered.into_iter().enumerate() {
         if cancel() {
             return Err("Import cancelled".into());
         }
