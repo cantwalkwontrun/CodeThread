@@ -772,9 +772,7 @@ fn refresh(s: &mut Scene, w: Workflow) {
         matches.next().is_none().then_some(index)
     });
     let keep_mode = s.mode.reason(new).is_none().then_some(s.mode);
-    let dependencies = s.live.dependencies;
-    apply(s, w);
-    s.live.dependencies = dependencies;
+    map_workflow(s, w);
     s.live.focus = focus;
     if let Some(mode) = keep_mode {
         s.mode = mode;
@@ -783,7 +781,14 @@ fn refresh(s: &mut Scene, w: Workflow) {
 pub(crate) fn apply(s: &mut Scene, w: Workflow) {
     if w.profile.recorded == 0 && !w.profile.local.roots.is_empty() {
         s.live.dependencies = true;
+        if !s.fixed_weave {
+            s.visual.auto_frame = true;
+        }
     }
+    map_workflow(s, w);
+}
+// Refresh only the data, preserving manual framing and dependency controls.
+pub(crate) fn map_workflow(s: &mut Scene, w: Workflow) {
     s.mode = if w.profile.recorded > 0 {
         Mode::Execution
     } else if s.mode == Mode::Evolution && !w.profile.commits.is_empty() {

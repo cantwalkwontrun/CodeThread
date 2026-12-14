@@ -905,6 +905,36 @@ mod tests050 {
         assert_eq!(blurred, r.draw(&s, s.count()).unwrap());
     }
     #[test]
+    fn imported_strands_clear_all_edges() {
+        let _guard = test_adapter();
+        let mut renderer = Renderer::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.rs"), "fn main(){ main() }").unwrap();
+        let mut scene = Scene {
+            background: crate::Background::Transparent,
+            bloom: 0.,
+            scale: 2.,
+            ..Scene::default()
+        };
+        crate::live::apply(&mut scene, crate::activity::scan(dir.path()).unwrap());
+        for (w, h) in [(480, 270), (270, 480), (320, 320)] {
+            scene.width = w;
+            scene.height = h;
+            for i in 0..12 {
+                let data = renderer.draw(&scene, scene.count() * i / 12).unwrap();
+                let pixels = data.as_chunks::<4>().0;
+                assert!(pixels.iter().any(|p| p[3] > 10));
+                for (idx, pixel) in pixels.iter().enumerate() {
+                    let x = idx as u32 % w;
+                    let y = idx as u32 / w;
+                    if x < 3 || y < 3 || x >= w - 3 || y >= h - 3 {
+                        assert_eq!(pixel[3], 0, "{w}x{h} sample {i} edge {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn native_precision_and_alpha() {
         let _guard = test_adapter();
         let mut r = Renderer::new().unwrap();

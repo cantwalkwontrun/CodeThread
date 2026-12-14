@@ -162,6 +162,7 @@ enum Choice {
 }
 #[derive(Default)]
 pub(super) struct Picker {
+    pub(super) open: bool,
     owner: String,
     repos: Vec<Repo>,
     choice: Choice,
@@ -202,7 +203,9 @@ impl Picker {
                 ui.selectable_value(&mut self.choice, m, label);
             }
             let n = (0..self.repos.len()).filter(|&i| self.selected(i)).count();
-            ui.label(format!("{n} / {} selected", self.repos.len()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.colored_label(MINT, format!("{n} / {} selected", self.repos.len()));
+            });
         });
         ui.add(
             TextEdit::singleline(&mut self.query)
@@ -214,42 +217,73 @@ impl Picker {
             ui.small("All includes repositories hidden by the filter.");
         }
         let query = self.query.trim().to_ascii_lowercase();
+        let height = (ui.ctx().content_rect().height() - 320.).clamp(110., 420.);
+        let name_width = ui.available_width() - 330.;
+        let row = |ui: &mut Ui, width: f32, label: &str| {
+            ui.allocate_ui_with_layout(
+                vec2(width, 24.),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(width);
+                    ui.colored_label(MUTED, label);
+                },
+            );
+        };
+        ui.horizontal(|ui| {
+            row(ui, name_width, "Repository");
+            row(ui, 130., "Last push");
+            row(ui, 150., "Source");
+        });
+        ui.separator();
         ScrollArea::vertical()
             .id_salt("github list")
-            .max_height(242.)
+            .max_height(height)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
+                let mut any = false;
                 for (i, r) in self
                     .repos
                     .iter_mut()
                     .enumerate()
                     .filter(|(_, r)| r.name.to_ascii_lowercase().contains(&query))
                 {
+                    any = true;
                     ui.push_id(&r.name, |ui| {
-                        match self.choice {
-                            Choice::One => {
-                                ui.radio_value(&mut self.one, Some(i), &r.name);
-                            }
-                            Choice::Several => {
-                                ui.checkbox(&mut r.checked, &r.name);
-                            }
-                            Choice::All => {
-                                ui.strong(&r.name);
-                            }
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.small(format!(
-                                "Pushed {}",
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(name_width, 30.),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_width(name_width);
+                                    ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+                                    match self.choice {
+                                        Choice::One => {
+                                            ui.radio_value(&mut self.one, Some(i), &r.name);
+                                        }
+                                        Choice::Several => {
+                                            ui.checkbox(&mut r.checked, &r.name);
+                                        }
+                                        Choice::All => {
+                                            ui.strong(&r.name);
+                                        }
+                                    }
+                                },
+                            );
+                            row(
+                                ui,
+                                130.,
                                 r.pushed_at
                                     .as_deref()
                                     .and_then(|s| s.get(..10))
-                                    .unwrap_or("—")
-                            ));
+                                    .unwrap_or("—"),
+                            );
                             if let Some(tags) = &r.tags {
                                 if tags.is_empty() {
                                     ui.small("No releases");
                                 } else {
                                     ComboBox::from_id_salt("revision")
-                                        .width(125.)
+                                        .width(150.)
+                                        .truncate()
                                         .selected_text(if r.tag.is_empty() {
                                             "Default branch"
                                         } else {
@@ -275,6 +309,9 @@ impl Picker {
                         ui.separator();
                     });
                 }
+                if !any {
+                    ui.colored_label(MUTED, "No repositories match this filter.");
+                }
             });
         request
     }
@@ -285,6 +322,7 @@ impl Studio {
             Discovery::List(owner, repos) if profile(&self.url).as_ref() == Some(&owner) => {
                 let n = repos.len();
                 self.picker = Picker {
+                    open: true,
                     owner,
                     repos,
                     ..Default::default()
@@ -331,6 +369,73 @@ impl Studio {
             },
         );
     }
+    pub(super) fn repository_dialog(&mut self, ctx: &Context) {
+        if !self.picker.open {
+            return;
+        }
+        let mut close = false;
+        let mut import = false;
+        let mut request = None;
+        let busy = self.job.is_some();
+        let modal = Modal::new(Id::unique("repository picker"))
+            .frame(Frame::window(&ctx.global_style()).inner_margin(20))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 100.).clamp(530., 760.));
+                ui.horizontal(|ui| {
+                    ui.heading("Choose repositories");
+                    ui.colored_label(MINT, format!("@{}", self.picker.owner));
+                });
+                ui.colored_label(
+                    MUTED,
+                    "Public repositories, newest push first. Choose Releases to use a source tag.",
+                );
+                ui.separator();
+                ui.add_enabled_ui(!busy, |ui| {
+                    request = self.picker.show(ui);
+                });
+                let selection = self.git_selection();
+                let comparison =
+                    !self.opt.branch.trim().is_empty() || !self.opt.range.trim().is_empty();
+                let conflict = comparison
+                    && (selection.len() > 1 || selection.iter().any(|(_, tag)| !tag.is_empty()));
+                if conflict {
+                    ui.colored_label(
+                        AMBER,
+                        "Clear Git comparison before importing multiple repositories or releases.",
+                    );
+                } else if self.error && !busy {
+                    ui.colored_label(AMBER, &self.note);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    close = ui.button("Close").clicked();
+                    if busy {
+                        ui.spinner();
+                        ui.label("Loading releases…");
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        import = ui
+                            .add_enabled(
+                                !busy && !selection.is_empty() && !conflict,
+                                Button::new(RichText::new("Import selected").color(INK).strong())
+                                    .fill(MINT),
+                            )
+                            .clicked();
+                    });
+                });
+            });
+        if modal.should_close() || close || import {
+            self.picker.open = false;
+        }
+        if import {
+            self.import_git(ctx);
+        } else if let Some(repo) = request {
+            let owner = self.picker.owner.clone();
+            self.start(ctx, "Loading releases", 0, move |_, c| {
+                releases(owner, repo, c).map(ResultKind::Discovery)
+            });
+        }
+    }
     pub(super) fn github_panel(&mut self, ui: &mut Ui) {
         let label = ui.label("GitHub profile, organisation or repository URL");
         let url = ui
@@ -362,37 +467,14 @@ impl Studio {
                 });
                 return;
             }
-            ui.small(
-                "Public repositories, newest push first. Choose Releases to use a source tag.",
-            );
-            if !loaded {
-                return;
-            }
-            if let Some(repo) = self.picker.show(ui) {
-                self.start(ui.ctx(), "Loading releases", 0, move |_, c| {
-                    releases(owner, repo, c).map(ResultKind::Discovery)
-                });
-                return;
-            }
-            let selection = self.git_selection();
-            let comparison =
-                !self.opt.branch.trim().is_empty() || !self.opt.range.trim().is_empty();
-            let conflict = comparison
-                && (selection.len() > 1 || selection.iter().any(|(_, tag)| !tag.is_empty()));
-            if conflict {
-                ui.colored_label(
-                    AMBER,
-                    "Clear Git comparison before importing multiple repositories or releases.",
-                );
-            }
-            if ui
-                .add_enabled(
-                    !selection.is_empty() && !conflict,
-                    Button::new("Import selected"),
-                )
-                .clicked()
-            {
-                self.import_git(ui.ctx());
+            if loaded {
+                if ui.button("Choose repositories…").clicked() {
+                    self.picker.open = true;
+                }
+                let n = self.git_selection().len();
+                ui.small(format!("{n} of {} selected", self.picker.repos.len()));
+            } else {
+                ui.small("List public repositories owned by this account.");
             }
         } else {
             ui.checkbox(&mut self.auth, "Use Git sign-in for private access");
@@ -511,6 +593,16 @@ mod tests {
         h.get_by_label("All").click();
         h.run();
         assert_eq!(h.state().git_selection().len(), 3);
+        h.get_by_label("Close").click();
+        h.run();
+        assert!(!h.state().picker.open);
+        h.get_by_label("Choose repositories…").click();
+        h.run();
+        assert!(h.state().picker.open);
+        assert_eq!(h.state().git_selection().len(), 3);
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(!h.state().picker.open);
     }
     #[test]
     #[ignore = "Requires CT_PUBLIC_REPO, an HTTPS GitHub URL with published releases"]

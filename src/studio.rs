@@ -459,10 +459,10 @@ impl Studio {
             && w.profile.parsed == 0
             && w.files <= 1
             && w.profile.local.roots.is_empty();
-        let dependencies = scene.live.dependencies;
-        crate::live::apply(scene, w);
         if refresh {
-            scene.live.dependencies = dependencies;
+            crate::live::map_workflow(scene, w);
+        } else {
+            crate::live::apply(scene, w);
         }
         if keep {
             scene.mode = old;
@@ -1612,7 +1612,7 @@ impl Studio {
             return;
         }
         let old = self.scene.period();
-        let free = self.confirm.is_none() && self.trace_offer.is_none();
+        let free = self.confirm.is_none() && self.trace_offer.is_none() && !self.picker.open;
         if free && self.take.is_none() && self.job.is_none() {
             if self.capture.is_none() && !self.cinema && ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.desk.focus = false;
@@ -1785,6 +1785,9 @@ impl Studio {
             });
         if self.take.is_some() {
             self.record_view(false);
+        }
+        if self.confirm.is_none() && self.trace_offer.is_none() {
+            self.repository_dialog(&ctx);
         }
         self.dialogs(&ctx);
     }
@@ -1986,6 +1989,12 @@ mod tests {
         let preview = app.preview_scene();
         assert_eq!(preview.mode, Mode::Architectural);
         assert!(preview.live.dependencies);
+        assert!(preview.visual.auto_frame);
+        assert!(!original.visual.auto_frame);
+        let mut manual = preview.clone();
+        manual.visual.auto_frame = false;
+        Studio::map_import(&mut manual, preview.workflow.clone(), true);
+        assert!(!manual.visual.auto_frame);
         assert_ne!(preview.layout(0.).knots, original.layout(0.).knots);
         let project = app.pending.take().unwrap();
         assert_eq!(app.preview_scene(), original);
