@@ -1,0 +1,5 @@
+/target/
+*.vsix
+*.exe
+node_modules/
+*.jsonl

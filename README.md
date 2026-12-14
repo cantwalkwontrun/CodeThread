@@ -1,0 +1,192 @@
+# CodeThread 0.3.1
+
+CodeThread turns source code, prose, Git history and execution traces into animated filaments. Edit the scene in the Windows app or render from the command line with the Rust renderer.
+
+![Obsidian Weave at frame 116](assets/Obsidian.png)
+
+[Download the Windows x64 package](https://github.com/cantwalkwontrun/CodeThread/releases/latest). Extract the entire ZIP and open **CodeThread.exe**. You need a Windows x64 system, a Vulkan or Direct3D 12 capable GPU and desktop OpenGL. No Rust install is required. Video needs FFmpeg on PATH with libx264 for MP4 or prores_ks for transparent MOV. Git on PATH enables repositories and history.
+
+## First render
+
+1. **Open scene** → `examples/Violet-Angular.json` to try a 12-second, 60 fps scene. Open `Obsidian.json` for the original 36-second, 1,080-frame look. The example `examples/CodeThread-source.json` visualises this build's own source.
+2. In **Shape**, choose Rounded, Straight, Angular or Square. The sliders below each preset adjust the path between bends, the sharpness of its turns and the outline of each filament bundle independently. **Twist** is the number of spatial windings around the loop. **Drift** controls undulation.
+3. Expand **Movement and turns**. **Spin** changes the winding over time. Plane turns add full turns per loop. Swings oscillate through the chosen XW, YZ and ZW angles. Negative counts reverse direction. Zero turns removes continuous rotation in that plane. Set its angle to zero as well to remove the swing. Large angles or volumes may move the weave beyond the frame.
+4. Change the palette and background in **Light**. In **Output**, choose dimensions, timing and format. Use **Test encode** to check the actual encoder with up to three full-size frames before committing to a long film.
+5. **Save PNG** captures the selected frame. **Export MP4** or **Export MOV** starts at frame zero. Use fresh filenames. **Save as** saves the scene with the activity profile, motion, colours and output settings.
+
+**Play** and **Pause** share the mint button. **Space** toggles playback. **Stop** (square) returns to frame zero and stays paused. **Restart** (back to start) rewinds while preserving playback. Drag the timeline to scrub. The **Loop** checkbox controls preview repetition. Turn it off to stop on the last frame. Use **F11** or double-click the image for a clean fullscreen view. Press **Esc** to return. The inspector, controls and branding stay out of the film. On Windows, minimising hides the window when the tray icon is available. Preview playback and camera recording pause until you return. An export already in progress continues. Click the icon to restore or use its context menu to exit.
+
+## Camera and motion
+
+Open **Shape → Camera view**. The default view is stationary. **View angle** orbits the projected weave horizontally, **Tilt** moves around it vertically and **Zoom** adjusts framing. The background stays in place.
+
+* **Automate camera** adds a repeating sweep, tilt and zoom. Use **Full turns** for a continuous orbit. Negative turns reverse direction. Open `examples/Camera-Sweep.json` for a 12-second example. Open `examples/Camera-Path.json` to try a five-keyframe path.
+* **Record camera** starts playback from frame zero. Move the three sliders during one pass. Choose **Stop and keep** to finish early. A full pass reserves the last 8% for a smooth return to the starting view. The app stores up to 4,096 samples and interpolates between them. The take follows the loop even if you change speed or frame rate.
+* **Play recorded camera** enables the saved path. Untick it to try a manual view. Automation is added to the active view and can be toggled independently. **Replace recording** records a new pass. **Reset camera** clears the path.
+* Use **Save as** to keep the take in a scene. Export MP4, transparent MOV, stills or PNG sequences with the same camera settings. Recording captures the slider movements only. There is no screen capture or audio.
+* For the geometry itself, try **Shape → Automate motion** or open `examples/Automated-Motion.json`. Strength, cycles and the seed control a smooth variation in the 4D angles, drift and spin. Existing scenes leave this off.
+* The sliders reach ±720° on each plane, ±64 twists, drift 0–8, ±128 turns, swings or spins per loop and 0.125–32× speed. Very rapid motion can appear to reverse or stop at low frame rates. Increase fps or reduce the movement.
+
+## Speed, repeats and resolution
+
+**Speed ×** changes the length of each complete loop for both preview and export. At 2×, a 36-second scene takes 18 seconds. **Export loops** repeats the completed cycle 1 to 100 times. The preview Loop checkbox is independent. Frames per cycle are rounded to the nearest whole frame. The displayed duration accounts for this. Each cycle excludes the repeated endpoint.
+
+Choose a preset or enter even dimensions from 64 to 32,768 on each axis. Swap width and height for portraits. Enter 1–1,000 fps, including decimals or rational rates such as `60000/1001`. Click **Apply** or press Enter. The preview targets at most 60 fps and uses a reduced resolution. Export generates every requested frame offline. Higher export settings need more time and disk space.
+
+**Output → Check loop** compares the seam against nearby frame changes and checks periodic repetition. This is a diagnostic at up to 1,920 pixels on the longer side. It needs at least four frames. A sharp intentional pulse can raise a warning. For fast turns, review the video at your target frame rate.
+
+Large frames render in overlapping tiles. The preflight estimate covers the renderer, excluding image decoding, encoder buffers, other windows and driver overhead. The shape limit is four million effective points. Very large or fast video formats may exceed encoder, player or hardware limits. For these, choose **PNG sequence** and a parent directory. CodeThread creates a numbered folder with frame files and timing information. Stopping a sequence retains completed frames. The cost of uncompressed output rises quickly, so check available space first.
+
+## Backgrounds
+
+- **Vignette** keeps the original dark falloff.
+- **Solid** uses the selected background colour without falloff. Click the swatch or use the first hex field under **Edit colours**.
+- **Picture** opens a local PNG, JPEG, WebP, BMP, GIF or TIFF. You can also drop the image on the editor. **Fill** crops centrally, **Fit** shows the whole picture with the selected colour behind it and **Stretch** fills the canvas. Opacity blends with the background colour. Animated files use a still frame. The file limit is 128 MiB and decoding has a memory limit.
+- **Transparent** removes the background. Choose RGBA PNG, PNG sequence or ProRes 4444 MOV with alpha. MP4 is reserved for opaque output. Some video players show transparent areas as black. Check the file over a second layer in a compositing editor.
+
+**Picture scenes embed the original image file, including any metadata it contains.** Switching away from Picture drops it from the current scene. Save to a new file to make a copy without the picture.
+
+## Choose and edit colours
+
+In **Light → Colour sets**, pick a collection from the dropdown and click a card. The preview updates immediately. **Prev** and **Next** step through the library. Switch sets at a fixed frame with playback paused to compare lighting. The six collections are Signature, Ocean, Ember, Botanical, Electric and Tonal. Violet Mint matches the app identity. Obsidian is the original default.
+
+- **Edit colours** opens all nine roles. Click a swatch to use the picker or click the hex field, type or paste a value such as `#49F4C1` or `#AFD`, then press Enter. Invalid values leave the last valid colour in place.
+- **Copy all** copies nine values. Choose **Paste set**, paste nine hex codes separated by spaces or commas, then choose **Apply colours**. Use the order shown in the editor, from Background to Highlight.
+- **Undo** and **Redo** work on colour changes. **Restore colours** applies the original Obsidian palette. **Reset shape and light** also restores the original shape and material controls, and keeps the selected activity mode.
+- **Save set** stores a named copy in the Saved collection for reuse across projects. Each is a separate file in `%LOCALAPPDATA%\CodeThread\palettes`. To remove a set, select it under Saved, choose **Remove saved set** and confirm. Saved scenes include their own colours.
+- The app theme and branding stay fixed. The output uses additive blending, glow and a background vignette, so sampled pixels can differ from the colour codes.
+
+## Slipstitch branding
+
+The app uses violet (#AB87FF) brackets and a mint (#49F4C1) thread. The Windows executable embeds a nine-size icon from 16 to 256 pixels, with a dark outline at small sizes. The editor uses the full wordmark. Cinema mode and all image and film exports stay free of branding. The assets folder includes the editable SVG files, transparent PNGs and Windows ICO.
+
+## What the light represents
+
+Simulated activity moves through twelve stages. Four independently timed streams split and rejoin. Return pulses travel backwards and retries affect the following cycle.
+
+Each strand follows a periodic spline with faceted chords, an expanding cross section and a seeded offset. Opposite windings cross through the same structure. The shader applies orthogonal XW, YZ and ZW rotations, projects 4D to 3D and applies the camera orientation before the final perspective projection. Additive floating-point rendering and a multiscale glow pass preserve fine edges. The four streams share the same continuous path outside the central split.
+
+The default scene uses 164 filaments, 12 sections, 144 samples per section and seed 7389. The 36-second film uses exactly 1080 frames at 30 fps. Phase is computed modulo the frame count. Events from earlier cycles are included from the outset. The final sample is 1079/1080 of the period so there is no repeated endpoint. H.264 is lossy. Pixel values can vary slightly across encoders, graphics drivers and GPUs.
+
+## Import a project or text
+
+Open **Activity**. CodeThread reads a snapshot each time you import. Use **Analysis details** to see how much was parsed. You can also open the bundled `examples/CodeThread-source.json` with **Open scene** to see CodeThread visualising its own Rust and shader source.
+
+- **Local** reads a file, folder, ZIP, IDE workspace or solution. Drop a file or directory onto the window for the same result. **IDE project** opens the project file picker. Use **Folder** to read an entire checkout, including saved changes.
+- **Git** accepts the HTTPS clone URL of a repository on github.com, gitlab.com or bitbucket.org. For a private repository, enable **Use Git sign-in for private access** and use your configured Git credentials. Leave passwords and tokens out of URLs. Git must be on PATH. Imports use a temporary bare clone of the selected or default branch and analyse a Git archive at the requested revision. Submodules and Git LFS content are not fetched separately. For other hosts, use a local checkout.
+- **Text** accepts prose, Markdown or pasted code. Choose the language if Auto guesses incorrectly. Plain text uses keyword patterns, adjacent words, recurring identifiers and a content fingerprint to adjust the simulated timing and branch weights. Edit the weights in the Obsidian Weave view.
+- **Trace** reads Chrome Trace Event JSON, either an array or a `traceEvents` object. Try the synthetic `examples/sample-trace.json`. Complete events (X), paired events (B/E) and instants (I/i) are supported.
+
+### Four modes
+
+| Mode | What drives the weave |
+| --- | --- |
+| Obsidian Weave | Preserves the master geometry. The original activity model or imported text and source weights drive simulated events. |
+| Architectural | Files and functions set the section and strand counts. Branches change density. Inferred calls and imports route pulses. Entry points and frequently referenced functions brighten. Recursion changes winding and parallel work splits the flow. |
+| Execution | Replays recorded event order and relative timings within one loop. Threads share four lanes. The display lengthens very short pulses and keeps up to 40 active pulses at once. |
+| Evolution | Maps up to 256 recent first-parent commits from oldest to newest, evenly spaced. Changed lines drive pulse intensity and local expansion. Deletion-heavy commits reverse the flow. |
+
+CodeThread begins in Architectural mode for parsed code or multi-file imports in the editor. Trace imports start in Execution mode. Modes that need missing data are disabled. **Shape → Size weave from project** sets automatic detail between 3 and 32 sections and 56 and 352 strands. Turn it off for manual control. Large graphs use representative routes. History is scoped to each root and merged chronologically. Commit pulses use the most changed file where it can be matched to the current snapshot. The weave does not rebuild every historical revision.
+
+## Inspect a project and its activity
+
+**Activity → Local** and **Activity → Git** stage an import before replacing the current visualisation. Review workspace roots, language totals, included files, exclusions and links. Enable **Respect .gitignore files** before scanning to apply repository rules, including nested rule files. Click **Use project** to apply the preview or **Discard** to keep the current scene. Direct IDE snapshots open immediately.
+
+**Git comparison** accepts a branch or a range such as `HEAD~10..HEAD`. Choose a local Git folder or import a remote. In the preview expand **Compare revisions**, pick a branch and click **Reload comparison**. Choose the first and last commits, then reload. The first revision is excluded and the second sets the snapshot. Choose only **To** for all available history up to that revision. HEAD and its ancestors follow the selected branch. This uses a Git archive without switching the working tree. Clear the comparison to return to local saved files. Use a single repository folder when comparing refs. A normal multi-root import shows the merged timeline of matching files across roots.
+
+Evolution follows up to 256 first-parent changes per root. Remote analysis fetches one extra commit for the boundary diff. A shallow boundary with no parent, unavailable history and unmatched files are reported. A change with no matching current file is omitted instead of lighting an unrelated file. Use a full local checkout to compare older refs. Scope and warnings appear with the import.
+
+**Event inspector** pauses the editor and shows active pulses. Use **Previous**, **Next**, the index and **Locate** to seek recorded events or commits. Execution shows trace names, thread IDs and timings. Evolution shows commit IDs and change counts. The simulation labels retries and verification separately. **Keep the Obsidian geometry** uses the fixed master shape while keeping the selected activity source.
+
+Recorded traces use up to 16,384 events across threads and time windows. **Files, links and coverage** shows retained and recorded counts per thread. At most 40 pulses are drawn together. More than 16,384 distinct threads cannot all be retained. Names, local paths, commit labels and source-level inspection details stay in memory and are omitted from scene saves. Reimport to see those labels again.
+
+## Refresh a selected window
+
+In **Activity → IDEs**, choose **Enable IDE refresh**. The copied window code is temporary. Keep it private. The listener accepts updates on this computer only, using loopback. Disconnect or close the window to invalidate the code.
+
+- In VS Code, run **CodeThread: Connect to window**, paste the code, then visualise an active buffer, selection or project. **Toggle refresh on save** optionally updates the active buffer after saves. **Disconnect window** returns to opening new windows.
+- In Neovim run `:CodeThreadConnect`, paste the code and use the commands below. `:CodeThreadAuto` toggles refresh of the current buffer after saves. `:CodeThreadDisconnect` clears the connection. Use `:CodeThreadSelection` without a range after leaving visual mode for exact selected characters. Explicit ranges always send complete lines, including `:10,30CodeThreadLines`.
+- Other tools can invoke `CodeThread.exe --refresh CODE --open PATH` or use `--refresh CODE --editor-stdin buffer.rs` and close standard input after sending UTF-8. Buffer input is limited to 16 MiB and 15 seconds.
+
+Refresh preserves camera, shape controls, palette and output settings. If the current mode requires unavailable history or a trace, CodeThread uses Architectural mode. The latest update waits while a job is active. Auto-refresh is off by default.
+
+### Connect an editor
+
+In **Activity → IDEs**, choose the editor or use **Add IDE**. Keep the extracted package together. The integrations open a new window unless you connect one for refresh. A folder import sees files on disk. The VS Code and Neovim buffer commands also see unsaved edits. No editor settings are changed automatically.
+
+**Neovim** — Use **Copy Neovim setup** and paste the generated `dofile(...)` line into `init.lua`. Restart Neovim. The plugin uses `vim.system`, `vim.fs.root` and `getregion`. It was tested in headless Neovim 0.13. If you copy the plugin elsewhere, set `vim.g.codethread_exe` to the full executable path before loading it.
+
+- `:CodeThreadBuffer` sends the current buffer over standard input.
+- `:CodeThreadSelection` sends the last visual selection. You can also supply a range such as `:10,30CodeThreadSelection`.
+- `:CodeThreadProject` finds a project marker near the current file and falls back to the working directory. Supply a local directory to override it.
+
+**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-0.3.1.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
+
+**Visual Studio and JetBrains** — Choose the preset, then use **Copy program** and **Copy arguments** to configure an external tool in your IDE. They pass the saved solution or project folder.
+
+**Other editors** — Choose **Add IDE**, enter a unique name and choose how the IDE supplies its input. Enter the IDE's own path variable without quotes. Save, then copy the program and arguments into the editor's external-tool settings. For **Folder of project file**, select a custom project extension to filter the picker if needed. CodeThread scans the parent directory. **Buffer via stdin** needs an editor that can pipe UTF-8 text and close the pipe. Saved profiles can be edited and removed. They live in `%LOCALAPPDATA%\CodeThread\ides.json` and contain the profile name, input type, variable and optional extension.
+
+| Input | Example arguments |
+| --- | --- |
+| Folder, workspace or file | `--open "D:\Projects\Demo"` |
+| Project marker for a custom IDE | `--project-file "D:\Projects\Demo\Demo.myproj"` |
+| Editor text piped to standard input | `--editor-stdin "buffer.lua"` |
+
+### Coverage and privacy
+
+Local VS Code and Sublime Text workspace files can declare several folders. Visual Studio .sln and .slnx files provide project directories. JetBrains .iml files, .idea and .vscode folders, Xcode projects and common build manifests identify containing directories. Scans include other source files in these directories, even if a build configuration excludes them. Open trusted workspace files only. They can reference folders outside their own directory.
+
+Tree-sitter parses Rust, Lua, C, C++, C#, Go, Python, Java, JavaScript, TypeScript and TSX. Modules represent files. Calls are estimated from names, scope and inferred imports. Ambiguous calls may be omitted and dynamic dispatch can be misidentified. Strongly connected groups reveal possible recursion. Source analysis never runs the imported program. Use a recorded trace for actual runtime activity.
+
+Scans stream UTF-8 or BOM-marked UTF-16. Unsupported languages and files over 4 MiB use text analysis. Binary or unreadable files are skipped. The scanner excludes nested symlinks, version-control metadata, common build and dependency folders and names starting with `.env`. Repository .gitignore rules are optional. ZIP imports read entries without extraction, with limits of 100,000 entries, 128 MiB per file and 1 GiB overall. Traces are limited to 128 MiB and sampled to at most 16,384 events.
+
+Analysis and rendering are local. Remote imports contact the selected Git host. Source code, trace arguments, credentials, authors and commit messages are omitted from saved scenes. A scene can still reveal the project basename, fingerprints, structural relationships, change activity and relative timings. Review before sharing.
+
+## Command line
+
+Run these PowerShell examples from the extracted CodeThread directory. Piping the output makes PowerShell wait for the Windows GUI executable.
+
+```powershell
+.\CodeThread.exe --scene Obsidian.json --check-loop --mp4 Weave.mp4 | Out-Host
+.\CodeThread.exe --input .\src --mode architectural --save Source.json --png Source.png --frame 270 | Out-Host
+.\CodeThread.exe --scene Source.json --width 3840 --height 2160 --mp4 Source.mp4 | Out-Host
+.\CodeThread.exe --text "parse input, compile, test and save" --seconds 12 --fps 30 --mp4 Review.mp4 | Out-Host
+.\CodeThread.exe --repo https://github.com/octocat/Hello-World --mode evolution --check-loop --png History.png | Out-Host
+.\CodeThread.exe --trace examples/sample-trace.json --frame 320 --png Trace.png | Out-Host
+.\CodeThread.exe --list-palettes | Out-Host
+.\CodeThread.exe --scene Obsidian.json --palette "Violet Mint" --png Mint.png | Out-Host
+.\CodeThread.exe --scene examples/Violet-Angular.json --width 7680 --height 4320 --preflight | Out-Host
+.\CodeThread.exe --input .\src --ignore --mode architectural --fixed-weave --check-loop | Out-Host
+.\CodeThread.exe --scene Obsidian.json --speed 2 --repeat 3 --fps 60000/1001 --spin -2 --orbits 0,1,0 --mp4 Motion.mp4 | Out-Host
+.\CodeThread.exe --background transparent --palette "Violet Mint" --png Overlay.png | Out-Host
+.\CodeThread.exe --background transparent --seconds 4 --mov Layer.mov | Out-Host
+.\CodeThread.exe --background "#102039" --picture .\assets\CodeThread.png --fit contain --opacity 0.25 --png Still.png | Out-Host
+.\CodeThread.exe --straight 0.5 --square 0.4 --profile-square 0.85 --seconds 2 --fps 24 --sequence Frames | Out-Host
+.\CodeThread.exe --help | Out-Host
+```
+
+Load a scene before applying overrides. CLI renders default to Obsidian Weave unless a scene or trace sets the mode. Use `--mode` to override it, `--private` for configured Git credentials and `--manual-detail` for manual counts. Use even dimensions from 64 to 32768 pixels per axis, 1 to 1000 fps, 1 to 3600 seconds and 1 to 16 launches per loop. The product of filaments, sections and samples must stay at or below four million. Large exports depend on available GPU and system memory, disk space and encoder support. Extreme settings can move the weave outside the frame.
+
+Use `--range TO` or `--range FROM..TO` to select history. For camera movement and automation, try these examples.
+
+```powershell
+.\CodeThread.exe --scene Obsidian.json --camera 0,0,0.94 --camera-sweep 30 --camera-tilt 12 --camera-push 0.08 --camera-cycles 1 --auto-motion 0.65 --seconds 12 --check-loop --mp4 Camera.mp4 | Out-Host
+.\CodeThread.exe --scene examples/Automated-Motion.json --auto-motion 2 --auto-cycles 3 --camera-turns -1 --save Orbit.json | Out-Host
+```
+
+## Build and check
+
+Use a current stable Rust toolchain with the Windows MSVC build tools. The project uses Rust 2024. Tests include GPU rendering and an offscreen editor. These commands use the supplied lockfile.
+
+```powershell
+cargo build --release --locked
+cargo test --release --locked
+cargo clippy --release --locked --all-targets -- -D warnings
+```
+
+The build produces `target\release\CodeThread.exe`. Project loading, analysis, IDE settings and visual mapping live in `src/project.rs`, `src/structure.rs`, `src/ides.rs` and `src/mapping.rs`. Motion and event logic live in `src/scene.rs` and `src/activity.rs`. Rendering uses `src/gpu.rs`, `src/weave.wgsl` and `src/light.wgsl`. The editor and encoder are in `src/studio.rs` and `src/export.rs`. Rebuild after source or shader changes.
+
+
+## Licence
+
+CodeThread is released under the [MIT licence](LICENSE). The Windows package includes third-party licences and font notices. Install FFmpeg and Git separately if you need their features.

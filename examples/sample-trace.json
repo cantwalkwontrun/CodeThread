@@ -1,0 +1,92 @@
+{
+  "traceEvents": [
+    {
+      "name": "Initialise",
+      "pid": 1,
+      "tid": 0,
+      "ts": 0,
+      "dur": 75000,
+      "ph": "X"
+    },
+    {
+      "name": "Route",
+      "pid": 1,
+      "tid": 0,
+      "ts": 75000,
+      "dur": 70000,
+      "ph": "X"
+    },
+    {
+      "name": "Plan",
+      "pid": 1,
+      "tid": 0,
+      "ts": 145000,
+      "dur": 115000,
+      "ph": "X"
+    },
+    {
+      "name": "Parse",
+      "pid": 1,
+      "tid": 1,
+      "ts": 260000,
+      "dur": 195000,
+      "ph": "X"
+    },
+    {
+      "name": "Compile",
+      "pid": 1,
+      "tid": 2,
+      "ts": 275000,
+      "dur": 255000,
+      "ph": "X"
+    },
+    {
+      "name": "Test",
+      "pid": 1,
+      "tid": 3,
+      "ts": 290000,
+      "dur": 144000,
+      "ph": "X"
+    },
+    {
+      "name": "Package",
+      "pid": 1,
+      "tid": 0,
+      "ts": 315000,
+      "dur": 225000,
+      "ph": "X"
+    },
+    {
+      "name": "Verify",
+      "pid": 1,
+      "tid": 0,
+      "ts": 540000,
+      "dur": 76000,
+      "ph": "X"
+    },
+    {
+      "name": "Retry",
+      "pid": 1,
+      "tid": 3,
+      "ts": 616000,
+      "dur": 170000,
+      "ph": "X"
+    },
+    {
+      "name": "Verify",
+      "pid": 1,
+      "tid": 0,
+      "ts": 786000,
+      "dur": 99000,
+      "ph": "X"
+    },
+    {
+      "name": "Save",
+      "pid": 1,
+      "tid": 0,
+      "ts": 885000,
+      "dur": 115000,
+      "ph": "X"
+    }
+  ]
+}

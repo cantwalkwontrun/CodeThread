@@ -1,0 +1,90 @@
+-- Load from init.lua with dofile, or put this file in your Neovim plugin directory.
+-- vim.g.codethread_exe may be set before loading a standalone copy.
+local script = debug.getinfo(1, 'S').source:sub(2)
+local packaged = vim.fn.fnamemodify(script, ':p:h:h:h:h') .. '/CodeThread.exe'
+local api = vim.api
+local target, automatic = nil, false
+local function run(args, input)
+  local exe = vim.g.codethread_exe or packaged
+  if vim.fn.executable(exe) ~= 1 then
+    error('Set vim.g.codethread_exe to the full path of CodeThread.exe')
+  end
+  if target then
+    table.insert(args, 1, target)
+    table.insert(args, 1, '--refresh')
+  end
+  table.insert(args, 1, exe)
+  vim.system(args, { stdin = input, stdout = false, detach = true }, function(res)
+    if res.code ~= 0 then
+      vim.schedule(function()
+        automatic = false
+        vim.notify('CodeThread failed to open. ' .. (res.stderr or ''), vim.log.levels.ERROR)
+      end)
+    end
+  end)
+end
+
+local function send(lines, newline)
+  local text = table.concat(lines, '\n')
+  if not text:find('%S') then error('Choose a non-empty buffer or selection') end
+  local name = vim.fn.expand('%:t')
+  if vim.fn.fnamemodify(name, ':e') == '' then
+    local ext = ({rust='rs', javascript='js', typescript='ts', python='py',
+                  typescriptreact='tsx', javascriptreact='jsx', cs='cs'})[vim.bo.filetype]
+    name = 'buffer.' .. (ext or vim.bo.filetype)
+  end
+  run({'--editor-stdin', name}, text .. (newline and '\n' or ''))
+end
+
+api.nvim_create_user_command('CodeThreadBuffer', function()
+  send(api.nvim_buf_get_lines(0, 0, -1, false), vim.bo.endofline)
+end, {desc = 'Visualise current buffer including unsaved changes'})
+
+api.nvim_create_user_command('CodeThreadSelection', function(opts)
+  local first, last = vim.fn.getpos("'<"), vim.fn.getpos("'>")
+  if first[2] > 0 and opts.range == 0 then
+    send(vim.fn.getregion(first, last, {
+      type = vim.fn.visualmode(), exclusive = vim.o.selection == 'exclusive'
+    }), false)
+  elseif opts.range > 0 then
+    send(api.nvim_buf_get_lines(0, opts.line1 - 1, opts.line2, false), false)
+  else
+    error('Make a visual selection or supply a line range')
+  end
+end, {range = true, desc = 'Visualise selected text or a range of lines'})
+
+api.nvim_create_user_command('CodeThreadProject', function(opts)
+  local root = opts.args
+  if root == '' then
+    root = vim.fs.root(0, {'.git', 'Cargo.toml', 'go.mod', 'package.json', 'pyproject.toml',
+      'CMakeLists.txt', 'pom.xml', 'build.gradle', 'build.gradle.kts', '.idea', '.vscode', 'init.lua'})
+      or vim.fn.getcwd()
+  end
+  root = vim.fn.fnamemodify(root, ':p')
+  if vim.fn.isdirectory(root) == 0 then error('Choose a local project folder') end
+  run({'--open', vim.fs.normalize(root)})
+end, {nargs = '?', complete = 'dir', desc = 'Visualise the saved project or a chosen folder'})
+
+
+api.nvim_create_user_command('CodeThreadLines', function(opts)
+  send(api.nvim_buf_get_lines(0, opts.line1 - 1, opts.line2, false), false)
+end, {range = true, desc = 'Visualise complete lines'})
+api.nvim_create_user_command('CodeThreadConnect', function()
+  local code = vim.fn.inputsecret('Paste CodeThread window code: ')
+  if not code:match('^%d+%-%x+$') or #code:match('%x+$') ~= 32 then error('Invalid window code') end
+  target, automatic = code, false
+end, {})
+api.nvim_create_user_command('CodeThreadDisconnect', function() target, automatic = nil, false end, {})
+api.nvim_create_user_command('CodeThreadAuto', function()
+  if not target then error('Connect to a CodeThread window first') end
+  automatic = not automatic
+  vim.notify('CodeThread refresh on save ' .. (automatic and 'enabled' or 'disabled'))
+end, {})
+api.nvim_create_autocmd('BufWritePost', {
+  group = api.nvim_create_augroup('CodeThreadRefresh', {clear=true}),
+  callback = function(args)
+    if automatic and target and args.buf == api.nvim_get_current_buf() then
+      vim.cmd('CodeThreadBuffer')
+    end
+  end,
+})

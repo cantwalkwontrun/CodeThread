@@ -1,0 +1,466 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+};
+use tree_sitter::{Language, Node, Parser};
+
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Module {
+    pub key: u64,
+    pub functions: u32,
+    pub classes: u32,
+    pub branches: u32,
+    pub calls: u32,
+    pub imports: u32,
+    pub entries: u32,
+    pub parallel: u32,
+    pub recursive: u32,
+    pub incoming: u32,
+    pub bytes: u64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Edge {
+    pub from: usize,
+    pub to: usize,
+    pub calls: u32,
+    pub imports: u32,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Function {
+    pub module: usize,
+    pub branches: u32,
+    pub incoming: u32,
+    pub entry: bool,
+    pub recursive: bool,
+    pub parallel: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pulse {
+    pub start: f32,
+    pub duration: f32,
+    pub from: usize,
+    pub to: usize,
+    pub lane: usize,
+    pub strength: f32,
+    pub reverse: bool,
+}
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    #[serde(skip)]
+    pub local: Local,
+    pub coverage: Vec<[usize; 2]>,
+    pub trace_threads: Vec<usize>,
+    pub modules: Vec<Module>,
+    pub functions: Vec<Function>,
+    pub edges: Vec<Edge>,
+    pub links: Vec<(usize, usize)>,
+    pub parsed: usize,
+    pub partial: usize,
+    pub languages: BTreeMap<String, u32>,
+    pub commits: Vec<Pulse>,
+    pub trace: Vec<Pulse>,
+    pub recorded: usize,
+    pub threads: usize,
+    pub history_note: String,
+}
+// Inspection labels stay in memory and never enter a saved scene or renderer equality.
+#[derive(Debug, Default, Clone)]
+pub struct Local {
+    pub branches: Vec<String>,
+    pub folder: Option<std::path::PathBuf>,
+    pub url: Option<String>,
+    pub roots: Vec<String>,
+    pub included: Vec<String>,
+    pub excluded: Vec<String>,
+    pub paths: Vec<String>,
+    pub scopes: Vec<String>,
+    pub trace: Vec<String>,
+    pub thread_names: Vec<String>,
+    pub commits: Vec<String>,
+}
+impl PartialEq for Local {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+pub fn hash(s: &str) -> u64 {
+    s.bytes().fold(0xcbf29ce484222325, |h, b| {
+        (h ^ b as u64).wrapping_mul(1099511628211)
+    })
+}
+pub fn language(path: &Path) -> Option<(&'static str, Language)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let (name, l) = match ext.as_str() {
+        "lua" => ("Lua", tree_sitter_lua::LANGUAGE),
+        "rs" => ("Rust", tree_sitter_rust::LANGUAGE),
+        "js" | "jsx" | "cjs" | "mjs" => ("JavaScript", tree_sitter_javascript::LANGUAGE),
+        "ts" | "cts" | "mts" => ("TypeScript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        "tsx" => ("TSX", tree_sitter_typescript::LANGUAGE_TSX),
+        "py" | "pyi" | "pyw" => ("Python", tree_sitter_python::LANGUAGE),
+        "go" => ("Go", tree_sitter_go::LANGUAGE),
+        "java" => ("Java", tree_sitter_java::LANGUAGE),
+        "cs" => ("C#", tree_sitter_c_sharp::LANGUAGE),
+        "c" | "h" => ("C", tree_sitter_c::LANGUAGE),
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => ("C++", tree_sitter_cpp::LANGUAGE),
+        _ => return None,
+    };
+    Some((name, l.into()))
+}
+
+#[derive(Default)]
+pub struct Index {
+    pub profile: Profile,
+    langs: Vec<&'static str>,
+    defs: HashMap<String, Vec<usize>>,
+    calls: Vec<(usize, Option<usize>, String)>,
+    modules: HashMap<String, Vec<usize>>,
+    imports: Vec<(usize, String)>,
+}
+fn words(s: &str) -> impl DoubleEndedIterator<Item = &str> {
+    s.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+        .filter(|s| !s.is_empty())
+}
+fn field<'a>(n: Node<'_>, key: &str, src: &'a str) -> Option<&'a str> {
+    src.get(n.child_by_field_name(key)?.byte_range())
+}
+fn name<'a>(n: Node<'_>, s: &'a str) -> Option<&'a str> {
+    if let Some(v) = field(n, "name", s) {
+        return Some(v);
+    }
+    if let Some(mut d) = n.child_by_field_name("declarator") {
+        while let Some(next) = d.child_by_field_name("declarator") {
+            d = next;
+        }
+        return words(s.get(d.byte_range())?).next_back();
+    }
+    let parent = n.parent()?;
+    field(parent, "name", s).or_else(|| field(parent, "key", s))
+}
+impl Index {
+    pub fn add(&mut self, path: &str, text: &str, bytes: u64) {
+        let p = Path::new(path);
+        let mid = self.profile.modules.len();
+        self.profile.local.paths.push(path.to_owned());
+        self.langs.push(match language(p).map(|x| x.0) {
+            Some("JavaScript" | "TypeScript" | "TSX") => "JS",
+            Some("C" | "C++") => "C",
+            Some(l) => l,
+            None => "Text",
+        });
+        self.profile.modules.push(Module {
+            key: hash(path),
+            bytes,
+            ..Default::default()
+        });
+        if let Some(stem) = p.file_stem().and_then(|v| v.to_str()) {
+            let stem = if matches!(stem, "mod" | "index" | "__init__") {
+                p.parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|d| d.to_str())
+                    .unwrap_or(stem)
+            } else {
+                stem
+            };
+            self.modules.entry(stem.to_owned()).or_default().push(mid);
+        }
+        let Some((lang, l)) = language(p) else { return };
+        if text.is_empty() {
+            self.profile.partial += 1;
+            return;
+        }
+        let mut parser = Parser::new();
+        if parser.set_language(&l).is_err() {
+            self.profile.partial += 1;
+            return;
+        }
+        let Some(tree) = parser.parse(text, None) else {
+            self.profile.partial += 1;
+            return;
+        };
+        self.profile.parsed += 1;
+        if tree.root_node().has_error() {
+            self.profile.partial += 1;
+        }
+        *self.profile.languages.entry(lang.into()).or_default() += 1;
+        let m = &mut self.profile.modules[mid];
+        let mut stack = vec![(tree.root_node(), None::<usize>)];
+        while let Some((n, mut owner)) = stack.pop() {
+            let kind = n.kind();
+            match kind {
+                "function_item"
+                | "function_definition"
+                | "function_declaration"
+                | "function_expression"
+                | "arrow_function"
+                | "generator_function_declaration"
+                | "method_definition"
+                | "method_declaration"
+                | "constructor_declaration"
+                | "local_function_statement"
+                | "closure_expression"
+                | "lambda_expression" => {
+                    let nm = name(n, text).unwrap_or("");
+                    let entry = matches!(
+                        nm,
+                        "main" | "Main" | "WinMain" | "wmain" | "start" | "__main__"
+                    );
+                    let id = self.profile.functions.len();
+                    if !nm.is_empty() {
+                        self.defs.entry(nm.to_owned()).or_default().push(id);
+                    }
+                    self.profile.functions.push(Function {
+                        module: mid,
+                        branches: 0,
+                        incoming: 0,
+                        entry,
+                        recursive: false,
+                        parallel: false,
+                    });
+                    m.functions += 1;
+                    m.entries += u32::from(entry);
+                    owner = Some(id);
+                }
+                "class_definition"
+                | "class_declaration"
+                | "class_specifier"
+                | "struct_item"
+                | "struct_specifier"
+                | "struct_declaration"
+                | "interface_declaration"
+                | "trait_item"
+                | "record_declaration"
+                | "struct_type" => m.classes += 1,
+                "if_expression"
+                | "if_statement"
+                | "elif_clause"
+                | "match_arm"
+                | "case_clause"
+                | "case_statement"
+                | "switch_case"
+                | "switch_section"
+                | "switch_label"
+                | "for_statement"
+                | "for_expression"
+                | "while_expression"
+                | "while_statement"
+                | "loop_expression"
+                | "catch_clause"
+                | "except_clause"
+                | "conditional_expression"
+                | "ternary_expression"
+                | "for_in_statement"
+                | "expression_case" => {
+                    m.branches += 1;
+                    if let Some(f) = owner {
+                        self.profile.functions[f].branches += 1
+                    }
+                }
+                "call"
+                | "function_call"
+                | "call_expression"
+                | "invocation_expression"
+                | "method_invocation"
+                | "macro_invocation"
+                | "object_creation_expression" => {
+                    m.calls += 1;
+                    let callee = field(n, "function", text)
+                        .or_else(|| field(n, "name", text))
+                        .or_else(|| field(n, "macro", text))
+                        .or_else(|| field(n, "type", text))
+                        .unwrap_or_default();
+                    let func = words(callee.split('<').next().unwrap_or(""))
+                        .next_back()
+                        .unwrap_or("");
+                    if matches!(
+                        func,
+                        "spawn"
+                            | "spawn_blocking"
+                            | "join"
+                            | "gather"
+                            | "create_task"
+                            | "Promise"
+                            | "parallel"
+                            | "thread"
+                            | "Task"
+                            | "async"
+                    ) {
+                        m.parallel += 1;
+                        if let Some(f) = owner {
+                            self.profile.functions[f].parallel = true;
+                        }
+                    }
+                    if func == "require" || func == "import" {
+                        m.imports += 1;
+                        if let Some(arg) = field(n, "arguments", text) {
+                            self.imports.push((mid, arg.to_owned()));
+                        }
+                    } else if !func.is_empty() {
+                        self.calls.push((mid, owner, func.to_owned()))
+                    }
+                }
+                "await" | "await_expression" | "go_statement" | "async_block" | "async" => {
+                    m.parallel += 1;
+                    if let Some(f) = owner {
+                        self.profile.functions[f].parallel = true;
+                    }
+                }
+                "use_declaration"
+                | "import_statement"
+                | "import_from_statement"
+                | "import_declaration"
+                | "import_spec"
+                | "preproc_include"
+                | "using_directive"
+                | "mod_item" => {
+                    if !(lang == "Go" && kind == "import_declaration"
+                        || kind == "mod_item" && n.child_by_field_name("body").is_some())
+                    {
+                        m.imports += 1;
+                        let import = field(n, "source", text)
+                            .or_else(|| field(n, "path", text))
+                            .or_else(|| field(n, "module_name", text))
+                            .or_else(|| field(n, "argument", text))
+                            .or_else(|| field(n, "name", text))
+                            .unwrap_or(&text[n.byte_range()]);
+                        self.imports.push((mid, import.to_owned()));
+                    }
+                }
+                "comparison_operator"
+                    if lang == "Python" && text[n.byte_range()].contains("__main__") =>
+                {
+                    m.entries += 1
+                }
+                _ => {}
+            }
+            let mut cursor = n.walk();
+            if cursor.goto_first_child() {
+                loop {
+                    let child = cursor.node();
+                    if child.is_named() || child.kind() == "async" {
+                        stack.push((child, owner));
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    pub fn finish(mut self) -> Profile {
+        let mut edges = BTreeMap::<(usize, usize), (u32, u32)>::new();
+        let mut imports = HashSet::new();
+        for (from, s) in self.imports {
+            let spec = s
+                .trim()
+                .trim_matches(|c| matches!(c, '(' | ')' | '\'' | '"' | '<' | '>' | ';'));
+            let spec = spec
+                .strip_prefix("import ")
+                .unwrap_or(spec)
+                .split(" as ")
+                .next()
+                .unwrap_or(spec);
+            let head = spec.split("::{").next().unwrap_or(spec);
+            let path = head.rsplit('/').next().unwrap_or(head);
+            let key = if head.contains("::") {
+                head.rsplit("::")
+                    .find(|x| self.modules.contains_key(*x))
+                    .unwrap_or("")
+            } else if matches!(self.langs[from], "C" | "JS") {
+                path.split('.').next().unwrap_or("")
+            } else {
+                path.rsplit('.').next().unwrap_or("")
+            };
+            if let Some(ids) = self.modules.get(key) {
+                let mut candidates = ids
+                    .iter()
+                    .copied()
+                    .filter(|&i| i != from && self.langs[i] == self.langs[from]);
+                if let Some(to) = candidates.next()
+                    && candidates.next().is_none()
+                    && imports.insert((from, to))
+                {
+                    edges.entry((from, to)).or_default().1 += 1;
+                }
+            }
+        }
+        for (from, owner, name) in self.calls {
+            let Some(ids) = self.defs.get(&name) else {
+                continue;
+            };
+            let mut possible = ids.iter().copied().filter(|&id| {
+                let m = self.profile.functions[id].module;
+                self.langs[m] == self.langs[from]
+                    && (m == from
+                        || imports.contains(&(from, m))
+                        || matches!(self.langs[from], "Go" | "C" | "C#" | "Java" | "Rust"))
+            });
+            let target = possible.next().filter(|_| possible.next().is_none());
+            let Some(id) = target else { continue };
+            let func = &mut self.profile.functions[id];
+            func.incoming += 1;
+            let to = func.module;
+            self.profile.modules[to].incoming += 1;
+            edges.entry((from, to)).or_default().0 += 1;
+            if let Some(parent) = owner {
+                self.profile.links.push((parent, id));
+            }
+        }
+        // Strongly connected components identify both direct and mutual recursion.
+        let mut graph = petgraph::graph::DiGraph::<(), ()>::new();
+        for _ in &self.profile.functions {
+            graph.add_node(());
+        }
+        for &(a, b) in &self.profile.links {
+            graph.add_edge((a as u32).into(), (b as u32).into(), ());
+            if a == b {
+                self.profile.functions[a].recursive = true;
+            }
+        }
+        for component in petgraph::algo::kosaraju_scc(&graph) {
+            if component.len() > 1 {
+                for id in component {
+                    self.profile.functions[id.index()].recursive = true;
+                }
+            }
+        }
+        for f in &self.profile.functions {
+            if f.recursive {
+                self.profile.modules[f.module].recursive += 1;
+            }
+        }
+        self.profile.edges = edges
+            .into_iter()
+            .map(|((from, to), (calls, imports))| Edge {
+                from,
+                to,
+                calls,
+                imports,
+            })
+            .collect();
+        self.profile
+    }
+}
+
+impl Profile {
+    pub fn validate(&self) -> Result<(), String> {
+        let n = self.modules.len();
+        let f = self.functions.len();
+        if self.functions.iter().any(|x| x.module >= n)
+            || self.edges.iter().any(|x| x.from >= n || x.to >= n)
+            || self.links.iter().any(|&(a, b)| a >= f || b >= f)
+            || self.trace.iter().chain(&self.commits).any(|p| {
+                p.from >= n
+                    || p.to >= n
+                    || p.lane >= 4
+                    || !p.strength.is_finite()
+                    || !(0.0..=1.0).contains(&p.start)
+                    || !(0.0..=1.0).contains(&p.duration)
+            })
+        {
+            return Err("Invalid graph or timeline in scene".into());
+        }
+        Ok(())
+    }
+}

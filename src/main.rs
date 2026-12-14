@@ -1,0 +1,418 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+mod activity;
+mod background;
+mod brand;
+mod bridge;
+mod camera;
+use background::{Background, Fit, Picture};
+mod export;
+mod gpu;
+mod ides;
+mod mapping;
+mod palettes;
+mod project;
+#[cfg(test)]
+mod regressions;
+mod scene;
+mod structure;
+mod studio;
+use scene::Scene;
+use std::path::{Path, PathBuf};
+const USAGE: &str = "CodeThread 0.3.1   •   Obsidian Weave\nRun without options for the editor.\n--scene FILE.json   --input PATH_OR_ZIP   --repo HTTPS_URL   --private   --trace JSON\n--open PATH   --project-file PATH (open parent folder in editor)   --editor-stdin FILENAME (source on stdin)\n--mode obsidian|architectural|execution|evolution   --manual-detail   --text STRING\n--list-palettes   --palette NAME\n--width N   --height N   --seconds N   --fps N   --seed N\n--filaments N   --sections N   --samples N   --cycles N   --crf N\n--save FILE.json   --png FILE.png   --frame N   --mp4 FILE.mp4\n--background vignette|solid|#RRGGBB|transparent   --picture IMAGE   --fit cover|contain|stretch   --opacity 0..1\n--fps 1..1000 or 60000/1001   --speed 0.125..32   --auto-motion 0..4   --auto-cycles 1..16\n--camera YAW,TILT,ZOOM   --camera-sweep DEGREES   --camera-tilt DEGREES   --camera-push 0..0.8   --camera-cycles N   --camera-turns N   --repeat 1..100\n--twist N   --drift N   --rotation XW,YZ,ZW   --spin N   --orbits XW,YZ,ZW   --swings XW,YZ,ZW   --straight 0..1   --square 0..1   --profile-square 0..1\n--fixed-weave   --branch NAME   --range TO|FROM..TO   --ignore   --refresh CODE --open PATH\n--sequence NEW_FOLDER   --mov ALPHA.mov   --preflight   --check-loop\nExisting output files are protected.";
+fn main() {
+    let first = std::env::args_os().nth(1);
+    if first.is_none()
+        || first.as_deref() == Some(std::ffi::OsStr::new("--open"))
+        || first.as_deref() == Some(std::ffi::OsStr::new("--project-file"))
+        || first.as_deref() == Some(std::ffi::OsStr::new("--editor-stdin"))
+    {
+        let marker = first.as_deref() == Some(std::ffi::OsStr::new("--project-file"));
+        let input = std::env::args_os().nth(2).map(|path| {
+            let path = PathBuf::from(path);
+            let path = if marker {
+                ides::marker(&path)
+            } else {
+                Ok(path)
+            };
+            (path, first.is_some_and(|v| v == "--editor-stdin"))
+        });
+        if let Err(e) = studio::run(input) {
+            let _ = rfd::MessageDialog::new()
+                .set_title("CodeThread")
+                .set_description(e)
+                .show();
+        }
+        return;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(pid: u32) -> i32;
+        }
+        unsafe {
+            AttachConsole(u32::MAX);
+        }
+    }
+    if let Err(e) = cli() {
+        eprintln!("CodeThread: {e}");
+        std::process::exit(1);
+    }
+}
+fn cli() -> Result<(), String> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--refresh") {
+        let [_, token, flag, path] = args.as_slice() else {
+            return Err("Use --refresh CODE --open PATH or --editor-stdin NAME.".into());
+        };
+        let data = match flag.as_str() {
+            "--editor-stdin" => Some(bridge::read(
+                std::io::stdin(),
+                &Default::default(),
+                std::time::Duration::from_secs(15),
+            )?),
+            "--open" => None,
+            _ => return Err("Invalid refresh type".into()),
+        };
+        return bridge::send(
+            token,
+            &bridge::Snapshot {
+                path: path.clone(),
+                data,
+            },
+        );
+    }
+    let mut s = Scene::default();
+    let mut frame = 0;
+    let mut still = None;
+    let mut movie = None;
+    let mut mov = false;
+    let mut save = None;
+    let mut check = false;
+    let mut preflight = false;
+    let mut sequence = None;
+    let mut opts = args.iter();
+    let mut auth = false;
+    let mut opt = project::Options::default();
+    while let Some(flag) = opts.next() {
+        match flag.as_str() {
+            "--private" => auth = true,
+            "--ignore" => opt.ignore = true,
+            "--branch" => opt.branch = opts.next().ok_or("Missing branch")?.clone(),
+            "--range" => opt.range = opts.next().ok_or("Missing range")?.clone(),
+            "--preflight" | "--fixed-weave" => {}
+            "--manual-detail" | "--list-palettes" | "--check-loop" => {}
+            _ => {
+                opts.next();
+            }
+        }
+    }
+    let mut mode = None;
+    let mut manual = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--help" || arg == "-h" {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        if arg == "--list-palettes" {
+            for item in palettes::library() {
+                println!("{}", item.name);
+            }
+            return Ok(());
+        }
+        if arg == "--preflight" {
+            preflight = true;
+            continue;
+        }
+        if arg == "--check-loop" {
+            check = true;
+            continue;
+        }
+        if arg == "--fixed-weave" {
+            s.fixed_weave = true;
+            continue;
+        }
+        if arg == "--ignore" {
+            continue;
+        }
+        if arg == "--private" {
+            continue;
+        }
+        if arg == "--manual-detail" {
+            manual = true;
+            continue;
+        }
+        let v = iter
+            .next()
+            .ok_or_else(|| format!("Missing value for {arg}"))?;
+        let num = || v.parse::<u32>().map_err(|_| format!("Bad number {v}"));
+        match arg.as_str() {
+            "--branch" | "--range" => {}
+            "--scene" => s = export::load(Path::new(v))?,
+            "--input" if !v.starts_with("https://") => {
+                s.workflow = activity::scan_options(Path::new(v), &opt, || false)?
+            }
+            "--input" | "--repo" => s.workflow = project::remote(v, auth, &opt, || false)?,
+            "--trace" => {
+                s.workflow = project::trace(Path::new(v), || false)?;
+                s.mode = mapping::Mode::Execution;
+            }
+            "--mode" => {
+                mode = Some(match v.to_ascii_lowercase().as_str() {
+                    "obsidian" => mapping::Mode::Obsidian,
+                    "architectural" => mapping::Mode::Architectural,
+                    "execution" => mapping::Mode::Execution,
+                    "evolution" => mapping::Mode::Evolution,
+                    _ => return Err("Unknown mode".into()),
+                })
+            }
+            "--text" => s.workflow = activity::from_text(v)?,
+            "--palette" => {
+                s.palette = palettes::library()
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(v))
+                    .ok_or("Unknown colour set. Use --list-palettes.")?
+                    .colours
+            }
+            "--width" => s.width = num()?,
+            "--height" => s.height = num()?,
+            "--seed" => s.seed = num()?,
+            "--seconds" => s.seconds = num()?,
+            "--fps" => s.set_rate(v)?,
+            "--sequence" => sequence = Some(PathBuf::from(v)),
+            "--repeat" => s.repeats = num()?,
+            "--auto-motion" => s.auto_motion = v.parse().map_err(|_| "Bad automation strength")?,
+            "--auto-cycles" => s.auto_cycles = v.parse().map_err(|_| "Bad automation cycles")?,
+            "--speed" => s.speed = v.parse().map_err(|_| "Bad speed")?,
+            "--straight" => s.straight = v.parse().map_err(|_| "Bad straightness")?,
+            "--square" => s.square = v.parse().map_err(|_| "Bad squareness")?,
+            "--profile-square" => s.profile_square = v.parse().map_err(|_| "Bad cross section")?,
+            "--twist" => s.twist = v.parse().map_err(|_| "Bad twist")?,
+            "--drift" => s.motion = v.parse().map_err(|_| "Bad drift")?,
+            "--camera-sweep" | "--camera-tilt" | "--camera-push" | "--camera-cycles"
+            | "--camera-turns" => {
+                s.camera.automate = true;
+                match arg.as_str() {
+                    "--camera-sweep" => s.camera.sweep = v.parse().map_err(|_| "Bad sweep")?,
+                    "--camera-tilt" => s.camera.lift = v.parse().map_err(|_| "Bad tilt")?,
+                    "--camera-push" => s.camera.push = v.parse().map_err(|_| "Bad zoom amount")?,
+                    "--camera-cycles" => s.camera.cycles = num()?,
+                    _ => s.camera.turns = v.parse().map_err(|_| "Bad camera turns")?,
+                }
+            }
+            "--rotation" | "--camera" => {
+                let triple = v
+                    .split(',')
+                    .map(str::parse::<f32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "Use degrees separated by commas")?
+                    .try_into()
+                    .map_err(|_| "Expected three values")?;
+                if arg == "--camera" {
+                    s.camera.view = triple;
+                    s.camera.replay = false;
+                } else {
+                    s.rotation = triple;
+                }
+            }
+            "--spin" => s.spin = v.parse().map_err(|_| "Bad spin")?,
+            "--orbits" | "--swings" => {
+                let values = v
+                    .split(',')
+                    .map(str::parse::<i32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "Use three comma-separated integers")?
+                    .try_into()
+                    .map_err(|_| "Expected three plane values")?;
+                if arg == "--orbits" {
+                    s.orbits = values
+                } else {
+                    s.swings = values
+                }
+            }
+            "--frame" => frame = num()?,
+            "--filaments" => {
+                s.filaments = num()?;
+                manual = true;
+            }
+            "--samples" => s.samples = num()?,
+            "--sections" => {
+                s.sections = num()?;
+                manual = true;
+            }
+            "--cycles" => s.cycles = num()?,
+            "--crf" => s.crf = num()?,
+            "--png" => still = Some(PathBuf::from(v)),
+            "--mov" | "--mp4" => {
+                mov = arg == "--mov";
+                movie = Some(PathBuf::from(v));
+            }
+            "--background" => {
+                s.background = match v.to_lowercase().as_str() {
+                    "transparent" => Background::Transparent,
+                    "vignette" => Background::Vignette,
+                    "solid" => Background::Solid,
+                    _ => {
+                        s.palette[0] = palettes::parse_colour(v)
+                            .ok_or("Use #RRGGBB, solid, vignette or transparent")?;
+                        Background::Solid
+                    }
+                };
+                s.picture = None;
+            }
+            "--picture" => {
+                s.picture = Some(Picture::load(Path::new(v))?);
+                s.background = Background::Picture;
+            }
+            "--opacity" => s.picture_opacity = v.parse().map_err(|_| "Bad opacity")?,
+            "--fit" => {
+                s.fit = match v.as_str() {
+                    "cover" => Fit::Cover,
+                    "contain" => Fit::Contain,
+                    "stretch" => Fit::Stretch,
+                    _ => return Err("Use cover, contain or stretch".into()),
+                }
+            }
+            "--save" => save = Some(PathBuf::from(v)),
+            _ => return Err(format!("Unknown option {arg}. {USAGE}")),
+        }
+    }
+    if let Some(m) = mode {
+        s.mode = m;
+    }
+    if manual {
+        s.auto_detail = false;
+    }
+    if movie.is_some() && mov != (s.background == Background::Transparent) {
+        return Err("Use --mov for transparent video or --mp4 with an opaque background.".into());
+    }
+    s.validate()?;
+    let p = &s.workflow.profile;
+    let (sections, strands) = s.counts();
+    println!(
+        "{} | {} files, {} parsed, {} functions, {} resolved calls, {} commits, {} trace events | {} sections, {} filaments",
+        s.mode.label(),
+        s.workflow.files,
+        p.parsed,
+        p.functions.len(),
+        p.edges.iter().map(|edge| edge.calls as u64).sum::<u64>(),
+        p.commits.len(),
+        p.recorded,
+        sections,
+        strands
+    );
+    if !p.history_note.is_empty() {
+        println!("{}", p.history_note);
+    }
+    for (thread, [count, kept]) in p.coverage.iter().enumerate().take(64) {
+        println!("Thread {} · {kept} / {count} events", thread + 1);
+    }
+    let cancel = &std::sync::atomic::AtomicBool::new(false);
+    if let Some(p) = save {
+        export::save(&p, &s)?;
+    }
+    if preflight {
+        println!("{}", export::estimate(&s));
+        println!("{}", export::preflight(&s, |_| true, cancel)?);
+    }
+    if still.is_some() || movie.is_some() || check || sequence.is_some() {
+        let mut r = gpu::Renderer::new()?;
+        if check {
+            println!("{}", export::check_loop(&s, &mut r, cancel)?);
+        }
+        if let Some(path) = sequence {
+            export::sequence(&path, &s, &mut r, |_| true, cancel)?;
+        }
+        if let Some(p) = still {
+            export::still(&p, &s, &mut r, frame, cancel)?;
+        }
+        if let Some(p) = movie {
+            export::movie(
+                &p,
+                &s,
+                &mut r,
+                |i| {
+                    if i.is_multiple_of(s.rate().round() as u32) {
+                        println!("{i}/{}", s.total());
+                    }
+                    true
+                },
+                cancel,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reference_defaults() {
+        let s = Scene::default();
+        assert_eq!(s, export::load(Path::new("Obsidian.json")).unwrap());
+        assert_eq!(
+            (s.seed, s.count(), s.filaments, s.sections),
+            (7389, 1080, 164, 12)
+        );
+        assert_eq!(s.phase(s.count()), s.phase(0));
+        assert_ne!(s.phase(s.count() - 1), s.phase(0));
+        assert!(s.validate().is_ok());
+    }
+    #[test]
+    fn import_changes_activity() {
+        let a = activity::from_text("fn f() { return 99; }").unwrap();
+        let b = activity::from_text("if verify then retry retry save").unwrap();
+        assert_ne!(a.weights, b.weights);
+        assert_eq!(b.repeats, 1);
+        assert_eq!(
+            b,
+            activity::from_text("if verify then retry retry save").unwrap()
+        );
+        assert!(activity::from_text("   ").is_err());
+        assert!(activity::scan(Path::new("src")).unwrap().tokens > 500);
+    }
+    #[test]
+    fn activity_repeats() {
+        let w = activity::Workflow::default();
+        let mut lanes = [false; 4];
+        let mut back = false;
+        for i in 0..1080 {
+            let p = i as f32 / 1080.;
+            let events = w.events(p, 4);
+            assert!(!events.is_empty());
+            for e in events {
+                if (7.0..9.0).contains(&e.position) && !e.reverse {
+                    lanes[e.lane] = true;
+                }
+                back |= e.reverse;
+            }
+        }
+        assert_eq!(lanes, [true; 4]);
+        assert!(back);
+        for (a, b) in w.events(0., 4).iter().zip(w.events(1., 4)) {
+            assert_eq!(a.position, b.position);
+            assert_eq!(a.lane, b.lane);
+        }
+    }
+    #[test]
+    fn renderer() {
+        let mut gpu = gpu::Renderer::new().unwrap();
+        let mut s = Scene {
+            width: 656,
+            height: 368,
+            ..Scene::default()
+        };
+        let first = gpu.draw(&s, 0).unwrap();
+        assert_eq!(first, gpu.draw(&s, s.count()).unwrap());
+        assert_ne!(first, gpu.draw(&s, 1).unwrap());
+        s.workflow = activity::from_text("if x > 7 then retry").unwrap();
+        assert_ne!(first, gpu.draw(&s, 0).unwrap());
+        s.height = 367;
+        assert!(gpu.draw(&s, 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod project_tests;

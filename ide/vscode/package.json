@@ -1,0 +1,68 @@
+{
+  "name": "codethread-local",
+  "displayName": "CodeThread",
+  "description": "Visualise the active buffer, selected text or local project in the CodeThread desktop editor.",
+  "version": "0.3.1",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/cantwalkwontrun/CodeThread.git", "directory": "ide/vscode" },
+  "publisher": "codethread-local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization"
+  ],
+  "files": ["extension.js", "icon.png", "LICENSE", "README.md"],
+  "main": "./extension.js",
+  "icon": "icon.png",
+  "extensionKind": [
+    "ui"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "codethread.buffer",
+        "category": "CodeThread",
+        "title": "Visualise active file"
+      },
+      {
+        "command": "codethread.selection",
+        "category": "CodeThread",
+        "title": "Visualise selection"
+      },
+      {
+        "command": "codethread.project",
+        "category": "CodeThread",
+        "title": "Visualise project"
+      },
+      {
+        "command": "codethread.choose",
+        "category": "CodeThread",
+        "title": "Choose CodeThread.exe"
+      },
+      {
+        "command": "codethread.connect",
+        "title": "Connect to window",
+        "category": "CodeThread"
+      },
+      {
+        "command": "codethread.disconnect",
+        "title": "Disconnect window",
+        "category": "CodeThread"
+      },
+      {
+        "command": "codethread.auto",
+        "title": "Toggle refresh on save",
+        "category": "CodeThread"
+      }
+    ]
+  }
+}

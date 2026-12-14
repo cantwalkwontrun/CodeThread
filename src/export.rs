@@ -1,0 +1,526 @@
+use crate::{gpu::Renderer, scene::Scene};
+use std::{
+    fs::File,
+    io::{Read, Seek, Write},
+    path::Path,
+    process::{ChildStdin, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+fn check(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        Err("Export cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn destination(path: &Path) -> Result<&Path, String> {
+    if path.try_exists().map_err(|e| e.to_string())? {
+        return Err("File exists. Choose a new filename.".into());
+    }
+    Ok(path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new(".")))
+}
+
+// Stage next to the destination so a completed file can be committed in one
+// no-overwrite operation. A failed encoder or cancelled write leaves no PNG.
+fn write_new(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut tmp = tempfile::NamedTempFile::new_in(destination(path)?).map_err(|e| e.to_string())?;
+    write(tmp.as_file_mut())?;
+    tmp.into_temp_path()
+        .persist_noclobber(path)
+        .map_err(|e| e.error.to_string())
+}
+
+pub fn save(path: &Path, s: &Scene) -> Result<(), String> {
+    s.validate()?;
+    s.workflow.profile.validate()?;
+    let json = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
+    write_new(path, |out| out.write_all(&json).map_err(|e| e.to_string()))
+}
+pub fn load(path: &Path) -> Result<Scene, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let s: Scene = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    s.validate()?;
+    s.workflow.profile.validate()?;
+    Ok(s)
+}
+pub fn still(
+    path: &Path,
+    s: &Scene,
+    r: &mut Renderer,
+    frame: u32,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    s.validate()?;
+    check(cancel)?;
+    write_new(path, |file| {
+        let mut enc = png::Encoder::new(file, s.width, s.height);
+        enc.set_color(png::ColorType::Rgba);
+        let mut w = enc.write_header().map_err(|e| e.to_string())?;
+        {
+            let mut stream = w.stream_writer().map_err(|e| e.to_string())?;
+            r.stream(s, frame, &mut stream, cancel)?;
+            stream.finish().map_err(|e| e.to_string())?;
+        }
+        w.finish().map_err(|e| e.to_string())?;
+        check(cancel)
+    })
+}
+
+pub fn movie(
+    path: &Path,
+    s: &Scene,
+    r: &mut Renderer,
+    progress: impl FnMut(u32) -> bool,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    encode(path, s, r, s.total(), progress, cancel)
+}
+
+// Windows package managers can start FFmpeg via a launcher. Terminating the
+// launcher alone can leave its child holding the read end of the input pipe.
+#[cfg(windows)]
+fn encoder_job(child: &std::process::Child) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    // SAFETY: the job is unnamed and has default security. Its only handle
+    // transfers to OwnedHandle and the borrowed child is live for assignment.
+    unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            return None;
+        }
+        let job = OwnedHandle::from_raw_handle(handle);
+        (AssignProcessToJobObject(handle, child.as_raw_handle()) != 0).then_some(job)
+    }
+}
+
+fn run_encoder(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+    feed: impl FnOnce(&mut ChildStdin) -> Result<(), String>,
+) -> Result<(), String> {
+    check(cancel)?;
+    // Avoid blocking on an inherited stderr pipe or buffering unlimited diagnostics in memory.
+    let mut log = tempfile::tempfile().map_err(|e| e.to_string())?;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(log.try_clone().map_err(|e| e.to_string())?)
+        .spawn()
+        .map_err(|e| format!("FFmpeg is required on PATH. {e}"))?;
+    #[cfg(windows)]
+    let job = encoder_job(&child);
+    let mut input = child.stdin.take().unwrap();
+    // A pipe write can block while the encoder is stalled. Keep cancellation
+    // independent of both writing frames and waiting for the final trailer.
+    let (result, status) = std::thread::scope(|scope| {
+        let (finished, rx) = mpsc::channel::<bool>();
+        let watcher = scope.spawn(move || {
+            let mut draining = false;
+            while !cancel.load(Ordering::Acquire) {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(true) => draining = true,
+                    Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                // A launcher may exit while a descendant still holds the pipe.
+                // Keep its job handle until the writer has actually finished.
+                if draining {
+                    match child.try_wait() {
+                        Ok(Some(status)) => return Ok(status),
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(e.to_string());
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            if let Some(job) = job {
+                use std::os::windows::io::AsRawHandle;
+                // SAFETY: this handle owns the private job created for this encoder.
+                unsafe {
+                    windows_sys::Win32::System::JobObjects::TerminateJobObject(
+                        job.as_raw_handle(),
+                        1,
+                    );
+                }
+            }
+            let _ = child.kill();
+            child.wait().map_err(|e| e.to_string())
+        });
+        let result = feed(&mut input);
+        drop(input);
+        let _ = finished.send(result.is_ok());
+        let status = watcher
+            .join()
+            .map_err(|_| "Encoder watcher failed".to_string())
+            .and_then(|s| s);
+        (result, status)
+    });
+    check(cancel)?;
+    if !status?.success() || result.is_err() {
+        let mut details = vec![];
+        log.rewind().map_err(|e| e.to_string())?;
+        log.take(65536)
+            .read_to_end(&mut details)
+            .map_err(|e| e.to_string())?;
+        if !details.is_empty() {
+            return Err(String::from_utf8_lossy(&details).into_owned());
+        }
+        result?;
+        return Err("Encoder failed".into());
+    }
+    Ok(())
+}
+fn encode(
+    path: &Path,
+    s: &Scene,
+    r: &mut Renderer,
+    count: u32,
+    mut progress: impl FnMut(u32) -> bool,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    s.validate()?;
+    check(cancel)?;
+    if u64::from(s.width) * u64::from(s.height) * 4 > i32::MAX as u64 {
+        return Err("This frame exceeds FFmpeg raw packet size. Export a PNG sequence.".into());
+    }
+    let dir = tempfile::tempdir_in(destination(path)?).map_err(|e| e.to_string())?;
+    let temp = dir
+        .path()
+        .join(if s.background == crate::Background::Transparent {
+            "movie.mov"
+        } else {
+            "movie.mp4"
+        });
+    let mut cmd = Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let alpha = s.background == crate::Background::Transparent;
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-n",
+        "-nostdin",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        &format!("{}x{}", s.width, s.height),
+        "-framerate",
+        &s.rate_name(),
+        "-i",
+        "pipe:0",
+        "-an",
+    ]);
+    if alpha {
+        cmd.args([
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "4",
+            "-pix_fmt",
+            "yuva444p10le",
+            "-alpha_bits",
+            "16",
+            "-threads",
+            "2",
+            "-f",
+            "mov",
+        ]);
+    } else {
+        cmd.args([
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-c:v",
+            "libx264",
+            "-threads",
+            if u64::from(s.width) * u64::from(s.height) > 16_000_000 {
+                "2"
+            } else {
+                "0"
+            },
+            "-tune",
+            "zerolatency",
+            "-preset",
+            "fast",
+            "-crf",
+            &s.crf.to_string(),
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ]);
+    }
+    run_encoder(cmd.arg(&temp), cancel, |input| {
+        for frame in 0..count {
+            if !progress(frame) {
+                return Err("Export cancelled".into());
+            }
+            r.stream(s, frame, input, cancel)?;
+        }
+        Ok(())
+    })?;
+    commit_film(path, dir, temp, progress(count), cancel)
+}
+
+fn commit_film(
+    path: &Path,
+    dir: tempfile::TempDir,
+    temp: std::path::PathBuf,
+    completed: bool,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if !completed {
+        return Err("Export cancelled".into());
+    }
+    check(cancel)?;
+    let film = tempfile::TempPath::try_from_path(temp).map_err(|e| e.to_string())?;
+    if let Err(mut e) = film.persist_noclobber(path) {
+        // Preserve expensive completed renders if the destination changed mid-encode.
+        e.path.disable_cleanup(true);
+        let _ = dir.keep();
+        return Err(format!(
+            "{}. Film retained in {}",
+            e.error,
+            e.path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn estimate(s: &Scene) -> String {
+    let (sections, strands) = s.counts();
+    let points = sections as u64 * strands as u64 * s.samples as u64;
+    let w = s.width.min(4096) as u64;
+    let h = if s.width > 4096 || s.height > 4096 {
+        2560
+    } else {
+        s.height
+    } as u64;
+    let gpu = (130_000_000 + 19 * w * h).div_ceil(1048576);
+    let cpu = (4 * w * h + 4 * s.width as u64 * 2048).div_ceil(1048576);
+    format!(
+        "{sections} sections × {strands} strands × {} samples\n{points} / 4,000,000 points\nApprox. {gpu} MiB GPU · {cpu} MiB staging per renderer\n{:.1} MiB per raw frame before encoding",
+        s.samples,
+        s.width as f64 * s.height as f64 / 262144.
+    )
+}
+pub fn preflight(
+    s: &Scene,
+    progress: impl FnMut(u32) -> bool,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    s.validate()?;
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let file = temp.path().join("test.mp4");
+    let mut r = Renderer::new()?;
+    let count = s.total().min(3);
+    encode(&file, s, &mut r, count, progress, cancel)?;
+    let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+    if bytes < 64 {
+        return Err("Empty test encode".into());
+    }
+    let codec = if s.background == crate::Background::Transparent {
+        "ProRes 4444"
+    } else {
+        "H.264"
+    };
+    Ok(format!(
+        "{codec} passed · {} × {} · {} fps · {count} frames · {bytes} bytes",
+        s.width,
+        s.height,
+        s.rate_name()
+    ))
+}
+pub fn sequence(
+    path: &Path,
+    s: &Scene,
+    r: &mut Renderer,
+    mut progress: impl FnMut(u32) -> bool,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    s.validate()?;
+    check(cancel)?;
+    std::fs::create_dir(path).map_err(|e| format!("Choose a new sequence directory. {e}"))?;
+    let stopped = |f| {
+        format!(
+            "Sequence stopped. {f} completed frames retained in {}",
+            path.display()
+        )
+    };
+    for f in 0..s.total() {
+        if !progress(f) {
+            return Err(stopped(f));
+        }
+        let out = path.join(format!("frame-{f:010}.png"));
+        if let Err(e) = still(&out, s, r, f, cancel) {
+            if cancel.load(Ordering::Acquire) {
+                return Err(stopped(f));
+            }
+            return Err(format!("Frame {f} failed. {e}"));
+        }
+    }
+    if !progress(s.total()) || cancel.load(Ordering::Acquire) {
+        return Err(stopped(s.total()));
+    }
+    let end = format!("{} fps · {} frames", s.rate_name(), s.total());
+    write_new(&path.join("timing.txt"), |out| {
+        out.write_all(end.as_bytes()).map_err(|e| e.to_string())
+    })
+}
+fn seam(d: &[f64]) -> Result<String, String> {
+    let i = d.len() / 2;
+    let mut near: Vec<_> = d[..i].iter().chain(&d[i + 1..]).copied().collect();
+    near.sort_by(f64::total_cmp);
+    let median = near[near.len() / 2];
+    let text = format!("RGB delta at seam {:.4}, median nearby {:.4}", d[i], median);
+    if d[i] > median * 2.75 + 0.12 && d[i] > near[near.len() - 1] * 1.5 + 0.08 {
+        Err(format!("Possible loop jump. {text}"))
+    } else {
+        Ok(text)
+    }
+}
+pub fn check_loop(s: &Scene, r: &mut Renderer, cancel: &AtomicBool) -> Result<String, String> {
+    let mut t = s.clone();
+    if t.width.max(t.height) > 1920 {
+        let scale = 1920. / t.width.max(t.height) as f32;
+        let fit = |n: u32| ((n as f32 * scale) as u32 / 2 * 2).max(64);
+        t.width = fit(t.width);
+        t.height = fit(t.height);
+    }
+    let n = t.count();
+    if n < 4 {
+        return Err("Use at least four frames to check loop continuity.".into());
+    }
+    let span = 5.min(n / 2 - 1);
+    check(cancel)?;
+    let mut last = r.draw(&t, n - span - 1)?;
+    let mut deltas = vec![];
+    for i in (n - span)..=n + span {
+        check(cancel)?;
+        let next = r.draw(&t, i % n)?;
+        if i == n && next != r.draw(&t, n)? {
+            return Err("Frame repeat failed".into());
+        }
+        let diff = last
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(next.as_chunks::<4>().0)
+            .map(|(a, b)| {
+                (0..3)
+                    .map(|k| (a[k] as u32 * a[3] as u32).abs_diff(b[k] as u32 * b[3] as u32) as u64)
+                    .sum::<u64>()
+            })
+            .sum::<u64>() as f64
+            / (255. * (t.width * t.height * 3) as f64);
+        deltas.push(diff);
+        last = next;
+    }
+    seam(&deltas)
+}
+#[test]
+fn catches_jump() {
+    assert!(seam(&[0.9, 1., 15., 1.1, 0.8]).is_err());
+    assert!(seam(&[1., 1., 1.01, 1., 1.]).is_ok());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_write_and_destination_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.png");
+        let result = write_new(&path, |file| {
+            file.write_all(b"partial").unwrap();
+            Err("interrupted".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        let result = write_new(&path, |file| {
+            file.write_all(b"new").unwrap();
+            std::fs::write(&path, b"existing").unwrap();
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"existing");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cancelled_film_is_discarded_before_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.mp4");
+        for (completed, cancelled) in [(false, false), (true, true)] {
+            let stage = tempfile::tempdir_in(dir.path()).unwrap();
+            let temp = stage.path().join("movie.mp4");
+            std::fs::write(&temp, b"complete").unwrap();
+            let err = commit_film(&path, stage, temp, completed, &AtomicBool::new(cancelled))
+                .unwrap_err();
+            assert_eq!(err, "Export cancelled");
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn cancel_blocked_encoder() {
+        // Re-enter this test in a child that neither reads stdin nor exits on EOF.
+        const KEY: &str = "CODETHREAD_TEST_STALLED_ENCODER";
+        if std::env::var_os(KEY).is_some() {
+            std::thread::sleep(Duration::from_secs(12));
+            return;
+        }
+        for block_write in [false, true] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "export::tests::cancel_blocked_encoder"])
+                .env(KEY, "1");
+            let cancel = AtomicBool::new(false);
+            let start = std::time::Instant::now();
+            let result = std::thread::scope(|scope| {
+                run_encoder(&mut cmd, &cancel, |stdin| {
+                    scope.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(150));
+                        cancel.store(true, Ordering::Release);
+                    });
+                    if block_write {
+                        stdin
+                            .write_all(&vec![0; 2 * 1024 * 1024])
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })
+            });
+            assert_eq!(result.unwrap_err(), "Export cancelled");
+            assert!(start.elapsed() < Duration::from_secs(6));
+        }
+    }
+}

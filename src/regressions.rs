@@ -1,0 +1,310 @@
+use crate::{
+    activity,
+    mapping::Mode,
+    project::{self, Options},
+    scene::Scene,
+};
+use std::{fs, path::Path, process::Command};
+use tempfile::tempdir;
+fn git(root: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=NUL",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+}
+#[test]
+fn scope_and_refs() {
+    let tmp = tempdir().unwrap();
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    for p in [&a, &b] {
+        fs::create_dir(p).unwrap();
+        git(p, &["init", "-q", "-b", "main"]);
+        fs::write(p.join("main.rs"), "fn main() {}").unwrap();
+    }
+    git(&a, &["add", "."]);
+    git(&a, &["commit", "-qm", "first"]);
+    git(&a, &["branch", "old"]);
+    fs::write(a.join("other.rs"), "fn other(){}").unwrap();
+    git(&a, &["add", "."]);
+    git(&a, &["commit", "-qm", "second"]);
+    let ws = tmp.path().join("demo.code-workspace");
+    fs::write(&ws, r#"{"folders":[{"path":"a"},{"path":"b"}]}"#).unwrap();
+    let w = activity::scan(&ws).unwrap();
+    assert_ne!(w.profile.modules[0].key, w.profile.modules[2].key);
+    assert_eq!(w.profile.commits[0].to, 0);
+    assert_eq!(
+        activity::scan(&a.join("main.rs"))
+            .unwrap()
+            .profile
+            .commits
+            .len(),
+        1
+    );
+    git(&b, &["add", "."]);
+    git(&b, &["commit", "-qm", "third"]);
+    let w = activity::scan(&ws).unwrap();
+    assert_eq!(w.profile.commits.len(), 3);
+    assert!(w.profile.commits.iter().any(|v| v.to == 2));
+    let mut opt = Options {
+        branch: "old".into(),
+        ..Default::default()
+    };
+    let old = activity::scan_options(&a, &opt, || false).unwrap();
+    assert_eq!(old.files, 1);
+    opt.branch.clear();
+    opt.range = "old..main".into();
+    let current = activity::scan_options(&a, &opt, || false).unwrap();
+    assert_eq!(
+        (
+            current.files,
+            current.profile.commits.len(),
+            current.profile.commits[0].to
+        ),
+        (2, 1, 1)
+    );
+}
+#[test]
+fn stable_archive_and_ignores() {
+    use std::io::Write;
+    let tmp = tempdir().unwrap();
+    let folder = tmp.path().join("folder");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    let path = tmp.path().join("archive.zip");
+    let mut z = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    for (name, data) in [
+        ("sub/hidden.rs", "fn ignored(){}"),
+        ("src.rs", "fn hi(){}"),
+        ("sub/.gitignore", "hidden.rs"),
+        ("hide.txt", "ignore me"),
+        (".gitignore", "*.txt"),
+    ] {
+        fs::write(folder.join(name), data).unwrap();
+        z.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(data.as_bytes()).unwrap();
+    }
+    z.finish().unwrap();
+    for ignore in [false, true] {
+        let opt = Options {
+            ignore,
+            ..Default::default()
+        };
+        let local = activity::scan_options(&folder, &opt, || false).unwrap();
+        let zip = activity::scan_options(&path, &opt, || false).unwrap();
+        assert_eq!(local.files, if ignore { 3 } else { 5 });
+        assert_eq!(local.fingerprint, zip.fingerprint);
+        assert_eq!(local.profile, zip.profile);
+    }
+}
+#[test]
+fn scopes_languages() {
+    let mut index = crate::structure::Index::default();
+    index.add("test.py", "def main(): print('test')", 25);
+    index.add("other.js", "function print() {}", 19);
+    index.add("main.rs", "mod nested { fn unrelated(){} }", 31);
+    index.add("unrelated.rs", "fn hi() {}", 10);
+    assert!(index.finish().edges.is_empty());
+}
+#[test]
+fn trace_stratification() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("t.json");
+    let mut data = (0..20000)
+        .map(|i| serde_json::json!({"ph":"i","ts":i,"tid":i%2,"name":if i%2==0{"a"}else{"b"}}))
+        .collect::<Vec<_>>();
+    data.push(serde_json::json!({"ph":"i","ts":500000,"tid":3,"name":"sparse"}));
+    fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let p = project::trace(&path, || false).unwrap().profile;
+    assert_eq!(p.trace.len(), 16384);
+    assert_eq!(p.coverage[2], [1, 1]);
+    assert!(p.coverage[1][1] > 8000 && p.coverage[0][1] > 8000);
+    let last = p.trace.last().unwrap();
+    assert!(last.start > 0.95 && last.start < 0.982);
+    assert!(!serde_json::to_string(&p).unwrap().contains("sparse"));
+}
+#[test]
+fn effective_budget() {
+    let s = Scene {
+        mode: Mode::Architectural,
+        workflow: activity::from_buffer("fn main() {}", "input.rs").unwrap(),
+        sections: 48,
+        filaments: 1024,
+        samples: 96,
+        ..Default::default()
+    };
+    assert!(s.validate().is_ok());
+    assert!(
+        Scene {
+            auto_detail: false,
+            ..s
+        }
+        .validate()
+        .is_err()
+    );
+}
+#[test]
+fn feedback_waits() {
+    let mut w = activity::Workflow::default();
+    assert!(!w.improved(1, 4));
+    assert!(w.improved(2, 4));
+    w.weights[7] = 4.;
+    w.weights[8] = 4.;
+    w.lanes[1] = 4.;
+    assert!(!w.improved(1, 4));
+}
+#[test]
+fn high_rate() {
+    let mut s = Scene {
+        width: 30720,
+        height: 17280,
+        seconds: 2,
+        speed: 2.,
+        repeats: 3,
+        ..Default::default()
+    };
+    s.set_rate("60000/1001").unwrap();
+    assert_eq!(s.total(), 180);
+    assert!(s.validate().is_ok());
+    assert!(s.set_rate("1/0").is_err());
+    s.set_rate("1000").unwrap();
+    assert_eq!(s.total(), 3000);
+}
+#[test]
+fn backgrounds_and_seeds() {
+    use crate::{Background, gpu::Renderer};
+    let mut r = Renderer::new().unwrap();
+    let mut s = Scene {
+        width: 640,
+        height: 360,
+        background: Background::Transparent,
+        ..Default::default()
+    };
+    let raw = r.draw(&s, 0).unwrap();
+    assert!(raw.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+    assert!(
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 100 && p[3] < 255)
+    );
+    s.background = Background::Solid;
+    s.palette[0] = [77, 0, 155];
+    let solid = r.draw(&s, 0).unwrap();
+    assert_eq!(&solid[..4], &[77, 0, 155, 255]);
+    s.seed = 16777216;
+    let one = r.draw(&s, 0).unwrap();
+    s.seed += 1;
+    assert_ne!(one, r.draw(&s, 0).unwrap());
+}
+
+#[test]
+fn reverse_lane_and_picture() {
+    use crate::{Background, Picture, gpu::Renderer};
+    let mut r = Renderer::new().unwrap();
+    let mut scene = Scene {
+        mode: Mode::Execution,
+        width: 480,
+        height: 270,
+        workflow: project::trace(Path::new("examples/sample-trace.json"), || false).unwrap(),
+        ..Default::default()
+    };
+    let p = std::sync::Arc::make_mut(&mut scene.workflow.profile);
+    p.trace.truncate(1);
+    p.trace[0].reverse = true;
+    p.trace[0].lane = 0;
+    p.trace[0].duration = 1.;
+    let a = r.draw(&scene, 70).unwrap();
+    std::sync::Arc::make_mut(&mut scene.workflow.profile).trace[0].lane = 2;
+    assert!(a != r.draw(&scene, 70).unwrap());
+    scene.background = Background::Picture;
+    scene.picture = Some(Picture::load(Path::new("assets/CodeThread.png")).unwrap());
+    let next: Scene = serde_json::from_slice(&serde_json::to_vec(&scene).unwrap()).unwrap();
+    assert!(r.draw(&scene, 0).unwrap() == r.draw(&next, 0).unwrap());
+}
+
+#[test]
+fn automated_motion_preserves_loop_and_precision() {
+    let mut s = Scene {
+        seconds: 3600,
+        fps: 1000,
+        speed: 0.125,
+        orbits: [32; 3],
+        spin: -128,
+        ..Default::default()
+    };
+    assert_eq!(s.count(), 28_800_000);
+    assert!(s.phase(s.count() - 1) < 1.);
+    assert_ne!(
+        s.movement(s.phase(1 << 24)),
+        s.movement(s.phase((1 << 24) + 1))
+    );
+    let manual = s.movement(0.3);
+    s.auto_motion = 4.;
+    assert_ne!(manual, s.movement(0.3));
+    s.auto_cycles = 16;
+    s.orbits = [128, -128, 0];
+    s.swings = [-128, 0, 128];
+    s.twist = -64;
+    s.speed = 32.;
+    s.rotation = [720., -720., 360.];
+    s.motion = 8.;
+    s.validate().unwrap();
+    let copy: Scene = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    assert_eq!(copy, s);
+    assert_ne!(manual, s.movement(0.3));
+    assert_eq!(s.movement(s.phase(0)), s.movement(s.phase(s.count())));
+    assert_eq!(
+        s.movement(s.phase(333)),
+        s.movement(s.phase(s.count() + 333))
+    );
+    s.auto_motion = 4.1;
+    assert!(s.validate().is_err());
+}
+
+#[test]
+fn reject_overflowing_scene() {
+    for field in [
+        "scale", "thread", "volume", "facets", "energy", "exposure", "bloom", "split",
+    ] {
+        let json = format!(r#"{{"{}":1e100}}"#, field);
+        if let Ok(s) = serde_json::from_str::<Scene>(&json) {
+            assert!(s.validate().is_err());
+        }
+    }
+    let mut scene = Scene::default();
+    scene.knots[1][0] = f32::INFINITY;
+    assert!(scene.validate().is_err());
+}
+
+#[test]
+fn workflow_pulses_change_the_render_and_repeat_with_automation() {
+    let mut r = crate::gpu::Renderer::new().unwrap();
+    let mut s = Scene {
+        width: 480,
+        height: 270,
+        auto_motion: 1.25,
+        auto_cycles: 2,
+        ..Default::default()
+    };
+    let frame = 200;
+    let lit = r.draw(&s, frame).unwrap();
+    assert!(lit == r.draw(&s, frame + s.count()).unwrap());
+    s.energy = 0.;
+    let unlit = r.draw(&s, frame).unwrap();
+    let brighter = lit.iter().zip(&unlit).filter(|(x, y)| x > y).count();
+    assert!(brighter > 100);
+    assert!(brighter < lit.len() / 2);
+}

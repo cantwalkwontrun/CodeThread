@@ -1,0 +1,458 @@
+use eframe::egui::{self, Ui};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum Input {
+    #[default]
+    Folder,
+    File,
+    Marker,
+    Buffer,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Profile {
+    #[serde(default)]
+    id: String,
+    name: String,
+    input: Input,
+    variable: String,
+    extension: String,
+}
+impl Profile {
+    fn args(&self) -> String {
+        let flag = match self.input {
+            Input::Buffer => "--editor-stdin",
+            Input::Marker => "--project-file",
+            _ => "--open",
+        };
+        format!(r#"{flag} "{}""#, self.variable.trim())
+    }
+    fn checked(&self) -> Result<Self, String> {
+        let mut p = self.clone();
+        p.name = p.name.trim().into();
+        p.variable = p.variable.trim().into();
+        p.extension = p
+            .extension
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if p.name.is_empty() || p.variable.is_empty() || p.variable.contains(['"', '\r', '\n']) {
+            return Err("Enter an IDE name and path variable without quotes.".into());
+        }
+        if !p
+            .extension
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("Use one extension, e.g. myproj, or leave it blank.".into());
+        }
+        Ok(p)
+    }
+}
+fn save(path: &Path, profiles: &[Profile]) -> Result<(), String> {
+    let dir = path.parent().ok_or("No profile directory")?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(temp.as_file(), profiles).map_err(|e| e.to_string())?;
+    temp.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+fn read(path: &Path) -> Result<Vec<Profile>, String> {
+    match fs::read(path) {
+        Ok(data) => {
+            let mut list: Vec<Profile> = serde_json::from_slice(&data)
+                .map_err(|e| format!("Cannot load IDE profiles. {e}"))?;
+            for p in &mut list {
+                if p.id.is_empty() {
+                    p.id = format!("legacy-{:x}", crate::structure::hash(&p.name))
+                }
+            }
+            Ok(list)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.to_string()),
+    }
+}
+pub fn marker(path: &Path) -> Result<PathBuf, String> {
+    let file = path.canonicalize().map_err(|e| e.to_string())?;
+    let dir = file
+        .parent()
+        .filter(|p| p.parent().is_some() && file.is_file())
+        .ok_or("Choose a project file inside a project directory.")?;
+    Ok(dir.to_owned())
+}
+const BUILTINS: [&str; 4] = ["Neovim", "VS Code", "Visual Studio", "JetBrains"];
+pub struct Editors {
+    profiles: Vec<Profile>,
+    path: Option<PathBuf>,
+    selected: usize,
+    draft: Option<Profile>,
+    editing: Option<usize>,
+    error: String,
+}
+impl Editors {
+    pub fn new() -> Self {
+        let path =
+            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("CodeThread/ides.json"));
+        let mut s = Self {
+            profiles: vec![],
+            path,
+            selected: 0,
+            draft: None,
+            editing: None,
+            error: String::new(),
+        };
+        if let Some(path) = &s.path {
+            match read(path) {
+                Ok(list) => s.profiles = list,
+                Err(err) => {
+                    s.error = err;
+                    s.path = None;
+                }
+            }
+        }
+        s
+    }
+    fn update(&mut self, next: Vec<Profile>, selected: usize) -> Result<(), String> {
+        let path = self
+            .path
+            .as_ref()
+            .ok_or("IDE profile storage unavailable.")?;
+        let parent = path.parent().ok_or("Missing settings directory")?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .read(true)
+            .open(path.with_extension("lock"))
+            .map_err(|e| e.to_string())?;
+        lock.try_lock()
+            .map_err(|_| "Settings are being saved. Try again.")?;
+        let mut disk = read(path)?;
+        let mut next = next;
+        for old in &self.profiles {
+            let new = next.iter().find(|p| p.id == old.id);
+            if new == Some(old) {
+                continue;
+            }
+            let Some(index) = disk.iter().position(|p| p == old) else {
+                return Err(
+                    "Another window edited this profile. Reopen before editing it again.".into(),
+                );
+            };
+            if let Some(p) = new {
+                disk[index] = p.clone()
+            } else {
+                disk.remove(index);
+            }
+        }
+        for p in &mut next {
+            if p.id.is_empty() {
+                p.id = format!(
+                    "{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                );
+                disk.push(p.clone());
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        if !disk.iter().all(|p| names.insert(p.name.to_lowercase())) {
+            return Err("Profile name already saved in another window.".into());
+        }
+        save(path, &disk)?;
+        self.selected = selected
+            .checked_sub(BUILTINS.len())
+            .and_then(|i| next.get(i))
+            .and_then(|n| disk.iter().position(|p| p.id == n.id))
+            .map_or(selected, |i| BUILTINS.len() + i);
+        self.profiles = disk;
+        self.error.clear();
+        self.draft = None;
+        Ok(())
+    }
+    fn commit(&mut self, profile: &Profile) -> Result<(), String> {
+        let profile = profile.checked()?;
+        let mut next = self.profiles.clone();
+        let index = self.editing.unwrap_or(next.len());
+        if BUILTINS
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&profile.name))
+            || next
+                .iter()
+                .enumerate()
+                .any(|(i, p)| i != index && p.name.eq_ignore_ascii_case(&profile.name))
+        {
+            return Err("Choose a different profile name.".into());
+        }
+        if index == next.len() {
+            next.push(profile);
+        } else {
+            let mut profile = profile;
+            profile.id = next[index].id.clone();
+            next[index] = profile;
+        }
+        self.update(next, BUILTINS.len() + index)
+    }
+    fn form(&mut self, ui: &mut Ui, mut p: Profile) {
+        ui.label("IDE name");
+        ui.add(
+            egui::TextEdit::singleline(&mut p.name)
+                .hint_text("e.g. Zed")
+                .char_limit(48),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (kind, label) in [
+                (Input::Folder, "Project folder"),
+                (Input::File, "File or workspace"),
+                (Input::Marker, "Folder of project file"),
+                (Input::Buffer, "Buffer via stdin"),
+            ] {
+                ui.selectable_value(&mut p.input, kind, label);
+            }
+        });
+        ui.label("IDE path variable");
+        ui.add(
+            egui::TextEdit::singleline(&mut p.variable)
+                .hint_text("e.g. $ProjectFileDir$")
+                .char_limit(256),
+        );
+        match p.input {
+            Input::Marker | Input::File => {
+                ui.label("File picker extension (optional)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.extension)
+                        .hint_text("e.g. myproj")
+                        .char_limit(32),
+                );
+            }
+            Input::Buffer => {
+                ui.small(
+                    "Use a filename variable. The IDE must pipe UTF-8 text to standard input.",
+                );
+            }
+            Input::Folder => {
+                ui.small("Use the editor's variable for the project directory.");
+            }
+        }
+        ui.monospace(p.args());
+        self.draft = Some(p.clone());
+        ui.horizontal(|ui| {
+            if ui.button("Save IDE").clicked()
+                && let Err(e) = self.commit(&p)
+            {
+                self.error = e;
+            }
+            if ui.button("Cancel").clicked() {
+                self.draft = None;
+                self.error.clear();
+            }
+        });
+    }
+    pub fn panel(&mut self, ui: &mut Ui) -> Option<PathBuf> {
+        if !self.error.is_empty() {
+            ui.colored_label(egui::Color32::LIGHT_RED, &self.error);
+        }
+        if let Some(p) = self.draft.clone() {
+            self.form(ui, p);
+            return None;
+        }
+        let names: Vec<_> = BUILTINS
+            .iter()
+            .copied()
+            .chain(self.profiles.iter().map(|p| p.name.as_str()))
+            .collect();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("ide")
+                .width(190.)
+                .selected_text(names[self.selected])
+                .show_ui(ui, |ui| {
+                    for (id, name) in names.iter().enumerate() {
+                        ui.selectable_value(&mut self.selected, id, *name);
+                    }
+                });
+            if ui
+                .add_enabled(self.path.is_some(), egui::Button::new("Add IDE"))
+                .clicked()
+            {
+                self.editing = None;
+                self.draft = Some(Profile::default());
+            }
+        });
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        let mut chosen = None;
+        let profile = match self.selected {
+            0 => {
+                ui.small("Paste the setup line into init.lua, then restart Neovim.");
+                if ui.button("Copy Neovim setup").clicked() {
+                    let plugin = dir.join("ide/neovim/plugin/codethread.lua");
+                    if plugin.is_file() {
+                        let name = plugin
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .replace('\'', "\\'");
+                        ui.ctx().copy_text(format!("dofile('{name}')"));
+                        self.error.clear();
+                    } else {
+                        self.error = "Keep the ide folder alongside CodeThread.exe.".into();
+                    }
+                }
+                ui.monospace(":CodeThreadBuffer\n:CodeThreadSelection\n:CodeThreadProject");
+                return None;
+            }
+            1 => {
+                ui.small("In VS Code, use Extensions → Install from VSIX, then run CodeThread: Choose CodeThread.exe.");
+                if ui.button("Copy VSIX path").clicked() {
+                    let path = dir.join("CodeThread-VSCode-0.3.1.vsix");
+                    if path.is_file() {
+                        ui.ctx().copy_text(path.display().to_string());
+                        self.error.clear();
+                    } else {
+                        self.error = "Keep the packaged VSIX alongside CodeThread.exe.".into();
+                    }
+                }
+                ui.small("Visualise the active file, selection or saved project from the Command Palette.");
+                return None;
+            }
+            2 => Profile {
+                variable: "$(SolutionDir).".into(),
+                ..Default::default()
+            },
+            3 => Profile {
+                variable: "$ProjectFileDir$".into(),
+                ..Default::default()
+            },
+            i => self.profiles[i - BUILTINS.len()].clone(),
+        };
+        ui.small("Create an external tool in the IDE using these values.");
+        ui.horizontal(|ui| {
+            if ui.button("Copy program").clicked() {
+                ui.ctx().copy_text(exe.display().to_string());
+            }
+            if ui.button("Copy arguments").clicked() {
+                ui.ctx().copy_text(profile.args());
+            }
+        });
+        ui.monospace(profile.args());
+        if profile.input == Input::Buffer {
+            ui.small("Pipe the editor's UTF-8 buffer to standard input.");
+        } else if ui
+            .button(match profile.input {
+                Input::Folder => "Open folder",
+                Input::Marker => "Open project file",
+                _ => "Open file",
+            })
+            .clicked()
+        {
+            let mut pick = rfd::FileDialog::new();
+            if !profile.extension.is_empty() {
+                pick = pick.add_filter(&profile.name, &[&profile.extension]);
+            }
+            chosen = match profile.input {
+                Input::Folder => pick.pick_folder(),
+                Input::Marker => pick.pick_file().and_then(|path| match marker(&path) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        self.error = e;
+                        None
+                    }
+                }),
+                _ => pick.pick_file(),
+            }
+        }
+        if let Some(i) = self.selected.checked_sub(BUILTINS.len()) {
+            ui.horizontal(|ui| {
+                if ui.button("Edit IDE").clicked() {
+                    self.editing = Some(i);
+                    self.draft = Some(profile);
+                }
+                if ui.button("Remove profile").clicked() {
+                    let mut next = self.profiles.clone();
+                    next.remove(i);
+                    if let Err(e) = self.update(next, 0) {
+                        self.error = e;
+                    }
+                }
+            });
+        }
+        chosen
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn custom_ide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ides.json");
+        let mut ui = Editors {
+            profiles: vec![],
+            path: Some(path.clone()),
+            selected: 0,
+            draft: None,
+            editing: None,
+            error: String::new(),
+        };
+        let mut p = Profile {
+            id: String::new(),
+            name: "My editor".into(),
+            variable: "$ProjectFile$".into(),
+            input: Input::Marker,
+            extension: ".myproj".into(),
+        };
+        ui.commit(&p).unwrap();
+        assert_eq!(
+            read(&path).unwrap()[0].args(),
+            r#"--project-file "$ProjectFile$""#
+        );
+        assert!(ui.commit(&p).is_err());
+        assert_eq!(marker(&path).unwrap(), tmp.path().canonicalize().unwrap());
+        ui.editing = Some(0);
+        p.input = Input::Buffer;
+        ui.commit(&p).unwrap();
+        assert_eq!(
+            read(&path).unwrap()[0].args(),
+            r#"--editor-stdin "$ProjectFile$""#
+        );
+        ui.update(vec![], 0).unwrap();
+        assert!(read(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parallel_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ides.json");
+        let make = || Editors {
+            path: Some(path.clone()),
+            profiles: read(&path).unwrap(),
+            selected: 0,
+            draft: None,
+            editing: None,
+            error: String::new(),
+        };
+        let mut a = make();
+        let mut b = make();
+        let profile = |name: &str| Profile {
+            name: name.into(),
+            variable: "$DIR".into(),
+            ..Default::default()
+        };
+        a.commit(&profile("A")).unwrap();
+        b.commit(&profile("B")).unwrap();
+        assert_eq!(read(&path).unwrap().len(), 2);
+        a.editing = Some(0);
+        b.editing = Some(0);
+        a.commit(&profile("Changed A")).unwrap();
+        assert!(b.commit(&profile("Stale A")).is_err());
+        assert_eq!(read(&path).unwrap()[1].name, "B");
+    }
+}

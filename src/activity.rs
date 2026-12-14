@@ -1,0 +1,671 @@
+use crate::{
+    project,
+    structure::{Index, Profile},
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::{collections::HashSet, path::Path};
+pub const STAGES: [&str; 12] = [
+    "Initialisation",
+    "Input",
+    "Dependencies",
+    "Processing",
+    "Decisions",
+    "Calls",
+    "Execution",
+    "Dispatch",
+    "Parallel work",
+    "Validation",
+    "Output",
+    "Feedback",
+];
+pub const LANES: [&str; 4] = ["Stream 1", "Stream 2", "Stream 3", "Stream 4"];
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Workflow {
+    pub name: String,
+    pub profile: Arc<Profile>,
+    pub weights: [f32; 12],
+    pub lanes: [f32; 4],
+    pub fingerprint: u64,
+    pub files: u64,
+    pub tokens: u64,
+    pub skipped: u64,
+    pub repeats: u64,
+}
+impl Default for Workflow {
+    fn default() -> Self {
+        Self {
+            name: "Simulation".into(),
+            profile: Arc::default(),
+            weights: [
+                0.64, 0.93, 1.02, 0.8, 1.35, 0.94, 1.2, 1., 1.25, 1.16, 0.78, 0.98,
+            ],
+            lanes: [0.79, 1.04, 0.91, 1.26],
+            fingerprint: 7389,
+            files: 0,
+            tokens: 0,
+            skipped: 0,
+            repeats: 0,
+        }
+    }
+}
+pub struct Event {
+    pub source: usize,
+    pub target: usize,
+    pub start: f32,
+    pub duration: f32,
+    pub status: &'static str,
+    pub position: f32,
+    pub width: f32,
+    pub strength: f32,
+    pub lane: usize,
+    pub reverse: bool,
+}
+impl Workflow {
+    fn unit(&self, code: u64) -> f32 {
+        (2.05 + 0.24 * ((code >> 8) & 255) as f32 / 255.) / self.weights.iter().sum::<f32>()
+    }
+    fn branch_time(&self, code: u64, j: usize) -> f32 {
+        let variation = 0.85 + 0.30 * ((code.rotate_right(7 * j as u32)) & 31) as f32 / 31.;
+        self.unit(code)
+            * (self.weights[7] + self.weights[8])
+            * (variation * self.lanes[j] / (self.lanes.iter().sum::<f32>() * 0.25))
+                .clamp(0.42, 1.50)
+    }
+    // Verification is committed on the reserved, unaccelerated schedule so
+    // an earlier optimisation cannot move the same feedback to a prior pass.
+    fn gate(&self, launch: i32, period: i32) -> (f32, f32, bool) {
+        let id = launch.rem_euclid(period) as usize;
+        let code = self.fingerprint.rotate_right((id * 7) as u32);
+        let retry = (code as usize).wrapping_add(id * 3) % 4;
+        let correction = id.is_multiple_of(2) || self.repeats > self.tokens / 2;
+        let unit = self.unit(code);
+        let decision_at = launch as f32 + unit * self.weights[..4].iter().sum::<f32>();
+        let fork = launch as f32 + unit * self.weights[..7].iter().sum::<f32>();
+        let joined = (0..4)
+            .map(|j| self.branch_time(code, j) + if j == retry && correction { 0.33 } else { 0. })
+            .fold(0f32, f32::max);
+        (
+            decision_at,
+            fork + joined + self.weights[9] * unit,
+            correction,
+        )
+    }
+    pub fn improved(&self, launch: i32, period: i32) -> bool {
+        let launch = launch.rem_euclid(period);
+        let first = self.gate(launch - 1, period).0;
+        let now = self.gate(launch, period).0;
+        (launch - 6..launch).any(|old| {
+            let (_, ready, retry) = self.gate(old, period);
+            retry && ready > first && ready <= now
+        })
+    }
+    // Times are measured in launch intervals. All launches repeat cyclically,
+    // including jobs that started in the preceding period.
+    pub fn events(&self, phase: f32, cycles: u32) -> Vec<Event> {
+        let mut out = Vec::new();
+        let period = cycles as i32;
+        let now = phase * cycles as f32;
+        let mut segment =
+            |age: f32, start: f32, duration: f32, a: f32, b: f32, lane: usize, power: f32| {
+                let t = (age - start) / duration;
+                if (0.0..1.0).contains(&t) {
+                    let u = t - 0.065 * (2. * std::f32::consts::PI * t).sin();
+                    let launch = (now - age).round() as i32;
+                    let (_, ready, retry) = self.gate(launch, period);
+                    let status = if a == 9. && b == 8. {
+                        "Retry requested"
+                    } else if a == 8. && b == 9. {
+                        "Retry running"
+                    } else if now >= ready {
+                        "Verified"
+                    } else if a == 9. {
+                        "Verifying"
+                    } else if retry && a == 7. {
+                        "Parallel checks · retry scheduled"
+                    } else if (a == 4. || a == 5.) && self.improved(launch, period) {
+                        "Using verified correction"
+                    } else {
+                        "In progress"
+                    };
+                    out.push(Event {
+                        source: a as usize,
+                        target: b as usize,
+                        status,
+                        start: ((launch as f32 + start) / cycles as f32).rem_euclid(1.),
+                        duration: duration / cycles as f32,
+                        position: a + (b - a) * u,
+                        width: if a > b { 0.044 } else { 0.052 },
+                        strength: power * (0.48 + 0.52 * (std::f32::consts::PI * t).sin()),
+                        lane,
+                        reverse: a > b,
+                    });
+                }
+            };
+
+        for launch in (now.floor() as i32 - 5)..=now.floor() as i32 {
+            let id = launch.rem_euclid(period) as usize;
+            let age = now - launch as f32;
+            let code = self.fingerprint.rotate_right((id * 7) as u32);
+            let retry = (code as usize).wrapping_add(id * 3) % 4;
+            let improve = if self.improved(launch, period) {
+                0.89
+            } else {
+                1.
+            };
+            let unit = self.unit(code);
+            let mut start = 0.;
+            for (k, &weight) in self.weights.iter().enumerate().take(7) {
+                let duration = weight * unit * if k == 4 || k == 5 { improve } else { 1. };
+                for j in 0..4 {
+                    segment(
+                        age,
+                        start,
+                        duration,
+                        k as f32,
+                        k as f32 + 1.,
+                        j,
+                        if j == id % 4 { 1.3 } else { 0.22 },
+                    );
+                }
+                start += duration;
+            }
+            let mut joined = start;
+            for j in 0..4 {
+                let duration = self.branch_time(code, j);
+                segment(age, start, duration, 7., 9., j, 1.5);
+                let mut end = start + duration;
+                if j == retry && (id.is_multiple_of(2) || self.repeats > self.tokens / 2) {
+                    segment(age, end, 0.15, 9., 8., j, 1.25);
+                    segment(age, end + 0.15, 0.18, 8., 9., j, 1.7);
+                    end += 0.33;
+                }
+                joined = joined.max(end);
+            }
+            // A join barrier delays output until the last result and retry.
+            start = joined;
+            for (k, &weight) in self.weights.iter().enumerate().skip(9) {
+                let duration = if k == 9 {
+                    (self.gate(id as i32, period).1 - id as f32 - start).max(weight * unit)
+                } else {
+                    weight * unit
+                };
+                for j in 0..4 {
+                    segment(age, start, duration, k as f32, k as f32 + 1., j, 0.64);
+                }
+                start += duration;
+            }
+            segment(age, joined, 0.91, 9., 4., retry, 1.2);
+            segment(age, start, 0.58, 12., 9., retry, 0.85);
+        }
+        out
+    }
+}
+struct Analyzer {
+    index: Index,
+    wf: Workflow,
+    seen: HashSet<String>,
+    pending: HashSet<String>,
+    load: [u64; 12],
+    lanes: [u64; 4],
+    previous: u64,
+    symbols: u64,
+}
+impl Analyzer {
+    fn new() -> Self {
+        Self {
+            index: Index::default(),
+            wf: Workflow {
+                fingerprint: 0xcbf29ce484222325,
+                ..Workflow::default()
+            },
+            seen: HashSet::new(),
+            pending: HashSet::new(),
+            load: [0; 12],
+            lanes: [0; 4],
+            previous: 0,
+            symbols: 0,
+        }
+    }
+    fn feed(&mut self, text: &str) {
+        self.symbols += text.chars().filter(|c| !c.is_whitespace()).count() as u64;
+        for b in text.bytes() {
+            self.wf.fingerprint = (self.wf.fingerprint ^ b as u64).wrapping_mul(1099511628211);
+        }
+        let mut prev = self.previous;
+        for word in text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|w| !w.is_empty())
+        {
+            let mut h = 0u64;
+            for b in word.bytes() {
+                h = h.wrapping_mul(131) + b as u64;
+            }
+            let key = word.to_lowercase();
+            let repeated = self.seen.contains(&key) || self.pending.contains(&key);
+            let stage = match key.as_str() {
+                "init" | "new" | "start" | "main" => 0,
+                "auth" | "user" | "tenant" | "login" => 1,
+                "import" | "use" | "include" | "require" | "from" => 2,
+                "fn" | "def" | "function" | "class" | "for" | "while" => 3,
+                "if" | "else" | "match" | "case" | "switch" | "why" => 4,
+                "call" | "tool" | "api" | "select" => 5,
+                "exec" | "run" | "async" | "await" | "do" => 6,
+                "send" | "dispatch" | "spawn" => 7,
+                "watch" | "remove" | "process" | "update" => 8,
+                "check" | "verify" | "test" | "assert" | "error" => 9,
+                "store" | "save" | "write" | "return" | "memory" => 10,
+                "fix" | "retry" | "learn" | "improve" => 11,
+                _ => ((h ^ prev) % 12) as usize,
+            };
+            if repeated {
+                self.wf.repeats += 1;
+            } else if self.seen.len() + self.pending.len() < 200000 && key.len() < 128 {
+                self.pending.insert(key);
+            }
+            self.load[stage] += if repeated { 2 } else { 1 };
+            self.lanes[((h ^ prev) % 4) as usize] += word.len() as u64;
+            self.wf.tokens += 1;
+            prev = h.rotate_left(11);
+        }
+        self.previous = prev;
+    }
+    fn finish(mut self, name: String) -> Result<Workflow, String> {
+        if self.wf.tokens == 0 {
+            if self.symbols == 0 {
+                return Err("No readable text or code tokens found.".into());
+            }
+            // Symbolic languages and punctuation-only inputs have no word boundaries.
+            self.wf.tokens = self.symbols;
+            self.load[(self.wf.fingerprint % 12) as usize] = self.symbols;
+            self.lanes[(self.wf.fingerprint % 4) as usize] = self.symbols;
+        }
+        self.wf.name = name;
+        let normalize =
+            |x: u64, total: u64, n: u64| 0.42 + 0.58 * ((x * n) as f32 / total as f32).sqrt();
+        self.wf.weights = self.load.map(|x| normalize(x, self.load.iter().sum(), 12));
+        self.wf.lanes = self.lanes.map(|x| normalize(x, self.lanes.iter().sum(), 4));
+        self.wf.profile = Arc::new(self.index.finish());
+        Ok(self.wf)
+    }
+}
+pub fn from_text(text: &str) -> Result<Workflow, String> {
+    let suffix = if text.contains("fn ") {
+        "rs"
+    } else if text.contains("def ") {
+        "py"
+    } else if text.contains("local function ") || text.contains("vim.api.") {
+        "lua"
+    } else if text.contains("function ") || text.contains("=>") {
+        "js"
+    } else {
+        "txt"
+    };
+    from_buffer(text, &format!("selection.{suffix}"))
+}
+const MAX_PARSE_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn from_buffer(text: &str, filename: &str) -> Result<Workflow, String> {
+    let mut a = Analyzer::new();
+    let source = if text.len() <= MAX_PARSE_BYTES {
+        text
+    } else {
+        ""
+    };
+    a.index.add(filename, source, text.len() as u64);
+    a.wf.files = 1;
+    a.feed(text);
+    a.finish("Pasted text".into())
+}
+
+#[cfg(test)]
+pub fn scan(root: &Path) -> Result<Workflow, String> {
+    scan_options(root, &Default::default(), || false)
+}
+
+fn read_source(
+    file: impl std::io::Read,
+    a: &mut Analyzer,
+    cancel: &impl Fn() -> bool,
+) -> std::io::Result<(String, u64)> {
+    use std::io::{Error, ErrorKind, Read};
+    let mut source = String::new();
+    let mut len = 0;
+    let mut reader = encoding_rs_io::DecodeReaderBytesBuilder::new()
+        .strip_bom(true)
+        .build(file);
+    let mut bytes = Vec::with_capacity(262_148);
+    a.previous = 0;
+    // Carry an incomplete UTF-8 scalar or word to the next block. Split a single
+    // unbounded token if it would otherwise defeat the memory bound.
+    loop {
+        if cancel() {
+            return Err(Error::from(ErrorKind::Interrupted));
+        }
+        let read = (&mut reader).take(131072).read_to_end(&mut bytes)?;
+        if bytes.contains(&0) {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
+        let valid = match std::str::from_utf8(&bytes) {
+            Ok(s) => s,
+            Err(e) if read != 0 && e.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap()
+            }
+            Err(_) => return Err(Error::from(ErrorKind::InvalidData)),
+        };
+        let n = if read == 0 || valid.len() >= 262144 {
+            valid.len()
+        } else {
+            valid
+                .rmatch_indices(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+                .map_or(0, |(i, c)| i + c.len())
+        };
+        a.feed(&valid[..n]);
+        len += n;
+        if len <= MAX_PARSE_BYTES {
+            source.push_str(&valid[..n]);
+        } else {
+            source.clear();
+        }
+        bytes.drain(..n);
+        if read == 0 {
+            break;
+        }
+    }
+    Ok((source, len as u64))
+}
+fn accept(a: &mut Analyzer, path: &str, file: impl std::io::Read, cancel: &impl Fn() -> bool) {
+    let before = (a.wf.clone(), a.load, a.lanes, a.symbols);
+    if let Ok((text, bytes)) = read_source(file, a, cancel) {
+        a.seen.extend(std::mem::take(&mut a.pending));
+        a.wf.files += 1;
+        if bytes > 0 {
+            a.index.add(path, &text, bytes);
+        }
+    } else {
+        a.pending.clear();
+        (a.wf, a.load, a.lanes, a.symbols) = before;
+        a.wf.skipped += 1;
+    }
+}
+fn omit(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".svn"
+            | ".hg"
+            | "target"
+            | "node_modules"
+            | "dist"
+            | "build"
+            | ".venv"
+            | "__pycache__"
+            | ".idea"
+            | ".vscode"
+            | ".vs"
+            | "bin"
+            | "obj"
+            | ".gradle"
+            | "vendor"
+            | "out"
+            | ".next"
+            | "coverage"
+    ) || name.starts_with(".env")
+}
+pub fn prefix(index: usize, count: usize) -> String {
+    if count > 1 {
+        format!("root-{}/", index + 1)
+    } else {
+        String::new()
+    }
+}
+type Rules = std::collections::BTreeMap<std::path::PathBuf, ignore::gitignore::Gitignore>;
+fn rule(rules: &mut Rules, path: &Path, content: &str) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+    for line in content.lines() {
+        builder.add_line(None, line).map_err(|e| e.to_string())?;
+    }
+    rules.insert(
+        dir.to_path_buf(),
+        builder.build().map_err(|e| e.to_string())?,
+    );
+    Ok(())
+}
+fn excluded(path: &Path, rules: &Rules) -> bool {
+    if path.iter().any(|n| omit(&n.to_string_lossy())) {
+        return true;
+    }
+    if rules.is_empty() {
+        return false;
+    }
+    // A negation can override an earlier match on the same entry, but Git
+    // never descends into an ignored directory to re-include a child.
+    path.ancestors().any(|entry| {
+        for dir in entry.ancestors().skip(1) {
+            if let Some(rule) = rules.get(dir) {
+                let m = rule.matched(entry, entry != path);
+                if !m.is_none() {
+                    return m.is_ignore();
+                }
+            }
+        }
+        false
+    })
+}
+fn record(a: &mut Analyzer, name: &str, file: impl std::io::Read, cancel: &impl Fn() -> bool) {
+    let n = a.wf.files;
+    accept(a, name, file, cancel);
+    let details = &mut a.index.profile.local;
+    if n == a.wf.files {
+        details
+            .excluded
+            .push(format!("{name} (unreadable or binary)"))
+    } else {
+        details.included.push(name.into())
+    }
+}
+pub fn archive(path: &Path, respect: bool, cancel: &impl Fn() -> bool) -> Result<Workflow, String> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if zip.len() > 100000 {
+        return Err("More than 100,000 ZIP entries.".into());
+    }
+    let mut a = Analyzer::new();
+    a.index.profile.local.roots.push(path.display().to_string());
+    let mut rules = Rules::new();
+    let mut files = vec![];
+    let mut total = 0u64;
+    for i in 0..zip.len() {
+        if cancel() {
+            return Err("Import cancelled".into());
+        }
+        let Ok(file) = zip.by_index(i) else {
+            a.wf.skipped += 1;
+            continue;
+        };
+        if !file.is_file() || file.is_symlink() {
+            continue;
+        }
+        let Some(path) = file.enclosed_name() else {
+            a.wf.skipped += 1;
+            continue;
+        };
+        let key = path.to_string_lossy().replace('\\', "/");
+        if file.size() > 128 * 1024 * 1024 {
+            a.wf.skipped += 1;
+            a.index.profile.local.excluded.push(key);
+            continue;
+        }
+        total += file.size();
+        if total > 1024 * 1024 * 1024 {
+            return Err("ZIP exceeds 1 GiB uncompressed.".into());
+        }
+        if respect && path.ends_with(".gitignore") {
+            let mut data = String::new();
+            file.take(1_048_576)
+                .read_to_string(&mut data)
+                .map_err(|e| e.to_string())?;
+            rule(&mut rules, &path, &data)?;
+        }
+        files.push((key, i));
+    }
+    files.sort();
+    for (key, i) in files {
+        if cancel() {
+            return Err("Import cancelled".into());
+        }
+        if excluded(Path::new(&key), &rules) {
+            a.index.profile.local.excluded.push(key);
+            continue;
+        }
+        let file = zip.by_index(i).map_err(|e| e.to_string())?;
+        let size = file.size();
+        record(&mut a, &key, file.take(size + 1), cancel);
+    }
+    a.finish(
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+#[cfg(test)]
+pub fn scan_with_cancel(root: &Path, cancel: impl Fn() -> bool) -> Result<Workflow, String> {
+    scan_options(root, &Default::default(), cancel)
+}
+pub fn scan_options(
+    root: &Path,
+    opt: &project::Options,
+    cancel: impl Fn() -> bool,
+) -> Result<Workflow, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    if root.is_file() && project::extension(&root) == "zip" {
+        return archive(&root, opt.ignore, &cancel);
+    }
+    if !opt.branch.trim().is_empty() || !opt.range.trim().is_empty() {
+        if !root.is_dir() {
+            return Err("Choose a local Git folder for branch or range comparison.".into());
+        }
+        return project::snapshot(&root, opt, &cancel);
+    }
+    let roots = project::roots(&root)?;
+    let mut a = Analyzer::new();
+    for (index, base) in roots.iter().enumerate() {
+        let prefix = prefix(index, roots.len());
+        a.index
+            .profile
+            .local
+            .roots
+            .push(format!("{prefix}{}", base.display()));
+        let mut files = vec![];
+        let mut rules = Rules::new();
+        let mut it = walkdir::WalkDir::new(base)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter();
+        while let Some(item) = it.next() {
+            if cancel() {
+                return Err("Import cancelled".into());
+            }
+            let Ok(e) = item else {
+                a.wf.skipped += 1;
+                continue;
+            };
+            let path = if e.depth() == 0 {
+                Path::new(e.file_name())
+            } else {
+                e.path().strip_prefix(base).unwrap_or(e.path())
+            };
+            let key = path.to_string_lossy().replace('\\', "/");
+            if e.depth() != 0
+                && (omit(&e.file_name().to_string_lossy()) || e.file_type().is_symlink())
+            {
+                let suffix = if e.file_type().is_dir() {
+                    it.skip_current_dir();
+                    "/ (subtree)"
+                } else {
+                    ""
+                };
+                a.index
+                    .profile
+                    .local
+                    .excluded
+                    .push(format!("{prefix}{key}{suffix}"));
+                continue;
+            }
+            if !e.file_type().is_file() {
+                continue;
+            }
+            if opt.ignore && e.file_name() == ".gitignore" {
+                let content = std::fs::read_to_string(e.path()).map_err(|e| e.to_string())?;
+                rule(&mut rules, path, &content)?;
+            }
+            files.push((key, e.into_path()));
+        }
+        files.sort();
+        for (key, file) in files {
+            if cancel() {
+                return Err("Import cancelled".into());
+            }
+            let name = format!("{prefix}{key}");
+            if base.is_dir() && excluded(Path::new(&key), &rules) {
+                a.index.profile.local.excluded.push(name);
+                continue;
+            }
+            if let Ok(f) = std::fs::File::open(file) {
+                record(&mut a, &name, f, &cancel)
+            } else {
+                a.wf.skipped += 1;
+                a.index.profile.local.excluded.push(name);
+            }
+        }
+    }
+    if cancel() {
+        return Err("Import cancelled".into());
+    }
+    let mut w = a.finish(
+        root.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    )?;
+    project::histories(&roots, &mut w, opt, &cancel)?;
+    Ok(w)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn chunks_unicode_and_cancellation() {
+        let dir = std::env::temp_dir().join(format!("codethread-tests-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = format!("{}é check save retry", "a ".repeat(65535) + "x");
+        let path = dir.join("ok.txt");
+        std::fs::write(&path, &input).unwrap();
+        let mut bad = input.as_bytes().to_vec();
+        bad.push(0);
+        let malformed = dir.join("broken.bin");
+        std::fs::write(&malformed, bad).unwrap();
+        let w = scan(&dir).unwrap();
+        let from_clip = from_text(&input).unwrap();
+        assert_eq!(w.files, 1);
+        assert_eq!(w.skipped, 1);
+        assert_eq!(w.fingerprint, from_clip.fingerprint);
+        assert_eq!(w.weights, from_clip.weights);
+        assert_eq!(w.lanes, from_clip.lanes);
+        assert!(scan_with_cancel(&dir, || true).is_err());
+        let utf16: Vec<u8> = "\u{feff}Ж retry"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&path, utf16).unwrap();
+        assert_eq!(scan(&path).unwrap().tokens, 2);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(malformed).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
