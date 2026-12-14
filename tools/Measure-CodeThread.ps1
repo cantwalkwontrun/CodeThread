@@ -1,7 +1,7 @@
 # Launch only the supplied CodeThread build. Measure process CPU and the busiest
 # per-process Windows GPU engine. Requires English performance counter names.
 # The restore callback corresponds to tray-icon 0.28 on Windows.
-param([Parameter(Mandatory)][string]$Binary,[ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Label='CodeThread',[ValidateRange(3,600)][int]$IdleSeconds=30)
+param([Parameter(Mandatory)][string]$Binary,[ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Label='CodeThread',[ValidateRange(3,600)][int]$IdleSeconds=30,[switch]$Autoplay)
 $Binary=(Resolve-Path -LiteralPath $Binary).Path
 $ErrorActionPreference='Stop'
 if(-not ('CTProbe' -as [type])) {
@@ -67,7 +67,9 @@ try {
     if($proc.MainWindowTitle -ne 'CodeThread'){throw "Window not ready"}
     $tray=[CTProbe]::Tray($proc.Id)
     Start-Sleep -Seconds 2
-    Measure-CodeThreadPhase 'playing' 5
+    # Use -Autoplay only for an explicitly configured autoplay profile.
+    if($Autoplay){Measure-CodeThreadPhase 'playing' 5}
+    else{Measure-CodeThreadPhase 'paused' $IdleSeconds}
     if(-not [CTProbe]::ShowWindowAsync($h,6)){throw 'Minimise failed'}
     Start-Sleep -Seconds 3
     if([CTProbe]::IsWindowVisible($h) -and !([CTProbe]::IsIconic($h))){throw 'Still visible after minimise'}

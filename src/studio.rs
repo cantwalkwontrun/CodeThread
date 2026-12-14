@@ -76,7 +76,7 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
             }
             studio.prefs = Preferences::read();
             studio.prefs.apply(&cc.egui_ctx);
-            studio.playing = !studio.prefs.paused && !studio.prefs.reduced;
+            studio.playing = studio.prefs.autoplay();
             if input.is_none()
                 && studio.prefs.restore
                 && let Some(path) = studio.prefs.last.clone()
@@ -239,6 +239,7 @@ struct Studio {
     loading: Option<PathBuf>,
     preview_size: Vec2,
     playing: bool,
+    preview_rate: f64,
     cinema: bool,
     job: Option<Job>,
     closing: bool,
@@ -353,7 +354,8 @@ impl Studio {
             trace_offer: None,
             loading: None,
             preview_size: Vec2::ZERO,
-            playing: true,
+            playing: false,
+            preview_rate: 1.,
             cinema: false,
             job: None,
             closing: false,
@@ -1583,6 +1585,28 @@ mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
     #[test]
+    fn start_paused_and_keep_launch_preference() {
+        let mut studio = Studio::new().unwrap();
+        assert!(!studio.playing && !studio.prefs.autoplay());
+        studio.advance_clock(15.);
+        assert_eq!(studio.frame(), 0);
+        studio.toggle_playback();
+        studio.advance_clock(1.);
+        assert_eq!(studio.frame(), 30);
+        assert!(!studio.prefs.autoplay());
+        studio.toggle_playback();
+        studio.advance_clock(7.);
+        assert_eq!(studio.frame(), 30);
+        let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!prefs.autoplay());
+        prefs.paused = false;
+        let mut saved: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert!(saved.autoplay());
+        saved.reduced = true;
+        assert!(!saved.autoplay());
+    }
+    #[test]
     fn committed_export_survives_late_cancel() {
         let mut studio = Studio::new().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -1836,8 +1860,7 @@ mod tests {
     #[test]
     fn editor() {
         let _adapter = crate::gpu::test_adapter();
-        let mut studio = Studio::new().unwrap();
-        studio.playing = false;
+        let studio = Studio::new().unwrap();
         let mut h = Harness::builder()
             .with_size(vec2(1320., 810.))
             .with_theme(Theme::Dark)
@@ -1845,6 +1868,23 @@ mod tests {
             .with_accessibility_check(true)
             .wgpu()
             .build_ui_state(|ui, app: &mut Studio| app.paint(ui), studio);
+        h.run();
+        assert_eq!(h.state().frame(), 0);
+        assert!(h.state().texture.is_some());
+        assert!(!h.state().playing);
+        assert_eq!(h.state().cache.as_ref().unwrap().1, 0);
+        h.get_by_label("Next frame").click();
+        h.run();
+        assert_eq!(h.state().frame(), 1);
+        h.get_by_label("Previous frame").click();
+        h.run();
+        assert_eq!(h.state().frame(), 0);
+        h.state_mut().preview_rate = 0.5;
+        h.state_mut().toggle_playback();
+        h.state_mut().advance_clock(2.);
+        assert_eq!(h.state().time, 1.);
+        h.state_mut().toggle_playback();
+        h.state_mut().preview_rate = 1.;
         h.state_mut().time = 5.;
         h.get_by_label("Play").click();
         h.step();

@@ -1,5 +1,5 @@
 use super::*;
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     pub paused: bool,
@@ -15,7 +15,28 @@ pub(super) struct Preferences {
     pub restore: bool,
     pub last: Option<PathBuf>,
 }
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            paused: true,
+            autosave: false,
+            history: false,
+            channels: Vec::new(),
+            favourites: Vec::new(),
+            recent: Vec::new(),
+            keys: Default::default(),
+            contrast: false,
+            reduced: false,
+            large: false,
+            restore: false,
+            last: None,
+        }
+    }
+}
 impl Preferences {
+    pub fn autoplay(&self) -> bool {
+        !self.paused && !self.reduced
+    }
     fn path() -> Option<PathBuf> {
         crate::data_path("preferences.json")
     }
@@ -94,7 +115,7 @@ impl Studio {
     }
     pub(super) fn preferences(&mut self, ui: &mut Ui) {
         ui.menu_button("Options",|ui|{
-            let mut change=ui.checkbox(&mut self.prefs.paused,"Start paused").changed();
+            let mut change=ui.checkbox(&mut self.prefs.paused,"Start paused").on_hover_text("Open on frame zero. Turn off to play on launch. Reduced motion always starts paused.").changed();
             change|=ui.checkbox(&mut self.prefs.large,"Larger guidance text").changed();
             change|=ui.checkbox(&mut self.prefs.restore,"Reopen last saved scene").changed();
             ui.set_max_width(270.);

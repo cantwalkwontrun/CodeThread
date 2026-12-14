@@ -199,7 +199,11 @@ impl Studio {
         if !self.playing || self.job.is_some() || self.confirm.is_some() {
             return;
         }
-        let mut elapsed = dt;
+        let mut elapsed = if self.take.is_none() {
+            dt * self.preview_rate
+        } else {
+            dt
+        };
         if let Some(t) = &mut self.take
             && t.stage == Stage::Counting
         {

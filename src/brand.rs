@@ -20,12 +20,16 @@ pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
 }
 
 #[cfg(windows)]
+#[path = "tray_skin.rs"]
+mod tray_skin;
+#[cfg(windows)]
 pub mod tray {
+    use super::tray_skin::{EXIT, SHOW, Skin};
     use eframe::egui::{Context, ViewportCommand};
     use std::sync::{Arc, mpsc};
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-        menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+        menu::{ContextMenu, Menu, MenuEvent, MenuItem},
     };
 
     #[derive(Clone, Copy)]
@@ -47,6 +51,7 @@ pub mod tray {
     }
 
     pub struct Tray {
+        _skin: Option<Skin>,
         _icon: TrayIcon,
         _sender: Arc<Sender>,
         rx: mpsc::Receiver<Action>,
@@ -54,9 +59,10 @@ pub mod tray {
 
     impl Tray {
         pub fn new(ctx: &Context) -> Result<Self, Box<dyn std::error::Error>> {
-            let show = MenuItem::with_id("show", "Show CodeThread", true, None);
-            let exit = MenuItem::with_id("exit", "Exit CodeThread", true, None);
-            let menu = Menu::with_items(&[&show, &PredefinedMenuItem::separator(), &exit])?;
+            let show = MenuItem::with_id("show", SHOW, true, None);
+            let exit = MenuItem::with_id("exit", EXIT, true, None);
+            let menu = Menu::with_items(&[&show, &exit])?;
+            let popup = menu.hpopupmenu();
             // Resource 1 contains the outlined small sizes and full-size app art.
             let icon = TrayIconBuilder::new()
                 .with_icon(Icon::from_resource(1, None)?)
@@ -94,6 +100,7 @@ pub mod tray {
                 }
             })));
             Ok(Self {
+                _skin: Skin::install(&icon, popup as _),
                 _icon: icon,
                 _sender: sender,
                 rx,
@@ -144,6 +151,37 @@ pub mod tray {
                 output.viewport_commands[&eframe::egui::ViewportId::ROOT].as_slice(),
                 [ViewportCommand::Close]
             ));
+        }
+        #[test]
+        #[ignore = "Displays the native CodeThread tray menu for one second"]
+        fn dark_popup() {
+            use crate::brand::tray_skin::PAINTED;
+            use std::sync::atomic::Ordering;
+            use windows_sys::Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{EndMenu, KillTimer, SetTimer},
+            };
+            unsafe extern "system" fn dismiss(hwnd: HWND, _: u32, id: usize, _: u32) {
+                unsafe {
+                    KillTimer(hwnd, id);
+                    EndMenu();
+                }
+            }
+            let tray = Tray::new(&Context::default()).unwrap();
+            assert!(tray._skin.is_some(), "Requires normal Windows contrast");
+            PAINTED.store(0, Ordering::Relaxed);
+            let hwnd = tray._icon.window_handle();
+            let timer = unsafe { SetTimer(hwnd, 0x4354, 1000, Some(dismiss)) };
+            assert_ne!(timer, 0);
+            tray._icon.show_menu();
+            unsafe {
+                KillTimer(hwnd, timer);
+            }
+            assert_eq!(
+                PAINTED.load(Ordering::Relaxed),
+                3,
+                "Both command rows should paint with the dark palette"
+            );
         }
         #[test]
         fn windows_icon_resources() {

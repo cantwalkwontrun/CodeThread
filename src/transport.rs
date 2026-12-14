@@ -2,20 +2,29 @@ use super::*;
 #[derive(Clone, Copy)]
 enum Transport {
     Restart,
+    Previous,
+    Next,
     Play,
     Pause,
     Stop,
 }
 
 impl Transport {
-    fn clicked(self, ui: &mut Ui) -> bool {
+    fn clicked(self, ui: &mut Ui, key: &str) -> bool {
         let (label, tip) = match self {
+            Self::Previous => ("Previous frame", "Previous frame"),
+            Self::Next => ("Next frame", "Next frame"),
             Self::Play => ("Play", "Play"),
             Self::Pause => ("Pause", "Pause"),
             Self::Restart => ("Restart", "Return to the start without changing playback"),
             Self::Stop => ("Stop", "Stop and return to the first frame"),
         };
-        let response = ui.allocate_response(vec2(42., 32.), Sense::click());
+        let size = if matches!(self, Self::Play | Self::Pause) {
+            40.
+        } else {
+            36.
+        };
+        let response = ui.allocate_response(Vec2::splat(size), Sense::click());
         response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
         let style = ui.style().interact(&response);
         let primary = matches!(self, Self::Play | Self::Pause);
@@ -25,16 +34,18 @@ impl Transport {
             } else {
                 MINT
             }
-        } else {
+        } else if response.hovered() {
             style.weak_bg_fill
+        } else {
+            Color32::TRANSPARENT
         };
         let fg = if primary { INK } else { style.fg_stroke.color };
         let p = ui.painter();
-        p.rect_filled(response.rect, 6., bg);
+        p.rect_filled(response.rect, 20., bg);
         if response.has_focus() {
             p.rect_stroke(
                 response.rect.expand(2.),
-                7.,
+                22.,
                 Stroke::new(1., MINT),
                 StrokeKind::Outside,
             );
@@ -65,13 +76,57 @@ impl Transport {
                 bar(4., 4., 14.);
             }
             Self::Stop => bar(0., 12., 12.),
+            Self::Previous | Self::Next => {
+                let dir = if matches!(self, Self::Next) { 1. } else { -1. };
+                p.add(Shape::line(
+                    vec![
+                        center + vec2(-3. * dir, -6.),
+                        center + vec2(3. * dir, 0.),
+                        center + vec2(-3. * dir, 6.),
+                    ],
+                    Stroke::new(2., fg),
+                ));
+            }
             Self::Restart => {
                 bar(-6., 2., 14.);
                 triangle(7., -4.);
             }
         }
-        response.on_hover_text(tip).clicked()
+        response
+            .on_hover_text(if key.is_empty() {
+                tip.to_owned()
+            } else {
+                format!("{tip}   ·   {key}")
+            })
+            .clicked()
     }
+}
+
+fn timecode(t: f64) -> String {
+    let ms = (t * 1000.).round() as u64;
+    format!("{:02}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
+}
+fn parse_time(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let v = if let Some((m, s)) = s.split_once(':') {
+        let seconds = s.parse::<f64>().ok()?;
+        if !(0.0..60.0).contains(&seconds) {
+            return None;
+        }
+        m.parse::<u32>().ok()? as f64 * 60. + seconds
+    } else {
+        s.parse().ok()?
+    };
+    (v.is_finite() && v >= 0.).then_some(v)
+}
+
+#[test]
+fn time_entry() {
+    assert_eq!(timecode(59.9999), "01:00.000");
+    assert_eq!(parse_time("02:12.125"), Some(132.125));
+    assert_eq!(parse_time("132.125"), Some(132.125));
+    assert_eq!(parse_time("00:60"), None);
+    assert_eq!(parse_time("NaN"), None);
 }
 
 impl Studio {
@@ -90,78 +145,99 @@ impl Studio {
         ui.spacing_mut().item_spacing = vec2(6., 4.);
         ui.spacing_mut().button_padding = vec2(6., 4.);
         ui.horizontal(|ui| {
-            if Transport::Restart.clicked(ui) {
+            let mut t = self.frame() as f64 / self.scene.rate();
+            let time = ui.add(
+                DragValue::new(&mut t)
+                    .range(0.0..=self.scene.period())
+                    .speed(1. / self.scene.rate())
+                    .fixed_decimals(3)
+                    .custom_formatter(|v, _| timecode(v))
+                    .custom_parser(parse_time),
+            );
+            time.widget_info(|| WidgetInfo::labeled(Role::SpinButton, true, "Time"));
+            if time
+                .on_hover_text("Go to time · enter seconds or minutes:seconds")
+                .changed()
+            {
+                self.seek_frame((t * self.scene.rate()).round() as u32);
+            }
+            let mut f = self.frame();
+            let duration = timecode(self.scene.period());
+            let end = ui.painter().layout_no_wrap(
+                duration,
+                TextStyle::Monospace.resolve(ui.style()),
+                MUTED,
+            );
+            ui.spacing_mut().slider_width = ui.available_width() - end.size().x - 8.;
+            ui.visuals_mut().selection.bg_fill = MINT;
+            let timeline = ui.add(
+                Slider::new(&mut f, 0..=self.scene.count() - 1)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            timeline.widget_info(|| WidgetInfo::labeled(Role::Slider, true, "Timeline"));
+            if timeline.on_hover_text("Timeline · drag to seek").changed() {
+                self.seek_frame(f);
+            }
+            let (rect, _) = ui.allocate_exact_size(end.size(), Sense::hover());
+            ui.painter().galley(rect.min, end, MUTED);
+        });
+        ui.horizontal(|ui| {
+            let wing = (ui.available_width() - (4. * 36. + 40. + 6. * 6.)) / 2.;
+            ui.allocate_ui_with_layout(
+                vec2(wing, 40.),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(wing);
+                    let mut frame = self.frame();
+                    let cap = ui.label("Frame");
+                    if ui
+                        .add(DragValue::new(&mut frame).range(0..=self.scene.count() - 1))
+                        .labelled_by(cap.id)
+                        .on_hover_text(format!("{} frames · starts at zero", self.scene.count()))
+                        .changed()
+                    {
+                        self.seek_frame(frame);
+                    }
+                },
+            );
+
+            if Transport::Restart.clicked(ui, "") {
                 self.time = 0.;
+                self.last = None;
+            }
+            if Transport::Previous.clicked(ui, self.prefs.keys.name(2)) {
+                self.seek_frame(self.frame().saturating_sub(1));
             }
             if (if self.playing {
                 Transport::Pause
             } else {
                 Transport::Play
             })
-            .clicked(ui)
+            .clicked(ui, self.prefs.keys.name(0))
             {
                 self.toggle_playback();
             }
-            if Transport::Stop.clicked(ui) {
-                self.playing = false;
-                self.time = 0.;
-                self.last = None;
+            if Transport::Next.clicked(ui, self.prefs.keys.name(3)) {
+                self.seek_frame(self.frame() + 1);
             }
-            ui.checkbox(&mut self.looping, "Loop");
-            let mut f = self.frame();
-            ui.spacing_mut().slider_width = (ui.available_width() - 6.).max(80.);
-            if ui
-                .add(Slider::new(&mut f, 0..=self.scene.count() - 1).show_value(false))
-                .on_hover_text("Timeline")
-                .changed()
-            {
-                self.seek_frame(f);
+            if Transport::Stop.clicked(ui, self.prefs.keys.name(1)) {
+                self.seek_frame(0);
             }
-        });
-        ui.horizontal(|ui| {
-            let n = self.scene.count();
-            let mut frame = self.frame();
-            if ui
-                .button("−1")
-                .on_hover_text(format!("Previous frame · {}", self.prefs.keys.name(2)))
-                .clicked()
-            {
-                self.seek_frame(frame.saturating_sub(1));
-            }
-            let cap = ui.label("Frame");
-            if ui
-                .add(DragValue::new(&mut frame).range(0..=n - 1))
-                .labelled_by(cap.id)
-                .changed()
-            {
-                self.seek_frame(frame);
-            }
-            if ui
-                .button("+1")
-                .on_hover_text(format!("Next frame · {}", self.prefs.keys.name(3)))
-                .clicked()
-            {
-                self.seek_frame(frame + 1);
-            }
-            let l = ui.label("Time");
-            let mut t = self.time;
-            if ui
-                .add(
-                    DragValue::new(&mut t)
-                        .range(0.0..=self.scene.period())
-                        .speed(0.01)
-                        .fixed_decimals(3)
-                        .suffix(" s"),
-                )
-                .labelled_by(l.id)
-                .changed()
-            {
-                self.seek_frame((t * self.scene.rate()).round() as u32);
-            }
-            ui.label(format!("/ {:.3} s", self.scene.period()));
-            if ui.available_width() > 145. {
-                ui.label(format!("{} frames", n));
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.checkbox(&mut self.looping, "Loop");
+                ComboBox::from_id_salt("preview_rate")
+                    .width(66.)
+                    .selected_text(format!("{}×", self.preview_rate))
+                    .show_ui(ui, |ui| {
+                        ui.label("Preview speed");
+                        for speed in [0.25, 0.5, 1., 1.5, 2.] {
+                            ui.selectable_value(&mut self.preview_rate, speed, format!("{speed}×"));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Preview speed · recording and export stay at normal speed");
+            });
         });
         if let Some(j) = &self.job {
             ui.horizontal(|ui| {
