@@ -4,7 +4,11 @@ use crate::{
     gpu::Renderer,
     scene::Scene,
 };
-use crate::{mapping::Mode, project};
+use crate::{
+    locks::{Field, Locks},
+    mapping::Mode,
+    project,
+};
 use eframe::egui::{self, *};
 use std::{
     path::PathBuf,
@@ -270,6 +274,23 @@ fn title(ui: &mut Ui, t: &str) {
     ui.label(RichText::new(t).color(MINT).size(12.).strong());
 }
 static ORIGINAL: std::sync::LazyLock<Scene> = std::sync::LazyLock::new(Scene::default);
+impl Locks {
+    fn slider<T: egui::emath::Numeric>(
+        &mut self,
+        ui: &mut Ui,
+        field: Field,
+        name: &str,
+        v: &mut T,
+        range: std::ops::RangeInclusive<T>,
+        default: T,
+    ) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
+            self.icon(ui, field, name);
+            value_reset(ui, name, v, range, default);
+        });
+    }
+}
 fn value_reset<T: egui::emath::Numeric>(
     ui: &mut Ui,
     name: &str,
@@ -288,7 +309,7 @@ fn value_reset<T: egui::emath::Numeric>(
                 },
             )
             .inner;
-        ui.spacing_mut().slider_width = 136.;
+        ui.spacing_mut().slider_width = (ui.available_width() - 85.).clamp(85., 136.);
         let response = ui
             .add(Slider::new(v, range).clamping(SliderClamping::Edits))
             .labelled_by(caption.id);
@@ -684,19 +705,29 @@ impl Studio {
     }
     fn shape(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding.x=5.;
+            ui.spacing_mut().item_spacing.x=4.;
             title(ui, "WEAVE");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let tip = "Vary thread shape, material, colours and motion. Keep source, background, camera, timeline and output. Undo restores the previous look. Use Save as to keep a variation.";
-                if ui.button("Randomise all").on_hover_text(tip).clicked() {
-                    match desk::fresh_seed(self.scene.seed) {
-                        Ok(seed) => {
-                            desk::randomise_threads(&mut self.scene, seed);
-                            self.palettes.loaded(&self.scene.palette);
-                        }
-                        Err(error) => self.note(Err(error)),
+            let locks=&mut self.prefs.locks;
+            if ui.button("Lock all").on_hover_text("Exclude every setting from Randomise all").clicked(){
+                locks.set_all(true);
+            }
+            if ui.button("Unlock all").on_hover_text("Include every thread setting in Randomise all").clicked(){
+                locks.set_all(false);
+            }
+            let tip = "Vary unlocked thread settings. Keep source, background, camera, timeline and output. Undo restores the previous look.";
+            if ui.add_enabled(!locks.all_locked(),Button::new("Randomise all"))
+                .on_disabled_hover_text("Unlock a setting first")
+                .on_hover_text(tip).clicked() {
+                match desk::fresh_seed(self.scene.seed) {
+                    Ok(seed) => {
+                        let palette=self.scene.palette;
+                        desk::randomise_threads(&mut self.scene,seed,locks);
+                        if palette!=self.scene.palette {self.palettes.loaded(&self.scene.palette);}
                     }
+                    Err(error)=>self.note(Err(error)),
                 }
-            });
+            }
         });
         let s = &mut self.scene;
         if s.mode != Mode::Obsidian && !s.fixed_weave {
@@ -706,16 +737,31 @@ impl Studio {
             let (sections, strands) = s.counts();
             ui.label(format!("{strands} filaments   /   {sections} sections"));
         } else {
-            value_reset(
+            self.prefs.locks.slider(
                 ui,
+                Field::Filaments,
                 "Filaments",
                 &mut s.filaments,
                 4..=1024,
                 ORIGINAL.filaments,
             );
-            value_reset(ui, "Sections", &mut s.sections, 3..=48, ORIGINAL.sections);
+            self.prefs.locks.slider(
+                ui,
+                Field::Sections,
+                "Sections",
+                &mut s.sections,
+                3..=48,
+                ORIGINAL.sections,
+            );
         }
-        value_reset(ui, "Samples", &mut s.samples, 24..=256, ORIGINAL.samples);
+        self.prefs.locks.slider(
+            ui,
+            Field::Samples,
+            "Samples",
+            &mut s.samples,
+            24..=256,
+            ORIGINAL.samples,
+        );
         ui.small(format!(
             "{} / 4,000,000 points",
             s.counts().0 * s.counts().1 * s.samples
@@ -755,28 +801,73 @@ impl Studio {
                 }
             }
         });
-        value_reset(
+        self.prefs.locks.slider(
             ui,
+            Field::Straight,
             "Straightness",
             &mut s.straight,
             0.0..=1.,
             ORIGINAL.straight,
         );
-        value_reset(ui, "Squareness", &mut s.square, 0.0..=1., ORIGINAL.square);
-        value_reset(
+        self.prefs.locks.slider(
             ui,
+            Field::Square,
+            "Squareness",
+            &mut s.square,
+            0.0..=1.,
+            ORIGINAL.square,
+        );
+        self.prefs.locks.slider(
+            ui,
+            Field::Profile,
             "Square bundle",
             &mut s.profile_square,
             0.0..=1.,
             ORIGINAL.profile_square,
         );
-        value_reset(ui, "Scale", &mut s.scale, 0.3..=1.5, ORIGINAL.scale);
-        value_reset(ui, "Volume", &mut s.volume, 0.1..=2.5, ORIGINAL.volume);
-        value_reset(ui, "Faceting", &mut s.facets, 0.0..=1., ORIGINAL.facets);
-        value_reset(ui, "Twist", &mut s.twist, -64..=64, ORIGINAL.twist);
-        value_reset(ui, "Stream split", &mut s.split, 0.0..=2., ORIGINAL.split);
+        self.prefs.locks.slider(
+            ui,
+            Field::Scale,
+            "Scale",
+            &mut s.scale,
+            0.3..=1.5,
+            ORIGINAL.scale,
+        );
+        self.prefs.locks.slider(
+            ui,
+            Field::Volume,
+            "Volume",
+            &mut s.volume,
+            0.1..=2.5,
+            ORIGINAL.volume,
+        );
+        self.prefs.locks.slider(
+            ui,
+            Field::Facets,
+            "Faceting",
+            &mut s.facets,
+            0.0..=1.,
+            ORIGINAL.facets,
+        );
+        self.prefs.locks.slider(
+            ui,
+            Field::Twist,
+            "Twist",
+            &mut s.twist,
+            -64..=64,
+            ORIGINAL.twist,
+        );
+        self.prefs.locks.slider(
+            ui,
+            Field::Split,
+            "Stream split",
+            &mut s.split,
+            0.0..=2.,
+            ORIGINAL.split,
+        );
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
+            self.prefs.locks.icon(ui, Field::Seed, "Seed");
             let caption = ui.label("Seed");
             ui.add(DragValue::new(&mut s.seed).range(0..=u32::MAX))
                 .labelled_by(caption.id);
@@ -806,16 +897,18 @@ impl Studio {
             value_reset(ui, "Point", &mut self.knot, 0..=11, 0);
             let original = &*ORIGINAL;
             for (i, axis) in ["X", "Y", "Z", "W"].iter().enumerate() {
-                value_reset(
+                self.prefs.locks.slider(
                     ui,
+                    Field::Point(self.knot, i),
                     axis,
                     &mut s.knots[self.knot][i],
                     -900.0..=900.,
                     original.knots[self.knot][i],
                 );
             }
-            value_reset(
+            self.prefs.locks.slider(
                 ui,
+                Field::Radius(self.knot),
                 "Radius",
                 &mut s.radii[self.knot],
                 1.0..=240.,
@@ -825,15 +918,44 @@ impl Studio {
     }
     fn light(&mut self, ui: &mut Ui) {
         let s = &mut self.scene;
-        self.palettes.show(ui, &mut s.palette);
+        self.palettes
+            .show(ui, &mut s.palette, &mut self.prefs.locks);
         ui.separator();
         let pick = Self::background_controls(ui, s, &mut self.palettes);
         ui.separator();
         title(ui, "MATERIAL");
-        value_reset(ui, "Thread width", &mut s.thread, 0.2..=3., ORIGINAL.thread);
-        value_reset(ui, "Exposure", &mut s.exposure, 0.1..=3., ORIGINAL.exposure);
-        value_reset(ui, "Bloom", &mut s.bloom, 0.0..=3., ORIGINAL.bloom);
-        value_reset(ui, "Pulse energy", &mut s.energy, 0.0..=4., ORIGINAL.energy);
+        self.prefs.locks.slider(
+            ui,
+            Field::Thread,
+            "Thread width",
+            &mut s.thread,
+            0.2..=3.,
+            ORIGINAL.thread,
+        );
+        self.prefs.locks.slider(
+            ui,
+            Field::Exposure,
+            "Exposure",
+            &mut s.exposure,
+            0.1..=3.,
+            ORIGINAL.exposure,
+        );
+        self.prefs.locks.slider(
+            ui,
+            Field::Bloom,
+            "Bloom",
+            &mut s.bloom,
+            0.0..=3.,
+            ORIGINAL.bloom,
+        );
+        self.prefs.locks.slider(
+            ui,
+            Field::Energy,
+            "Pulse energy",
+            &mut s.energy,
+            0.0..=4.,
+            ORIGINAL.energy,
+        );
         if pick
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter(
@@ -1250,7 +1372,7 @@ impl Studio {
                 .show(ui, |ui| match self.page {
                     0 => {
                         ui.collapsing("Geometry family, lens and GPU", |ui| {
-                            crate::visual::panel(ui, &mut self.scene)
+                            crate::visual::panel(ui, &mut self.scene, &mut self.prefs.locks)
                         });
                         self.shape(ui)
                     }
@@ -1470,7 +1592,15 @@ impl Studio {
     fn paint(&mut self, ui: &mut Ui) {
         let before = self.scene.clone();
         let take = self.take.is_some();
+        #[cfg(not(test))]
+        let previous_locks = self.prefs.locks.clone();
         self.paint_content(ui);
+        #[cfg(not(test))]
+        if self.prefs.locks != previous_locks
+            && let Err(error) = self.prefs.write()
+        {
+            self.note(Err(format!("Could not save randomisation locks: {error}")));
+        }
         if !take && self.take.is_none() {
             self.desk.log(
                 before,
@@ -2002,6 +2132,23 @@ mod tests {
         h.get_by_label("Reset seed").click();
         h.run();
         assert_eq!(master, h.state().scene);
+        h.get_by_label("Lock all").click();
+        h.run();
+        h.get_by_label("Unlock Seed").click();
+        h.run();
+        h.get_by_label("Randomise all").click();
+        h.run();
+        let mut only_seed = master.clone();
+        only_seed.seed = h.state().scene.seed;
+        assert_ne!(only_seed.seed, master.seed);
+        assert_eq!(h.state().scene, only_seed);
+        h.get_by_label("Undo").click();
+        h.run();
+        assert_eq!(h.state().scene, master);
+        h.get_by_label("Unlock all").click();
+        h.run();
+        h.get_by_label("Lock Filaments").click();
+        h.run();
         h.get_by_label("Randomise all").click();
         h.run();
         let variation = h.state().scene.clone();
@@ -2017,6 +2164,9 @@ mod tests {
                 .write_image_data(&h.render().unwrap())
                 .unwrap();
         }
+        assert_eq!(variation.filaments, master.filaments);
+        h.get_by_label("Unlock Filaments").click();
+        h.run();
         assert_ne!(variation.seed, master.seed);
         assert_ne!(variation.knots, master.knots);
         assert_eq!(variation.palette[0], master.palette[0]);

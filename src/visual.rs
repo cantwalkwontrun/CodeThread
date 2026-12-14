@@ -1,5 +1,8 @@
 //! Versioned optical controls. Defaults use the original single-sample pipeline.
-use crate::scene::Scene;
+use crate::{
+    locks::{Field, Locks},
+    scene::Scene,
+};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -142,9 +145,14 @@ fn named(response: egui::Response, axis: &str, name: &str) {
     response.on_hover_text(caption);
 }
 
-pub fn panel(ui: &mut egui::Ui, s: &mut Scene) {
+pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
     let v = &mut s.visual;
-    let family_label = ui.label("Geometry family");
+    let family_label = ui
+        .horizontal(|ui| {
+            locks.icon(ui, Field::Family, "Geometry family");
+            ui.label("Geometry family")
+        })
+        .inner;
     egui::ComboBox::from_id_salt("family")
         .selected_text(v.family.name())
         .show_ui(ui, |ui| {
@@ -155,8 +163,14 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene) {
         .response
         .labelled_by(family_label.id);
     if v.family == Family::Torus {
-        ui.add(egui::Slider::new(&mut v.winding[0], 1..=12).text("Outer turns"));
-        ui.add(egui::Slider::new(&mut v.winding[1], 1..=12).text("Inner turns"));
+        ui.horizontal(|ui| {
+            locks.icon(ui, Field::Winding(0), "Outer turns");
+            ui.add(egui::Slider::new(&mut v.winding[0], 1..=12).text("Outer turns"));
+        });
+        ui.horizontal(|ui| {
+            locks.icon(ui, Field::Winding(1), "Inner turns");
+            ui.add(egui::Slider::new(&mut v.winding[1], 1..=12).text("Inner turns"));
+        });
         let [a, b] = v.winding;
         if (2..=a.min(b)).any(|i| a % i == 0 && b % i == 0) {
             ui.small("Choose coprime turn counts to avoid retracing the knot.");
@@ -164,50 +178,71 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene) {
     }
     if v.family == Family::Custom {
         ui.small("Each axis = A sin(nt + φ) + B sin((n + 1)t). Drag values or type. Phase is in degrees.");
-        egui::Grid::new("harmonics").show(ui, |ui| {
-            for title in ["Axis", "A", "n", "φ", "B"] {
-                ui.strong(title);
-            }
-            ui.end_row();
-            for (i, axis) in ["X", "Y", "Z", "W"].iter().enumerate() {
-                ui.label(*axis);
-                named(
-                    ui.add(egui::DragValue::new(&mut v.amplitude[i]).range(-720.0..=720.)),
-                    axis,
-                    "Amplitude",
-                );
-                named(
-                    ui.add(egui::DragValue::new(&mut v.frequency[i]).range(-24..=24)),
-                    axis,
-                    "Frequency",
-                );
-                named(
-                    ui.add(egui::DragValue::new(&mut v.offset[i]).range(-720.0..=720.)),
-                    axis,
-                    "Phase in degrees",
-                );
-                named(
-                    ui.add(egui::DragValue::new(&mut v.harmonic[i]).range(-720.0..=720.)),
-                    axis,
-                    "Second amplitude",
-                );
+        egui::Grid::new("harmonics")
+            .spacing([2., 5.])
+            .show(ui, |ui| {
+                for title in ["Axis", "A", "n", "φ", "B"] {
+                    if title != "Axis" {
+                        ui.label("");
+                    }
+                    ui.strong(title);
+                }
                 ui.end_row();
-            }
-        });
+                for (i, axis) in ["X", "Y", "Z", "W"].iter().enumerate() {
+                    ui.label(*axis);
+                    locks.icon(ui, Field::Amplitude(i), &format!("{axis} amplitude"));
+                    named(
+                        ui.add(egui::DragValue::new(&mut v.amplitude[i]).range(-720.0..=720.)),
+                        axis,
+                        "Amplitude",
+                    );
+                    locks.icon(ui, Field::Frequency(i), &format!("{axis} frequency"));
+                    named(
+                        ui.add(egui::DragValue::new(&mut v.frequency[i]).range(-24..=24)),
+                        axis,
+                        "Frequency",
+                    );
+                    locks.icon(ui, Field::Phase(i), &format!("{axis} phase"));
+                    named(
+                        ui.add(egui::DragValue::new(&mut v.offset[i]).range(-720.0..=720.)),
+                        axis,
+                        "Phase in degrees",
+                    );
+                    locks.icon(ui, Field::Harmonic(i), &format!("{axis} second amplitude"));
+                    named(
+                        ui.add(egui::DragValue::new(&mut v.harmonic[i]).range(-720.0..=720.)),
+                        axis,
+                        "Second amplitude",
+                    );
+                    ui.end_row();
+                }
+            });
     }
-    ui.checkbox(&mut v.auto_frame, "Fit projected strands inside frame")
-        .on_hover_text("Reduces magnification only where necessary. Can vary during playback.");
+    ui.horizontal(|ui| {
+        locks.icon(ui, Field::Fit, "Fit projected strands");
+        ui.checkbox(&mut v.auto_frame, "Fit projected strands inside frame")
+            .on_hover_text("Reduces magnification only where necessary. Can vary during playback.");
+    });
     ui.separator();
     ui.label("Lens and grade");
-    ui.add(egui::Slider::new(&mut v.taper, 0.0..=1.).text("Taper"));
-    ui.add(egui::Slider::new(&mut v.contrast, 0.25..=3.).text("Contrast"));
-    egui::ComboBox::from_label("Grade")
-        .selected_text(*GRADES.get(v.grade as usize).unwrap_or(&"Original"))
-        .show_ui(ui, |ui| {
-            for (i, name) in GRADES.iter().enumerate() {
-                ui.selectable_value(&mut v.grade, i as u32, *name);
-            }
-        });
+    ui.horizontal(|ui| {
+        locks.icon(ui, Field::Taper, "Taper");
+        ui.add(egui::Slider::new(&mut v.taper, 0.0..=1.).text("Taper"));
+    });
+    ui.horizontal(|ui| {
+        locks.icon(ui, Field::Contrast, "Contrast");
+        ui.add(egui::Slider::new(&mut v.contrast, 0.25..=3.).text("Contrast"));
+    });
+    ui.horizontal(|ui| {
+        locks.icon(ui, Field::Grade, "Grade");
+        egui::ComboBox::from_label("Grade")
+            .selected_text(*GRADES.get(v.grade as usize).unwrap_or(&"Original"))
+            .show_ui(ui, |ui| {
+                for (i, name) in GRADES.iter().enumerate() {
+                    ui.selectable_value(&mut v.grade, i as u32, *name);
+                }
+            });
+    });
     ui.add(egui::Slider::new(&mut v.aperture, 0.0..=8.).text("Aperture"));
     ui.add(egui::Slider::new(&mut v.focus, -1000.0..=1000.).text("Focus depth"));
     ui.add(egui::Slider::new(&mut v.shutter, 0.0..=360.).text("Shutter °"));
@@ -240,7 +275,7 @@ fn custom_geometry_names() {
     let mut h = Harness::builder()
         .with_size(egui::vec2(900., 1100.))
         .with_accessibility_check(true)
-        .build_ui_state(panel, s);
+        .build_ui_state(|ui, s| panel(ui, s, &mut Locks::default()), s);
     h.run();
     h.get_by_label("X Amplitude");
     h.get_by_label("Y Frequency");

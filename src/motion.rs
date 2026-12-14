@@ -597,16 +597,32 @@ impl Studio {
         });
         ui.separator();
         let mut active = !s.mute_motion && s.auto_motion > 0.;
-        if ui.checkbox(&mut active, "Automate motion").changed() {
+        if ui
+            .horizontal(|ui| {
+                self.prefs
+                    .locks
+                    .icon(ui, Field::Automate, "Automate motion");
+                ui.checkbox(&mut active, "Automate motion").changed()
+            })
+            .inner
+        {
             s.mute_motion = !active;
             if active && s.auto_motion == 0. {
                 s.auto_motion = 1.;
             }
         }
         if active {
-            value_reset(ui, "Strength", &mut s.auto_motion, 0.05..=4., 1.);
-            value_reset(
+            self.prefs.locks.slider(
                 ui,
+                Field::Strength,
+                "Strength",
+                &mut s.auto_motion,
+                0.05..=4.,
+                1.,
+            );
+            self.prefs.locks.slider(
+                ui,
+                Field::Cycles,
                 "Geometry cycles",
                 &mut s.auto_cycles,
                 1..=16,
@@ -619,30 +635,47 @@ impl Studio {
             .iter()
             .enumerate()
         {
-            value_reset(
+            self.prefs.locks.slider(
                 ui,
+                Field::Rotation(i),
                 name,
                 &mut s.rotation[i],
                 -720.0..=720.,
                 ORIGINAL.rotation[i],
             );
         }
-        value_reset(ui, "Drift", &mut s.motion, 0.0..=8., ORIGINAL.motion);
-        value_reset(ui, "Bundle spin", &mut s.spin, -128..=128, ORIGINAL.spin);
+        self.prefs.locks.slider(
+            ui,
+            Field::Drift,
+            "Drift",
+            &mut s.motion,
+            0.0..=8.,
+            ORIGINAL.motion,
+        );
+        self.prefs.locks.slider(
+            ui,
+            Field::Spin,
+            "Bundle spin",
+            &mut s.spin,
+            -128..=128,
+            ORIGINAL.spin,
+        );
         ui.collapsing("Plane turns and swings", |ui| {
             ui.small(
                 "Whole turns and oscillations per loop. Negative values reverse the direction.",
             );
             for (i, plane) in ["XW", "YZ", "ZW"].iter().enumerate() {
-                value_reset(
+                self.prefs.locks.slider(
                     ui,
+                    Field::Orbit(i),
                     &format!("{plane} turns"),
                     &mut s.orbits[i],
                     -128..=128,
                     ORIGINAL.orbits[i],
                 );
-                value_reset(
+                self.prefs.locks.slider(
                     ui,
+                    Field::Swing(i),
                     &format!("{plane} swings"),
                     &mut s.swings[i],
                     -128..=128,

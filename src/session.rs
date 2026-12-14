@@ -2,6 +2,7 @@ use super::*;
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
+    pub locks: crate::locks::Locks,
     pub paused: bool,
     pub autosave: bool,
     pub history: bool,
@@ -18,6 +19,7 @@ pub(super) struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            locks: Default::default(),
             paused: true,
             autosave: false,
             history: false,

@@ -399,10 +399,15 @@ impl PalettePanel {
             self.error.clear();
         }
     }
-    fn editor(&mut self, ui: &mut Ui, p: &mut Colours) {
+    fn editor(&mut self, ui: &mut Ui, p: &mut Colours, locks: &mut crate::locks::Locks) {
         ui.small("Pick a swatch or type a hex value. Enter to apply.");
         Grid::new("colour-editor").spacing([9., 6.]).show(ui, |ui| {
             for (i, role) in ROLES.iter().enumerate() {
+                if i > 0 {
+                    locks.icon(ui, crate::locks::Field::Colour(i), role);
+                } else {
+                    ui.allocate_space(Vec2::splat(24.));
+                }
                 self.swatch(ui, p, i);
                 let role_label = ui.allocate_ui_with_layout(
                     vec2(130., 25.),
@@ -505,7 +510,7 @@ impl PalettePanel {
             }
         }
     }
-    pub fn show(&mut self, ui: &mut Ui, p: &mut Colours) {
+    pub fn show(&mut self, ui: &mut Ui, p: &mut Colours, locks: &mut crate::locks::Locks) {
         if !ui.input(|i| i.pointer.primary_down()) {
             self.history.drag = None;
         }
@@ -516,6 +521,7 @@ impl PalettePanel {
             .or_else(|| self.sets.iter().find(|s| s.colours == *p))
             .map_or("Custom", |s| s.name.as_str());
         ui.horizontal(|ui| {
+            locks.palette(ui);
             ui.label(RichText::new("PALETTE").color(MINT).size(12.).strong());
             ui.add(Label::new(RichText::new(name).strong()).truncate());
         });
@@ -570,7 +576,7 @@ impl PalettePanel {
             }
         }
         if self.editing {
-            self.editor(ui, p);
+            self.editor(ui, p, locks);
         } else {
             self.gallery(ui, p);
         }

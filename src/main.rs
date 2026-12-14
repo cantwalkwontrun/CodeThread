@@ -8,6 +8,7 @@ mod bridge;
 mod camera;
 mod child_job;
 mod live;
+mod locks;
 mod visual;
 use background::{Background, Fit, Picture};
 mod export;

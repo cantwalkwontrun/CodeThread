@@ -65,7 +65,8 @@ fn random_sequence(mut state: u32) -> impl FnMut() -> f32 {
         (state >> 8) as f32 / 16777216.
     }
 }
-pub(super) fn randomise_threads(s: &mut Scene, seed: u32) {
+pub(super) fn randomise_threads(s: &mut Scene, seed: u32, locks: &Locks) {
+    let old = s.clone();
     use crate::visual::Family;
     let mut rand = random_sequence(seed);
     s.seed = seed;
@@ -117,6 +118,7 @@ pub(super) fn randomise_threads(s: &mut Scene, seed: u32) {
     s.auto_motion = 0.15 + rand() * 1.85;
     s.auto_cycles = 1 + (rand() * 4.) as u32;
     s.mute_motion = false;
+    locks.restore(s, &old);
 }
 fn vary(s: &Scene, locks: [bool; 5], seed: u32) -> Scene {
     let mut t = s.clone();
@@ -906,7 +908,7 @@ mod tests {
             .chain([u32::MAX, 7389])
         {
             let mut a = base.clone();
-            randomise_threads(&mut a, seed);
+            randomise_threads(&mut a, seed, &Locks::default());
             a.validate().unwrap();
             assert_eq!(a.seed, seed);
             assert_eq!(a.workflow, base.workflow);
@@ -917,9 +919,61 @@ mod tests {
             assert_eq!(a.counts(), base.counts());
             assert_eq!(a.count(), base.count());
             let b = a.clone();
-            randomise_threads(&mut a, seed);
+            randomise_threads(&mut a, seed, &Locks::default());
             assert_eq!(a, b);
         }
+    }
+    #[test]
+    fn locks_survive_repeated_variations_and_preferences() {
+        let base = Scene {
+            filaments: 1024,
+            sections: 48,
+            samples: 80,
+            ..original()
+        };
+        base.validate().unwrap();
+        let mut prefs = Preferences::default();
+        prefs.locks.set_all(true);
+        let mut s = base.clone();
+        randomise_threads(&mut s, 3, &prefs.locks);
+        assert_eq!(s, base);
+        prefs.locks.set_all(false);
+        use Field::*;
+        for key in [
+            Filaments,
+            Sections,
+            Colour(4),
+            Point(8, 1),
+            Rotation(2),
+            Automate,
+            Family,
+            Phase(0),
+            Seed,
+            Grade,
+            Thread,
+        ] {
+            prefs.locks.set(key, true);
+        }
+        let saved: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert!(saved.locks == prefs.locks);
+        for seed in 1..24 {
+            randomise_threads(&mut s, seed, &saved.locks);
+            s.validate().unwrap();
+            assert_eq!(s.samples, 81);
+            assert_eq!(s.filaments, 1024);
+            assert_eq!(s.sections, 48);
+            assert_eq!(s.seed, base.seed);
+            assert_eq!(s.palette[4], base.palette[4]);
+            assert_eq!(s.knots[8][1], base.knots[8][1]);
+            assert_eq!(s.rotation[2], base.rotation[2]);
+            assert_eq!(s.auto_motion, 0.);
+            assert_eq!(s.visual.family, base.visual.family);
+            assert_eq!(s.visual.offset[0], base.visual.offset[0]);
+            assert_eq!(s.visual.grade, base.visual.grade);
+            assert_eq!(s.thread, base.thread);
+        }
+        assert_ne!(s.knots, base.knots);
     }
     #[test]
     fn variation_and_recovery() {
