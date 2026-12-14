@@ -494,7 +494,7 @@ impl Studio {
             && self.scene.count() >= 4
             && self.preview_error.is_none()
             && self.texture.is_some()
-            && self.presented.as_ref() == Some(&self.scene.preview(self.preview_limit()));
+            && self.presented.as_ref() == Some(&self.preview_scene());
         if self.rate_error.is_some() {
             ui.colored_label(AMBER, "Correct the frame rate in Output before recording.");
         } else if !ready
@@ -543,9 +543,6 @@ impl Studio {
             self.key_editor(ui);
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Reset camera").clicked() {
-                self.camera_undo = Some(std::mem::take(&mut self.scene.camera));
-            }
             if ui
                 .add_enabled(self.camera_undo.is_some(), Button::new("Undo camera"))
                 .clicked()

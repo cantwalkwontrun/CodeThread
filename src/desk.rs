@@ -14,6 +14,7 @@ pub(super) struct Desk {
     find: String,
     lookup: String,
     pub adaptive: bool,
+    pub smooth_playback: bool,
     pub limit: u32,
     pub issued: Option<Instant>,
     pub suspend: bool,
@@ -148,7 +149,6 @@ impl Studio {
         self.selected_event = 0;
         self.key_index = 0;
         self.camera_undo = None;
-        self.visual_undo = None;
 
         self.last = None;
         self.inspect = false;
@@ -191,6 +191,7 @@ impl Studio {
             {
                 self.history(true)
             }
+            self.reset_panel(ui);
         });
     }
     pub(super) fn timeline(&mut self, ui: &mut Ui) {
@@ -735,10 +736,11 @@ impl Studio {
         if ui.button("Focus mode   ·   Esc to exit").clicked() {
             self.desk.focus = true;
         }
+        ui.checkbox(&mut self.desk.smooth_playback,"Supersample playback").on_hover_text("Render at twice the display dimensions when the preview budget allows. Paused frames do this automatically.");
         ui.checkbox(&mut self.desk.adaptive, "Adaptive preview");
         ui.checkbox(&mut self.desk.suspend, "Pause preview when inactive");
         if self.desk.adaptive {
-            ui.small(format!("Current preview limit   {} px", self.desk.limit));
+            ui.small(format!("Adaptive playback limit   {} px", self.desk.limit));
         }
     }
     pub(super) fn autosave(&mut self, ctx: &Context) {

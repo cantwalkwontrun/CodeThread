@@ -46,7 +46,7 @@ Open **Options → Keyboard shortcuts** or press **F1**. Activate a binding, the
 | Ctrl+F / Ctrl+O / Ctrl+Shift+S | Find settings / open scene / save as |
 | Ctrl+I / Ctrl+T / Ctrl+L / Ctrl+Q | Import / Animate / Library / Queue |
 
-**Find** includes adaptive preview and optional suspension when the window loses focus. Preview stops when minimised. Background exports continue. The last 48 scene edits are available for undo. Opening another file clears that history. File writes, editor preferences and external tools are separate. Enable local recovery in Options to snapshot changed unsaved scenes every 45 seconds. Up to eight copies are kept, including embedded pictures. Open one in Library and use Save as to keep it.
+**Find** includes adaptive preview, supersampled playback and optional suspension when the window loses focus. The preview follows the window size and display scaling, up to 4096 pixels on the long edge and 9.44 megapixels. When paused it renders at double the displayed width and height if that fits the budget. Export resolution stays independent. Preview stops when minimised. Background exports continue. The last 48 scene edits are available for undo. Opening another file clears that history. File writes, editor preferences and external tools are separate. Enable local recovery in Options to snapshot changed unsaved scenes every 45 seconds. Up to eight copies are kept, including embedded pictures. Open one in Library and use Save as to keep it.
 
 ## Queue and high precision output
 
@@ -115,7 +115,7 @@ In **Light → Colour sets**, pick a collection from the dropdown and click a ca
 
 - **Edit colours** opens all nine roles. Click a swatch to use the picker or click the hex field, type or paste a value such as `#49F4C1` or `#AFD`, then press Enter. Invalid values leave the last valid colour in place.
 - **Copy all** copies nine values. Choose **Paste set**, paste nine hex codes separated by spaces or commas, then choose **Apply colours**. Use the order shown in the editor, from Background to Highlight.
-- **Undo colour** and **Redo colour** cover palette and background colour edits. **Restore colours** applies the original Obsidian palette. **Reset shape** and **Reset light** each affect one panel and offer **Undo reset**. Camera paths, motion, source data, picture and output survive both resets. Right-click an individual slider to reset its value. Type in the numeric field for precise adjustments.
+- **Undo colour** and **Redo colour** cover palette and background colour edits. **Restore colours** applies the original Obsidian palette. **Reset** sits beside Undo and Redo. It resets the active section. Motion resets geometry motion or camera settings according to the selected tab. Activity returns to simulation and stops live updates. Undo restores scene settings. Reconnect any live feed separately. Right-click an individual slider to reset its value. Type in the numeric field for precise adjustments.
 - **Save set** stores a named copy in the Saved collection for reuse across projects. Each is a separate file in `%LOCALAPPDATA%\CodeThread\palettes`. To remove a set, select it under Saved, choose **Remove saved set** and confirm. Saved scenes include their own colours.
 - The app theme and branding stay fixed. The output uses additive blending, glow and a background vignette, so sampled pixels can differ from the colour codes.
 

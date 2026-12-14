@@ -227,7 +227,6 @@ struct Studio {
     current_path: Option<PathBuf>,
     prefs: Preferences,
     committed_exit: bool,
-    visual_undo: Option<(usize, Scene)>,
     stamp: Option<Stamp>,
     local_path: Option<PathBuf>,
     refresh: bool,
@@ -241,6 +240,7 @@ struct Studio {
     trace_offer: Option<PathBuf>,
     loading: Option<PathBuf>,
     preview_size: Vec2,
+    preview_pixels: Vec2,
     playing: bool,
     preview_rate: f64,
     cinema: bool,
@@ -343,7 +343,6 @@ impl Studio {
             current_path: None,
             prefs: Preferences::default(),
             committed_exit: false,
-            visual_undo: None,
             stamp: None,
             local_path: None,
             refresh: false,
@@ -357,6 +356,7 @@ impl Studio {
             trace_offer: None,
             loading: None,
             preview_size: Vec2::ZERO,
+            preview_pixels: vec2(1280., 720.),
             playing: false,
             preview_rate: 1.,
             cinema: false,
@@ -1086,13 +1086,6 @@ impl Studio {
         if self.scene.mode != Mode::Obsidian {
             ui.checkbox(&mut self.scene.fixed_weave, "Keep the Obsidian geometry");
         }
-        if ui.button("Reset to simulation").clicked() {
-            self.live_ui = Default::default();
-            self.refresh = false;
-            self.apply_workflow(Workflow::default());
-            self.scene.cycles = ORIGINAL.cycles;
-            self.note(Ok("Simulation restored".into()));
-        }
         if matches!(self.scene.mode, Mode::Execution | Mode::Evolution) {
             return;
         }
@@ -1229,45 +1222,36 @@ impl Studio {
             ScrollArea::vertical()
                 .id_salt(self.page)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    match self.page {
-                        0 => {
-                            ui.collapsing("Geometry family, lens and GPU", |ui| {
-                                crate::visual::panel(ui, &mut self.scene)
-                            });
-                            self.shape(ui)
-                        }
-                        5 => self.timeline(ui),
-                        6 => self.library(ui),
-                        7 => {
-                            let f = self.frame();
-                            if self.rate_error.is_some() {
-                                ui.colored_label(
-                                    AMBER,
-                                    "Correct the frame rate in Output before queueing.",
-                                );
-                            }
-                            ui.add_enabled_ui(
-                                self.rate_error.is_none() || self.batch.active(),
-                                |ui| self.batch.panel(ui, &self.scene, f),
+                .show(ui, |ui| match self.page {
+                    0 => {
+                        ui.collapsing("Geometry family, lens and GPU", |ui| {
+                            crate::visual::panel(ui, &mut self.scene)
+                        });
+                        self.shape(ui)
+                    }
+                    5 => self.timeline(ui),
+                    6 => self.library(ui),
+                    7 => {
+                        let f = self.frame();
+                        if self.rate_error.is_some() {
+                            ui.colored_label(
+                                AMBER,
+                                "Correct the frame rate in Output before queueing.",
                             );
                         }
-                        8 => self.find_settings(ui),
-                        9 => self.shortcuts(ui),
-                        1 => {
-                            self.reset_panel(ui);
-                            self.light(ui)
-                        }
-                        2 => {
-                            self.live_ui.panel(ui, &mut self.scene);
-                            self.flow(ui)
-                        }
-                        4 => self.motion(ui),
-                        _ => self.output(ui),
+                        ui.add_enabled_ui(self.rate_error.is_none() || self.batch.active(), |ui| {
+                            self.batch.panel(ui, &self.scene, f)
+                        });
                     }
-                    if self.page == 0 {
-                        self.reset_panel(ui);
+                    8 => self.find_settings(ui),
+                    9 => self.shortcuts(ui),
+                    1 => self.light(ui),
+                    2 => {
+                        self.live_ui.panel(ui, &mut self.scene);
+                        self.flow(ui)
                     }
+                    4 => self.motion(ui),
+                    _ => self.output(ui),
                 });
         });
     }
@@ -1276,7 +1260,10 @@ impl Studio {
         let size = self.preview_size;
         if let Some(tex) = &self.texture {
             let scale = (rect.width() / size.x).min(rect.height() / size.y);
-            let dst = Rect::from_center_size(rect.center(), size * scale);
+            let dpi = ui.ctx().pixels_per_point();
+            let extent = (size * scale * dpi).round() / dpi;
+            let top_left = ((rect.center() - extent * 0.5).to_vec2() * dpi).round() / dpi;
+            let dst = Rect::from_min_size(top_left.to_pos2(), extent);
             ui.painter().image(
                 tex.id(),
                 dst,
@@ -1291,16 +1278,27 @@ impl Studio {
             }
         }
     }
-    fn preview_limit(&self) -> u32 {
-        if self.cinema {
-            1920
-        } else if self.batch.active() {
-            640
-        } else if self.desk.adaptive {
-            self.desk.limit
+    // Work in physical pixels. At 2x an aligned bilinear lookup averages
+    // exactly four adjacent texels, even at fractional desktop DPI scales.
+    fn preview_scene(&self) -> Scene {
+        let mut scene = self.scene.clone();
+        let source = vec2(scene.width as f32, scene.height as f32);
+        let fit = self.preview_pixels / source;
+        let size = (source * fit.x.min(fit.y)).round().max(Vec2::splat(1.));
+        let constrained = self.playing && self.desk.adaptive && !self.cinema && self.take.is_none();
+        let limit = if self.batch.active() && !self.cinema {
+            640.
+        } else if constrained {
+            self.desk.limit as f32
         } else {
-            1280
-        }
+            4096.
+        };
+        let max_scale = (limit / size.max_elem()).min((9_437_184.0 / (size.x * size.y)).sqrt());
+        let double = (!self.playing || self.desk.smooth_playback) && max_scale >= 2.;
+        let target = size * if double { 2. } else { max_scale.min(1.) };
+        scene.width = (target.x.round() as u32).max(1);
+        scene.height = (target.y.round() as u32).max(1);
+        scene
     }
     fn preview(&mut self, ui: &mut Ui) {
         if self.desk.suspend && !ui.ctx().input(|i| i.focused) && self.take.is_none() {
@@ -1324,7 +1322,8 @@ impl Studio {
             ui.colored_label(AMBER, "Preview on hold  ·  showing last valid frame");
             return;
         }
-        let s = self.scene.preview(self.preview_limit());
+        self.preview_pixels = ui.max_rect().size() * ui.ctx().pixels_per_point();
+        let s = self.preview_scene();
         let frame = self.frame();
         let result = self.preview_worker.poll();
         if result.is_some()
@@ -1444,6 +1443,18 @@ impl Studio {
         }
     }
     fn paint(&mut self, ui: &mut Ui) {
+        let before = self.scene.clone();
+        let take = self.take.is_some();
+        self.paint_content(ui);
+        if !take && self.take.is_none() {
+            self.desk.log(
+                before,
+                &self.scene,
+                ui.ctx().input(|i| i.pointer.primary_down()),
+            );
+        }
+    }
+    fn paint_content(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         if self.hidden || ctx.input(|i| i.viewport().minimized == Some(true)) {
             self.last = None;
@@ -1635,16 +1646,7 @@ impl eframe::App for Studio {
         self.lifecycle(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        let before = self.scene.clone();
-        let take = self.take.is_some();
         self.paint(ui);
-        if !take && self.take.is_none() {
-            self.desk.log(
-                before,
-                &self.scene,
-                ui.ctx().input(|i| i.pointer.primary_down()),
-            );
-        }
     }
 }
 
@@ -1652,6 +1654,30 @@ impl eframe::App for Studio {
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
+    #[test]
+    fn physical_preview_size_and_budget() {
+        let mut a = Studio::new().unwrap();
+        let original = a.scene.clone();
+        let dims = |s: Scene| (s.width, s.height);
+        a.preview_pixels = vec2(1600., 1000.);
+        assert_eq!(dims(a.preview_scene()), (3200, 1800));
+        a.playing = true;
+        assert_eq!(dims(a.preview_scene()), (1600, 900));
+        a.preview_pixels = vec2(3840., 2160.);
+        assert_eq!(dims(a.preview_scene()), (3840, 2160));
+        a.desk.adaptive = true;
+        a.desk.limit = 640;
+        assert_eq!(dims(a.preview_scene()), (640, 360));
+        a.playing = false;
+        assert_eq!(dims(a.preview_scene()), (3840, 2160));
+        a.preview_pixels = vec2(7680., 4320.);
+        assert_eq!(dims(a.preview_scene()), (4096, 2304));
+        assert_eq!(a.scene, original);
+        a.scene.width = 360;
+        a.scene.height = 640;
+        a.preview_pixels = vec2(1500., 1280.);
+        assert_eq!(dims(a.preview_scene()), (1440, 2560));
+    }
     #[test]
     fn start_paused_and_keep_launch_preference() {
         let mut studio = Studio::new().unwrap();
@@ -2086,7 +2112,7 @@ mod tests {
         h.get_by_label("Violet Mint").click();
         h.run();
         assert_eq!(h.state().scene.palette, violet);
-        h.get_by_label("Reset light").click();
+        h.get_by_label("Reset").click();
         h.run();
         assert_eq!(h.state().scene.mode, Mode::Architectural);
         assert_eq!(h.state().scene.palette, Scene::default().palette);
@@ -2112,15 +2138,22 @@ mod tests {
         let before = h.state().scene.camera.clone();
         h.get_by_label("Shape").click();
         h.run();
-        h.get_by_label("Reset shape").click();
+        h.get_by_label("Angular").click();
         h.run();
+        h.get_by_label("Reset").click();
+        h.run();
+        assert_eq!(h.state().scene.square, Scene::default().square);
         assert_eq!(h.state().scene.camera, before);
-        h.get_by_label("Undo reset").click();
+        h.get_by_label("Undo").click();
         h.run();
+        assert_eq!(h.state().scene.square, 0.4);
+        h.get_by_label("Redo").click();
+        h.run();
+        assert_eq!(h.state().scene.square, Scene::default().square);
         assert_eq!(h.state().scene.camera, before);
         h.get_by_label("Motion").click();
         h.run();
-        h.get_by_label("Reset camera").click();
+        h.get_by_label("Reset").click();
         h.run();
         assert_eq!(h.state().scene.camera, crate::camera::Camera::default());
         h.get_by_label("Shape").click();
@@ -2140,6 +2173,12 @@ mod tests {
         h.get_by_label("Output").click();
         h.run();
         h.get_by_label("16K").click();
+        h.run();
+        assert_eq!(h.state().scene.width, 15360);
+        h.get_by_label("Reset").click();
+        h.run();
+        assert_eq!(h.state().scene.width, Scene::default().width);
+        h.get_by_label("Undo").click();
         h.run();
         assert_eq!(h.state().scene.width, 15360);
         h.get_by_label("1080p").click();

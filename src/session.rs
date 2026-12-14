@@ -168,7 +168,6 @@ impl Studio {
         self.time = 0.;
         self.selected_event = 0;
         self.key_index = 0;
-        self.visual_undo = None;
         self.camera_undo = None;
         self.inspect = false;
         self.ends = None;
@@ -319,7 +318,26 @@ impl Studio {
                 });
         }
     }
-    fn copy_section(&mut self, page: usize, src: Scene) {
+    pub(super) fn reset_panel(&mut self, ui: &mut Ui) {
+        let tip = match self.page {
+            0 => "Reset shape and geometry",
+            1 => "Reset light and colours, keeping the background type and picture",
+            2 => "Reset activity to simulation and stop following the current source",
+            3 => "Reset output size, frame rate, timing and compression",
+            4 if self.motion_tab == 1 => "Reset camera settings and recorded path",
+            4 => "Reset movement and automation, keeping the camera",
+            _ => "Select Shape, Motion, Light, Activity or Output to reset a section",
+        };
+        if !ui
+            .add_enabled(self.page <= 4, Button::new("Reset"))
+            .on_hover_text(tip)
+            .on_disabled_hover_text(tip)
+            .clicked()
+        {
+            return;
+        }
+        let src = Scene::default();
+        let page = self.page;
         let s = &mut self.scene;
         macro_rules! copy{($($f:ident),*)=>{$(s.$f=src.$f;)*}}
         if page == 0 {
@@ -346,6 +364,32 @@ impl Studio {
                 radii,
                 auto_detail
             );
+        } else if page == 2 {
+            self.live_ui = Default::default();
+            self.refresh = false;
+            self.apply_workflow(Workflow::default());
+            self.scene.cycles = src.cycles;
+            self.note(Ok("Simulation restored".into()));
+        } else if page == 3 {
+            copy!(width, height, fps, fps_den, seconds, repeats, crf);
+            self.rate = s.rate_name();
+            self.rate_error = None;
+        } else if page == 4 && self.motion_tab == 1 {
+            self.camera_undo = Some(std::mem::take(&mut s.camera));
+            self.key_index = 0;
+        } else if page == 4 {
+            copy!(
+                rotation,
+                orbits,
+                swings,
+                spin,
+                motion,
+                auto_motion,
+                mute_motion,
+                auto_cycles,
+                speed,
+                reverse
+            );
         } else {
             s.visual.taper = src.visual.taper;
             s.visual.grade = src.visual.grade;
@@ -353,34 +397,6 @@ impl Studio {
             copy!(palette, thread, exposure, bloom, energy);
             self.palettes.loaded(&s.palette);
         }
-    }
-    pub(super) fn reset_panel(&mut self, ui: &mut Ui) {
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(if self.page == 0 {
-                    "Reset shape"
-                } else {
-                    "Reset light"
-                })
-                .on_hover_text(
-                    "Keeps motion, camera, background type, picture, activity and output.",
-                )
-                .clicked()
-            {
-                self.visual_undo = Some((self.page, self.scene.clone()));
-                self.copy_section(self.page, Scene::default());
-            }
-            if self
-                .visual_undo
-                .as_ref()
-                .is_some_and(|(page, _)| *page == self.page)
-                && ui.button("Undo reset").clicked()
-                && let Some((page, old)) = self.visual_undo.take()
-            {
-                self.copy_section(page, old);
-            }
-        });
     }
     pub(super) fn retime(&mut self, old: f64) {
         let new = self.scene.period();
