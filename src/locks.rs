@@ -44,8 +44,53 @@ pub enum Field {
     Strength,
     Cycles,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Roll {
+    One(Field),
+    Palette,
+}
+
+fn dice(ui: &mut Ui, name: &str, group: bool) -> bool {
+    let label = if name == "Seed" {
+        "Random seed".to_owned()
+    } else {
+        format!("Randomise {name}")
+    };
+    let r = ui.allocate_response(Vec2::splat(24.), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &label));
+    let p = ui.painter();
+    let colour = if r.hovered() || r.has_focus() {
+        Color32::from_rgb(86, 228, 193)
+    } else {
+        Color32::from_rgb(148, 169, 183)
+    };
+    if r.hovered() {
+        p.rect_filled(r.rect, 5., Color32::from_rgb(41, 55, 68));
+    }
+    if r.has_focus() {
+        p.rect_stroke(r.rect, 5., Stroke::new(1.5, colour), StrokeKind::Inside);
+    }
+    let c = r.rect.center();
+    p.rect_stroke(
+        Rect::from_center_size(c, Vec2::splat(14.)),
+        3.,
+        Stroke::new(1.4, colour),
+        StrokeKind::Inside,
+    );
+    for (x, y) in [(-3., -3.), (-3., 3.), (0., 0.), (3., 3.), (3., -3.)] {
+        p.circle_filled(c + vec2(x, y), 1.1, colour);
+    }
+    let hint = if group {
+        label
+    } else {
+        format!("{label} only. Keeps the lock for Randomise all.")
+    };
+    r.on_hover_text(hint).clicked()
+}
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Locks {
+    #[serde(skip)]
+    pub pending: Option<Roll>,
     default_locked: bool,
     exceptions: BTreeSet<Field>,
 }
@@ -69,17 +114,32 @@ impl Locks {
     }
     pub fn icon(&mut self, ui: &mut Ui, key: Field, name: &str) {
         let locked = self.locked(key);
-        if button(ui, locked, name) {
-            self.set(key, !locked);
-        }
+        ui.allocate_ui_with_layout(vec2(50., 24.), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            if button(ui, locked, name) {
+                self.set(key, !locked);
+            }
+            if dice(ui, name, false) {
+                self.pending = Some(Roll::One(key));
+            }
+        });
     }
     pub fn palette(&mut self, ui: &mut Ui) {
         let locked = (1..9).all(|i| self.locked(Field::Colour(i)));
-        if button(ui, locked, "all thread colours") {
-            for i in 1..9 {
-                self.set(Field::Colour(i), !locked);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            if button(ui, locked, "all thread colours") {
+                for i in 1..9 {
+                    self.set(Field::Colour(i), !locked);
+                }
             }
-        }
+            if ui
+                .add_enabled_ui(!locked, |ui| dice(ui, "unlocked thread colours", true))
+                .inner
+            {
+                self.pending = Some(Roll::Palette);
+            }
+        });
     }
     pub fn restore(&self, s: &mut Scene, old: &Scene) {
         use Field::*;

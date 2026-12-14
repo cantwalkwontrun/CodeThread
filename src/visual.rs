@@ -178,45 +178,33 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
     }
     if v.family == Family::Custom {
         ui.small("Each axis = A sin(nt + φ) + B sin((n + 1)t). Drag values or type. Phase is in degrees.");
-        egui::Grid::new("harmonics")
-            .spacing([2., 5.])
-            .show(ui, |ui| {
-                for title in ["Axis", "A", "n", "φ", "B"] {
-                    if title != "Axis" {
-                        ui.label("");
-                    }
-                    ui.strong(title);
-                }
-                ui.end_row();
-                for (i, axis) in ["X", "Y", "Z", "W"].iter().enumerate() {
-                    ui.label(*axis);
-                    locks.icon(ui, Field::Amplitude(i), &format!("{axis} amplitude"));
-                    named(
-                        ui.add(egui::DragValue::new(&mut v.amplitude[i]).range(-720.0..=720.)),
-                        axis,
-                        "Amplitude",
-                    );
-                    locks.icon(ui, Field::Frequency(i), &format!("{axis} frequency"));
-                    named(
-                        ui.add(egui::DragValue::new(&mut v.frequency[i]).range(-24..=24)),
-                        axis,
-                        "Frequency",
-                    );
-                    locks.icon(ui, Field::Phase(i), &format!("{axis} phase"));
-                    named(
-                        ui.add(egui::DragValue::new(&mut v.offset[i]).range(-720.0..=720.)),
-                        axis,
-                        "Phase in degrees",
-                    );
-                    locks.icon(ui, Field::Harmonic(i), &format!("{axis} second amplitude"));
-                    named(
-                        ui.add(egui::DragValue::new(&mut v.harmonic[i]).range(-720.0..=720.)),
-                        axis,
-                        "Second amplitude",
-                    );
-                    ui.end_row();
-                }
-            });
+        for (i, axis) in ["X", "Y", "Z", "W"].iter().enumerate() {
+            ui.separator();
+            for (field, label) in [
+                (Field::Amplitude(i), "Amplitude"),
+                (Field::Frequency(i), "Frequency"),
+                (Field::Phase(i), "Phase in degrees"),
+                (Field::Harmonic(i), "Second amplitude"),
+            ] {
+                ui.horizontal(|ui| {
+                    locks.icon(ui, field, &format!("{axis} {label}"));
+                    let drag = match field {
+                        Field::Amplitude(_) => {
+                            egui::DragValue::new(&mut v.amplitude[i]).range(-720.0..=720.)
+                        }
+                        Field::Frequency(_) => {
+                            egui::DragValue::new(&mut v.frequency[i]).range(-24..=24)
+                        }
+                        Field::Phase(_) => {
+                            egui::DragValue::new(&mut v.offset[i]).range(-720.0..=720.)
+                        }
+                        _ => egui::DragValue::new(&mut v.harmonic[i]).range(-720.0..=720.),
+                    };
+                    named(ui.add(drag), axis, label);
+                    ui.label(format!("{axis} · {label}"));
+                });
+            }
+        }
     }
     ui.horizontal(|ui| {
         locks.icon(ui, Field::Fit, "Fit projected strands");

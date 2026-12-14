@@ -179,6 +179,14 @@ impl PalettePanel {
             history: History::default(),
         }
     }
+    pub fn rolled(&mut self, p: &mut Colours, previous: Colours) {
+        let next = *p;
+        *p = previous;
+        self.history.apply(p, next, None);
+        self.draft = None;
+        self.error.clear();
+        self.follow(p);
+    }
     pub fn loaded(&mut self, p: &Colours) {
         self.history = History::default();
         self.draft = None;
@@ -401,19 +409,19 @@ impl PalettePanel {
     }
     fn editor(&mut self, ui: &mut Ui, p: &mut Colours, locks: &mut crate::locks::Locks) {
         ui.small("Pick a swatch or type a hex value. Enter to apply.");
-        Grid::new("colour-editor").spacing([9., 6.]).show(ui, |ui| {
+        Grid::new("colour-editor").spacing([5., 6.]).show(ui, |ui| {
             for (i, role) in ROLES.iter().enumerate() {
                 if i > 0 {
                     locks.icon(ui, crate::locks::Field::Colour(i), role);
                 } else {
-                    ui.allocate_space(Vec2::splat(24.));
+                    ui.allocate_space(vec2(50., 24.));
                 }
                 self.swatch(ui, p, i);
                 let role_label = ui.allocate_ui_with_layout(
-                    vec2(130., 25.),
+                    vec2(117., 25.),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.set_min_width(130.);
+                        ui.set_min_width(117.);
                         ui.label(*role)
                     },
                 );

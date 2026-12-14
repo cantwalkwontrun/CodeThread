@@ -872,19 +872,6 @@ impl Studio {
             ui.add(DragValue::new(&mut s.seed).range(0..=u32::MAX))
                 .labelled_by(caption.id);
             if ui
-                .button("Random seed")
-                .on_hover_text("Change only the seed. All other settings stay in place.")
-                .clicked()
-            {
-                match desk::fresh_seed(s.seed) {
-                    Ok(value) => s.seed = value,
-                    Err(error) => {
-                        self.note = error;
-                        self.error = true;
-                    }
-                }
-            }
-            if ui
                 .button("Reset seed")
                 .on_hover_text("Restore the original seed (7389)")
                 .clicked()
@@ -1737,6 +1724,18 @@ impl Studio {
                     .resizable(false)
                     .frame(Frame::new().fill(PANEL).inner_margin(16))
                     .show(ui, |ui| self.side(ui));
+                if let Some(target) = self.prefs.locks.pending.take() {
+                    match desk::fresh_seed(self.scene.seed) {
+                        Ok(seed) => {
+                            let palette = self.scene.palette;
+                            desk::roll_one(&mut self.scene, target, &self.prefs.locks, seed);
+                            if self.scene.palette != palette {
+                                self.palettes.rolled(&mut self.scene.palette, palette);
+                            }
+                        }
+                        Err(error) => self.note(Err(error)),
+                    }
+                }
             }
             self.retime(old);
             Panel::bottom("transport")
@@ -2133,6 +2132,21 @@ mod tests {
         h.run();
         assert_eq!(master, h.state().scene);
         h.get_by_label("Lock all").click();
+        h.run();
+        h.get_by_label("Randomise Filaments").click();
+        h.run();
+        let mut rolled = master.clone();
+        rolled.filaments = h.state().scene.filaments;
+        assert_ne!(master.filaments, rolled.filaments);
+        assert_eq!(h.state().scene, rolled);
+        assert!(h.state().prefs.locks.all_locked());
+        h.get_by_label("Undo").click();
+        h.run();
+        assert_eq!(h.state().scene, master);
+        h.get_by_label("Redo").click();
+        h.run();
+        assert_eq!(h.state().scene, rolled);
+        h.get_by_label("Undo").click();
         h.run();
         h.get_by_label("Unlock Seed").click();
         h.run();

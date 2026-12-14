@@ -120,6 +120,113 @@ pub(super) fn randomise_threads(s: &mut Scene, seed: u32, locks: &Locks) {
     s.mute_motion = false;
     locks.restore(s, &old);
 }
+// A single roll is a direct edit. Never mutate the user's lock preferences.
+pub(super) fn roll_one(scene: &mut Scene, target: crate::locks::Roll, locks: &Locks, seed: u32) {
+    use crate::locks::{Field::*, Roll};
+    let mut mask = Locks::default();
+    mask.set_all(true);
+    let mut rand = random_sequence(seed);
+    // Pick a different integer from a bounded range without rejection.
+    let mut different = |old: u32, min: u32, max: u32| {
+        let count = max - min + 1;
+        if count == 1 {
+            return min;
+        }
+        let skip = (min..=max).contains(&old);
+        let pick = min + (rand() * (count - u32::from(skip)) as f32) as u32;
+        pick + u32::from(skip && pick >= old)
+    };
+    match target {
+        Roll::Palette => {
+            for i in 1..9 {
+                mask.set(Colour(i), locks.locked(Colour(i)));
+            }
+            if mask.all_locked() {
+                return;
+            }
+        }
+        Roll::One(key) => {
+            let (sections, filaments) = scene.counts();
+            match key {
+                Seed => {
+                    scene.seed = seed;
+                    return;
+                }
+                Filaments | Sections
+                    if scene.auto_detail && !scene.fixed_weave && scene.mode != Mode::Obsidian =>
+                {
+                    return;
+                }
+                Filaments => {
+                    scene.filaments = different(
+                        scene.filaments,
+                        4,
+                        (4_000_000 / (sections * scene.samples)).min(300),
+                    );
+                    return;
+                }
+                Sections => {
+                    scene.sections = different(
+                        scene.sections,
+                        3,
+                        (4_000_000 / (filaments * scene.samples)).min(22),
+                    );
+                    return;
+                }
+                Samples => {
+                    scene.samples = different(
+                        scene.samples,
+                        24,
+                        (4_000_000 / (sections * filaments)).min(224),
+                    );
+                    return;
+                }
+                Fit => {
+                    scene.visual.auto_frame = !scene.visual.auto_frame;
+                    return;
+                }
+                Automate => {
+                    let active = !scene.mute_motion && scene.auto_motion > 0.;
+                    scene.mute_motion = active;
+                    if scene.auto_motion == 0. {
+                        scene.auto_motion = 1.;
+                    }
+                    return;
+                }
+                Frequency(i) => {
+                    scene.visual.frequency[i] =
+                        different(scene.visual.frequency[i] as u32, 1, 7) as i32;
+                    return;
+                }
+                Winding(i) => {
+                    let other = scene.visual.winding[1 - i];
+                    let choices: Vec<_> = (1..=12)
+                        .filter(|&v| {
+                            v != scene.visual.winding[i]
+                                && !(2..=v.min(other)).any(|d| v % d == 0 && other % d == 0)
+                        })
+                        .collect();
+                    scene.visual.winding[i] = choices[seed as usize % choices.len()];
+                    return;
+                }
+                _ => mask.set(key, false),
+            }
+        }
+    }
+    // Use the same curated ranges and palettes as Randomise all.
+    for i in 0..64u32 {
+        let mut next = scene.clone();
+        randomise_threads(
+            &mut next,
+            seed.wrapping_add(i.wrapping_mul(0x9e37_79b9)),
+            &mask,
+        );
+        if next != *scene {
+            *scene = next;
+            return;
+        }
+    }
+}
 fn vary(s: &Scene, locks: [bool; 5], seed: u32) -> Scene {
     let mut t = s.clone();
     let mut rand = random_sequence(seed);
@@ -922,6 +1029,63 @@ mod tests {
             randomise_threads(&mut a, seed, &Locks::default());
             assert_eq!(a, b);
         }
+    }
+    #[test]
+    fn dice_change_one_setting_even_when_locked() {
+        use crate::locks::{Field::*, Roll};
+        let mut base = original();
+        base.auto_motion = 1.;
+        let mut protected = Locks::default();
+        protected.set_all(true);
+        let mut fields = vec![
+            Seed, Filaments, Sections, Samples, Straight, Square, Profile, Scale, Volume, Facets,
+            Twist, Split, Family, Fit, Taper, Contrast, Grade, Thread, Exposure, Bloom, Energy,
+            Drift, Spin, Strength, Cycles, Automate,
+        ];
+        for i in 0..12 {
+            fields.push(Radius(i));
+            for axis in 0..4 {
+                fields.push(Point(i, axis));
+            }
+        }
+        for i in 1..9 {
+            fields.push(Colour(i));
+        }
+        for i in 0..2 {
+            fields.push(Winding(i));
+        }
+        for i in 0..4 {
+            fields.extend([Frequency(i), Amplitude(i), Harmonic(i), Phase(i)]);
+        }
+        for i in 0..3 {
+            fields.extend([Rotation(i), Orbit(i), Swing(i)]);
+        }
+        for field in fields {
+            let mut next = base.clone();
+            roll_one(&mut next, Roll::One(field), &protected, 41307);
+            next.validate().unwrap();
+            assert_ne!(next, base, "{field:?} did not change");
+            let mut undo = Locks::default();
+            undo.set(field, true);
+            undo.restore(&mut next, &base);
+            assert_eq!(next, base, "{field:?} changed another setting");
+        }
+        protected.set(Colour(4), false);
+        let mut next = base.clone();
+        roll_one(&mut next, Roll::Palette, &protected, 123);
+        assert_ne!(next.palette[4], base.palette[4]);
+        next.palette[4] = base.palette[4];
+        assert_eq!(next, base);
+        let mut dense = Scene {
+            filaments: 1024,
+            sections: 48,
+            samples: 80,
+            ..original()
+        };
+        roll_one(&mut dense, Roll::One(Samples), &protected, 888);
+        dense.validate().unwrap();
+        assert_eq!((dense.filaments, dense.sections), (1024, 48));
+        assert_ne!(dense.samples, 80);
     }
     #[test]
     fn locks_survive_repeated_variations_and_preferences() {
