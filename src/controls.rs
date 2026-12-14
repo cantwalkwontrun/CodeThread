@@ -192,7 +192,9 @@ impl Studio {
                 if self.scene.fixed_weave {
                     ui.small("Fixed geometry is enabled. Only activity will change.");
                 } else {
-                    ui.small("Code shapes the weave. Pulses simulate inferred flow. Apply before exporting.");
+                    ui.small(
+                        "Export uses this preview. Choose Use project to keep editing this weave.",
+                    );
                 }
             }
             if !project && let Some(stamp) = &self.stamp {
@@ -523,6 +525,8 @@ impl Studio {
                 s.background = crate::Background::Solid;
             }
         }
+        let source = self.render_scene();
+        let s = &source;
         title(ui, "EXPORT PREFLIGHT");
         ui.label(export::estimate(s));
         ui.small("Excludes encoder and driver memory. Test large settings first. PNG sequences bypass video limits.");
@@ -603,7 +607,10 @@ impl Studio {
                         &data,
                     ))
                 };
-                Ok(ResultKind::Ends([image(scene.count() - 1)?, image(0)?]))
+                Ok(ResultKind::Ends(
+                    [image(scene.count() - 1)?, image(0)?],
+                    Box::new(source),
+                ))
             });
             return;
         }
@@ -656,6 +663,7 @@ impl Studio {
                                 },
                                 c,
                             ),
+                            Box::new(s),
                         ))
                     },
                 );
@@ -665,6 +673,7 @@ impl Studio {
                     Ok(ResultKind::Check(
                         1,
                         export::check_loop(&s, &mut Renderer::new()?, c),
+                        Box::new(s),
                     ))
                 });
             } else if let Some(folder) = rfd::FileDialog::new()

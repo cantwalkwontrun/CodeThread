@@ -130,8 +130,8 @@ enum ResultKind {
     SceneSaved(PathBuf, Box<Scene>),
     Preview(Workflow),
     Discovery(github::Discovery),
-    Ends([ColorImage; 2]),
-    Check(usize, Result<String, String>),
+    Ends([ColorImage; 2], Box<Scene>),
+    Check(usize, Result<String, String>, Box<Scene>),
     Picture(crate::Picture),
     Saved(PathBuf),
 }
@@ -472,8 +472,7 @@ impl Studio {
     }
     fn preview_import(&self) -> Option<&Workflow> {
         self.pending.as_ref().filter(|w| {
-            self.page == 2
-                && !self.cinema
+            matches!(self.page, 2 | 3 | 7)
                 && self.take.is_none()
                 && !w.profile.local.roots.is_empty()
                 && w.profile.recorded == 0
@@ -533,16 +532,16 @@ impl Studio {
                     self.note(Ok(format!("Scene saved to {}", path.display())));
                     self.saved = Some(path);
                 }
-                Ok(Ok(ResultKind::Ends(images))) => {
+                Ok(Ok(ResultKind::Ends(images, snapshot))) => {
                     self.ends = Some((
-                        self.scene.clone(),
+                        *snapshot,
                         images.map(|im| {
                             ctx.load_texture("Loop boundary", im, TextureOptions::LINEAR)
                         }),
                     ));
                     self.note(Ok("Last and first frames ready in Output.".into()));
                 }
-                Ok(Ok(ResultKind::Check(i, result))) => {
+                Ok(Ok(ResultKind::Check(i, result, snapshot))) => {
                     let stamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -557,7 +556,7 @@ impl Studio {
                             Ok(x) | Err(x) => x,
                         }
                     );
-                    self.checks[i] = Some((self.scene.clone(), text));
+                    self.checks[i] = Some((*snapshot, text));
                     self.note(
                         result
                             .map(|_| "Check complete. See Output for the tested settings.".into())
@@ -608,11 +607,11 @@ impl Studio {
         }
     }
     fn render(&mut self, ctx: &Context, movie: bool) {
-        if let Err(e) = self.scene.validate() {
+        let s = self.render_scene();
+        if let Err(e) = s.validate() {
             self.note(Err(e));
             return;
         }
-        let s = self.scene.clone();
         let frame = self.frame();
         if movie {
             let alpha = s.background == crate::Background::Transparent;
@@ -687,9 +686,10 @@ impl Studio {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(self.job.is_none(), |ui| {
+                    let source = self.render_scene();
                     if ui
                         .add_enabled(
-                            self.scene.video_ready().is_ok() && self.rate_error.is_none(),
+                            source.video_ready().is_ok() && self.rate_error.is_none(),
                             Button::new(
                                 RichText::new(
                                     if self.scene.background == crate::Background::Transparent {
@@ -708,7 +708,7 @@ impl Studio {
                         self.render(ui.ctx(), true);
                     }
                     if ui
-                        .add_enabled(self.scene.validate().is_ok(), Button::new("Save PNG"))
+                        .add_enabled(source.validate().is_ok(), Button::new("Save PNG"))
                         .clicked()
                     {
                         self.render(ui.ctx(), false);
@@ -1380,7 +1380,8 @@ impl Studio {
                             );
                         }
                         ui.add_enabled_ui(self.rate_error.is_none() || self.batch.active(), |ui| {
-                            self.batch.panel(ui, &self.scene, f)
+                            let source = self.render_scene();
+                            self.batch.panel(ui, &source, f)
                         });
                     }
                     8 => self.find_settings(ui),
@@ -1420,11 +1421,18 @@ impl Studio {
     }
     // Work in physical pixels. At 2x an aligned bilinear lookup averages
     // exactly four adjacent texels, even at fractional desktop DPI scales.
-    fn preview_scene(&self) -> Scene {
+    // Resolve the source before applying viewport-only scaling.
+    fn render_scene(&self) -> Scene {
         let mut scene = self.scene.clone();
         if let Some(w) = self.preview_import() {
             Self::map_import(&mut scene, w.clone(), self.refresh);
         }
+        scene
+    }
+    fn preview_scene(&self) -> Scene {
+        self.resize_preview(self.render_scene())
+    }
+    fn resize_preview(&self, mut scene: Scene) -> Scene {
         let source = vec2(scene.width as f32, scene.height as f32);
         let fit = self.preview_pixels / source;
         let size = (source * fit.x.min(fit.y)).round().max(Vec2::splat(1.));
@@ -1456,7 +1464,8 @@ impl Studio {
             return;
         }
 
-        if self.scene.validate().is_err() {
+        let source = self.render_scene();
+        if source.validate().is_err() {
             if self.cinema {
                 self.toggle(ui.ctx());
                 return;
@@ -1466,7 +1475,7 @@ impl Studio {
             return;
         }
         self.preview_pixels = ui.max_rect().size() * ui.ctx().pixels_per_point();
-        let s = self.preview_scene();
+        let s = self.resize_preview(source);
         let frame = self.frame();
         let result = self.preview_worker.poll();
         if result.is_some()
@@ -1770,9 +1779,16 @@ impl Studio {
                     ui.add(
                         Label::new(
                             RichText::new(if let Some(w) = self.preview_import() {
-                                format!("   Import preview    /    {}    ·    Use project to keep this weave", w.title())
+                                format!(
+                                    "   Import preview    /    {}    ·    Export uses this preview",
+                                    w.title()
+                                )
                             } else {
-                                format!("   {name}{status}    /    {}    ·    {}", self.scene.mode.label(), self.scene.workflow.title())
+                                format!(
+                                    "   {name}{status}    /    {}    ·    {}",
+                                    self.scene.mode.label(),
+                                    self.scene.workflow.title()
+                                )
                             })
                             .color(MUTED),
                         )
@@ -2000,6 +2016,72 @@ mod tests {
         assert_eq!(app.preview_scene(), original);
         app.apply_workflow(project);
         assert_eq!(app.preview_scene(), preview);
+    }
+    #[test]
+    fn pending_project_export_matches_visible_frame() {
+        let _guard = crate::gpu::test_adapter();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "fn entry(){dispatch()} fn dispatch(){}",
+        )
+        .unwrap();
+        let mut app = Studio::new().unwrap();
+        app.scene.width = 640;
+        app.scene.height = 360;
+        app.scene.seconds = 1;
+        app.scene.fps = 12;
+        app.time = 0.5;
+        app.playing = false;
+        app.preview_pixels = vec2(320., 180.);
+        app.page = 2;
+        app.source_tab = 1;
+        app.url = "https://github.com/demo/test".into();
+        app.stamp = Some(app.stamp());
+        app.pending = Some(crate::activity::scan(dir.path()).unwrap());
+        let original = app.scene.clone();
+        let snapshot = app.render_scene();
+        assert_ne!(snapshot, original);
+        assert_eq!(app.preview_scene(), snapshot);
+        let mut r = Renderer::new().unwrap();
+        let frame = app.frame();
+        assert_ne!(frame, 0);
+        let expected = r.draw_preview(&app.preview_scene(), frame).unwrap();
+        assert_ne!(expected, r.draw_preview(&original, frame).unwrap());
+        let path = dir.path().join("preview.png");
+        export::still(&path, &snapshot, &mut r, frame, &AtomicBool::new(false)).unwrap();
+        assert_eq!(image::open(path).unwrap().into_rgba8().as_raw(), &expected);
+        if let Some(folder) = std::env::var_os("CT_EXPORT_CHECK") {
+            let folder = PathBuf::from(folder);
+            export::movie(
+                &folder.join("pending.mp4"),
+                &snapshot,
+                &mut r,
+                |_| true,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            for i in 0..snapshot.count() {
+                std::fs::write(
+                    folder.join(format!("preview-{i}.rgba")),
+                    r.draw_preview(&app.preview_scene(), i).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        app.preview_pixels = vec2(160., 90.);
+        for page in [2, 3, 7] {
+            app.page = page;
+            assert_eq!(app.render_scene(), snapshot);
+            assert_eq!(app.preview_scene().width, 320);
+            assert_eq!(app.preview_scene().workflow, snapshot.workflow);
+        }
+        app.url.push('2');
+        assert_eq!(app.render_scene(), original);
+        app.url.pop();
+        app.pending = None;
+        assert_eq!(app.render_scene(), original);
+        assert_eq!(app.scene, original);
     }
     #[test]
     fn scaled_controls_and_camera_keys() {
