@@ -357,6 +357,26 @@ struct Change {
     target: Option<usize>,
     root: usize,
 }
+// A commit often follows a file save without changing any working-tree
+// metadata. Include the checked-out object ID in a watched folder's stamp.
+// Ask Git to resolve worktrees, packed refs and detached HEAD consistently.
+pub(crate) fn watched_revision(root: &Path, cancel: &impl Fn() -> bool) -> Option<String> {
+    if !root.ancestors().any(|p| p.join(".git").exists()) {
+        return None;
+    }
+    let scratch = tempfile::tempdir().ok()?;
+    let out = scratch.path().join("head");
+    git(
+        root,
+        &["rev-parse", "--verify", "HEAD"],
+        &out,
+        false,
+        cancel,
+    )
+    .ok()?;
+    fs::read_to_string(out).ok()
+}
+
 pub fn histories(
     roots: &[PathBuf],
     w: &mut Workflow,
@@ -367,6 +387,7 @@ pub fn histories(
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let tmp = scratch.path().join("log");
     let p = std::sync::Arc::make_mut(&mut w.profile);
+    p.local.respects_ignore = opt.ignore;
     let map: HashMap<_, _> = p
         .modules
         .iter()
@@ -540,6 +561,7 @@ pub fn histories(
     for (i, row) in changes.into_iter().enumerate() {
         let to = row.target.unwrap();
         let from = last[row.root].replace(to).unwrap_or(to);
+        p.local.revisions.push(row.id.clone());
         p.local.commits.push(format!(
             "{} · +{} / −{} · {}",
             row.id.chars().take(10).collect::<String>(),
@@ -559,6 +581,49 @@ pub fn histories(
     }
     Ok(())
 }
+/// Reanalyse immutable commit archives. Sampling includes the first and last
+/// matched revisions and preserves each commit's position in the original loop.
+pub(crate) fn time_travel(mut w: Workflow, cancel: impl Fn() -> bool) -> Result<Workflow, String> {
+    let p = &w.profile;
+    let folder = p
+        .local
+        .folder
+        .as_deref()
+        .ok_or("Choose a local Git folder.")?;
+    let len = p.local.revisions.len();
+    if len < 2 || len != p.commits.len() {
+        return Err("Need at least two matched revisions.".into());
+    }
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let zip = scratch.path().join("epoch.zip");
+    let count = len.min(16);
+    let mut epochs = Vec::with_capacity(count);
+    for i in 0..count {
+        if cancel() {
+            return Err("Cancelled".into());
+        }
+        let index = (len - 1) * i / (count - 1);
+        let oid = &p.local.revisions[index];
+        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|v| v.is_ascii_hexdigit()) {
+            return Err("Invalid Git revision identifier.".into());
+        }
+        git(
+            folder,
+            &["archive", "--format=zip", oid, "--", "."],
+            &zip,
+            false,
+            &cancel,
+        )?;
+        let revision = activity::archive(&zip, p.local.respects_ignore, &cancel)
+            .map_err(|e| format!("Snapshot {} · {e}", &oid[..10]))?;
+        epochs.push(crate::live::Epoch::new(
+            &revision.profile,
+            p.commits[index].start,
+        ));
+    }
+    std::sync::Arc::make_mut(&mut w.profile).epochs = epochs;
+    Ok(w)
+}
 pub fn trace(path: &Path, cancel: impl Fn() -> bool) -> Result<Workflow, String> {
     let f = fs::File::open(path).map_err(|e| e.to_string())?;
     if f.metadata().map_err(|e| e.to_string())?.len() > 128 * 1024 * 1024 {
@@ -571,8 +636,15 @@ pub fn trace(path: &Path, cancel: impl Fn() -> bool) -> Result<Workflow, String>
         .unwrap_or(&v)
         .as_array()
         .ok_or("Expected Chrome Trace Event JSON.")?;
+    trace_rows(path, rows, cancel)
+}
+pub(crate) fn trace_rows(
+    path: &Path,
+    rows: &[serde_json::Value],
+    cancel: impl Fn() -> bool,
+) -> Result<Workflow, String> {
     let mut raw = vec![];
-    let mut stacks = HashMap::<String, Vec<(f64, u64)>>::new();
+    let mut stacks = HashMap::<String, Vec<(f64, u64, crate::live::Outcome)>>::new();
     let mut lanes = HashMap::new();
     let mut names = HashMap::new();
     for r in rows {
@@ -590,15 +662,19 @@ pub fn trace(path: &Path, cancel: impl Fn() -> bool) -> Result<Workflow, String>
                 .take(120)
                 .collect::<String>()
         });
+        let mut outcome = crate::live::Outcome::read(r);
         let (start, duration, id) = match r["ph"].as_str().unwrap_or("X") {
             "B" => {
-                stacks.entry(key).or_default().push((ts, sym));
+                stacks.entry(key).or_default().push((ts, sym, outcome));
                 continue;
             }
             "E" => {
-                let Some((t, id)) = stacks.get_mut(&key).and_then(|s| s.pop()) else {
+                let Some((t, id, initial)) = stacks.get_mut(&key).and_then(|s| s.pop()) else {
                     continue;
                 };
+                if outcome == crate::live::Outcome::Normal {
+                    outcome = initial;
+                }
                 (t, ts - t, id)
             }
             "i" | "I" | "X" => (ts, r["dur"].as_f64().unwrap_or(0.), sym),
@@ -609,7 +685,7 @@ pub fn trace(path: &Path, cancel: impl Fn() -> bool) -> Result<Workflow, String>
         }
         let next = lanes.len();
         let lane = *lanes.entry(key).or_insert(next);
-        raw.push((start, duration, id, lane));
+        raw.push((start, duration, id, lane, outcome));
     }
     if raw.is_empty() {
         return Err("No complete, paired or instant trace events.".into());
@@ -691,10 +767,12 @@ pub fn trace(path: &Path, cancel: impl Fn() -> bool) -> Result<Workflow, String>
         if cancel() {
             return Err("Import cancelled".into());
         }
-        let (start, dur, id, lane) = raw[i];
+        let (start, dur, id, lane, outcome) = raw[i];
+        p.outcomes.push(outcome);
         p.trace_threads.push(lane);
         p.local.trace.push(format!(
-            "{}   ·   PID:TID {}   ·   {:.2} µs + {:.2} µs",
+            "{}{}   ·   PID:TID {}   ·   {:.2} µs + {:.2} µs",
+            outcome.label(),
             names[&id],
             p.local.thread_names[lane],
             start - min,
@@ -717,6 +795,12 @@ pub fn trace(path: &Path, cancel: impl Fn() -> bool) -> Result<Workflow, String>
             strength: 1.0 + ((dur / span) as f32).sqrt(),
             reverse: false,
         });
+    }
+    if p.outcomes
+        .iter()
+        .all(|o| *o == crate::live::Outcome::Normal)
+    {
+        p.outcomes.clear();
     }
     let fingerprint = p
         .modules

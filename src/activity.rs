@@ -570,6 +570,99 @@ pub fn archive(path: &Path, respect: bool, cancel: &impl Fn() -> bool) -> Result
 pub fn scan_with_cancel(root: &Path, cancel: impl Fn() -> bool) -> Result<Workflow, String> {
     scan_options(root, &Default::default(), cancel)
 }
+// Share exactly the same traversal and ignore rules with the metadata watcher.
+fn collect_files(
+    base: &Path,
+    prefix: &str,
+    ignore: bool,
+    cancel: &impl Fn() -> bool,
+    a: &mut Analyzer,
+) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+    let mut files = vec![];
+    let mut rules = Rules::new();
+    let mut it = walkdir::WalkDir::new(base)
+        .follow_links(false)
+        .sort_by_key(|e| (e.file_name() != ".gitignore", e.file_name().to_owned()))
+        .into_iter();
+    while let Some(item) = it.next() {
+        if cancel() {
+            return Err("Import cancelled".into());
+        }
+        let Ok(e) = item else {
+            a.wf.skipped += 1;
+            continue;
+        };
+        let path = if e.depth() == 0 {
+            Path::new(e.file_name())
+        } else {
+            e.path().strip_prefix(base).unwrap_or(e.path())
+        };
+        let key = path.to_string_lossy().replace('\\', "/");
+        if e.depth() != 0
+            && (omit(&e.file_name().to_string_lossy())
+                || e.file_type().is_symlink()
+                || (e.file_type().is_dir() && excluded_as(path, &rules, true)))
+        {
+            let suffix = if e.file_type().is_dir() {
+                it.skip_current_dir();
+                "/ (subtree)"
+            } else {
+                ""
+            };
+            a.index
+                .profile
+                .local
+                .excluded
+                .push(format!("{prefix}{key}{suffix}"));
+            continue;
+        }
+        if !e.file_type().is_file() {
+            continue;
+        }
+        if ignore && e.file_name() == ".gitignore" {
+            let content = std::fs::read_to_string(e.path()).map_err(|e| e.to_string())?;
+            rule(&mut rules, path, &content)?;
+        }
+        files.push((key, e.into_path()));
+    }
+    files.sort();
+    let mut included = Vec::with_capacity(files.len());
+    let folder = base.is_dir();
+    for (key, file) in files {
+        if cancel() {
+            return Err("Import cancelled".into());
+        }
+        let name = format!("{prefix}{key}");
+        if folder && excluded(Path::new(&key), &rules) {
+            a.index.profile.local.excluded.push(name);
+            continue;
+        }
+
+        included.push((name, file));
+    }
+    Ok(included)
+}
+pub(crate) fn folder_stamp(base: &Path, cancel: &impl Fn() -> bool) -> Result<u64, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut a = Analyzer::new();
+    let base = base.canonicalize().map_err(|e| e.to_string())?;
+    for (name, path) in collect_files(&base, "", true, cancel, &mut a)? {
+        if cancel() {
+            return Err("Cancelled".into());
+        }
+        let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        name.hash(&mut hash);
+        meta.len().hash(&mut hash);
+        meta.modified().ok().hash(&mut hash);
+    }
+    a.wf.skipped.hash(&mut hash);
+    project::watched_revision(&base, cancel).hash(&mut hash);
+    if cancel() {
+        return Err("Cancelled".into());
+    }
+    Ok(hash.finish())
+}
 pub fn scan_options(
     root: &Path,
     opt: &project::Options,
@@ -599,62 +692,9 @@ pub fn scan_options(
             .local
             .roots
             .push(format!("{prefix}{}", base.display()));
-        let mut files = vec![];
-        let mut rules = Rules::new();
-        let mut it = walkdir::WalkDir::new(base)
-            .follow_links(false)
-            .sort_by_key(|e| (e.file_name() != ".gitignore", e.file_name().to_owned()))
-            .into_iter();
-        while let Some(item) = it.next() {
+        for (name, file) in collect_files(base, &prefix, opt.ignore, &cancel, &mut a)? {
             if cancel() {
                 return Err("Import cancelled".into());
-            }
-            let Ok(e) = item else {
-                a.wf.skipped += 1;
-                continue;
-            };
-            let path = if e.depth() == 0 {
-                Path::new(e.file_name())
-            } else {
-                e.path().strip_prefix(base).unwrap_or(e.path())
-            };
-            let key = path.to_string_lossy().replace('\\', "/");
-            if e.depth() != 0
-                && (omit(&e.file_name().to_string_lossy())
-                    || e.file_type().is_symlink()
-                    || (e.file_type().is_dir() && excluded_as(path, &rules, true)))
-            {
-                let suffix = if e.file_type().is_dir() {
-                    it.skip_current_dir();
-                    "/ (subtree)"
-                } else {
-                    ""
-                };
-                a.index
-                    .profile
-                    .local
-                    .excluded
-                    .push(format!("{prefix}{key}{suffix}"));
-                continue;
-            }
-            if !e.file_type().is_file() {
-                continue;
-            }
-            if opt.ignore && e.file_name() == ".gitignore" {
-                let content = std::fs::read_to_string(e.path()).map_err(|e| e.to_string())?;
-                rule(&mut rules, path, &content)?;
-            }
-            files.push((key, e.into_path()));
-        }
-        files.sort();
-        for (key, file) in files {
-            if cancel() {
-                return Err("Import cancelled".into());
-            }
-            let name = format!("{prefix}{key}");
-            if base.is_dir() && excluded(Path::new(&key), &rules) {
-                a.index.profile.local.excluded.push(name);
-                continue;
             }
             if let Ok(f) = std::fs::File::open(file) {
                 record(&mut a, &name, f, &cancel)

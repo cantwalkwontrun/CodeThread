@@ -5,6 +5,9 @@ use std::f32::consts::{PI, TAU};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Scene {
+    pub visual: crate::visual::Visual,
+    pub animation: crate::animate::Animation,
+    pub live: crate::live::Live,
     pub camera: crate::camera::Camera,
     pub mode: crate::mapping::Mode,
     pub auto_detail: bool,
@@ -55,6 +58,9 @@ pub struct Scene {
 impl Default for Scene {
     fn default() -> Self {
         Self {
+            visual: Default::default(),
+            animation: Default::default(),
+            live: Default::default(),
             camera: Default::default(),
             mode: Default::default(),
             auto_detail: true,
@@ -125,6 +131,8 @@ impl Default for Scene {
 }
 impl Scene {
     pub fn validate(&self) -> Result<(), String> {
+        self.visual.validate()?;
+        self.animation.validate()?;
         self.camera.validate()?;
         if self.background == crate::Background::Picture && self.picture.is_none() {
             return Err("Choose a background picture.".into());
@@ -152,6 +160,24 @@ impl Scene {
         .any(|x| !x.is_finite())
         {
             return Err("Geometry and lighting settings must be finite.".into());
+        }
+        if self.knots.iter().flatten().any(|x| x.abs() > 10000.)
+            || self.radii.iter().any(|x| !(0.0..=10000.).contains(x))
+            || [
+                self.scale,
+                self.volume,
+                self.thread,
+                self.split,
+                self.exposure,
+                self.bloom,
+                self.energy,
+                self.motion,
+            ]
+            .iter()
+            .any(|x| !(0.0..=100.).contains(x))
+            || !(0.0..=1.).contains(&self.facets)
+        {
+            return Err("Geometry or lighting exceeds the renderer's safe range.".into());
         }
         if !(-64..=64).contains(&self.twist)
             || !(0.0..=4.).contains(&self.auto_motion)
@@ -261,10 +287,11 @@ impl Scene {
                 .max(self.camera.turns.unsigned_abs())
                 .max(2 * self.camera.cycles);
         }
-        (2 * peak >= n).then(|| {
+        let needed = (2. * peak as f32 * (1. + self.animation.ramp.abs())).ceil() as u32;
+        (needed >= n).then(|| {
             format!(
                 "Motion may appear to reverse at {n} frames per loop. Use more than {} frames or reduce turns and cycles.",
-                2 * peak
+                needed
             )
         })
     }
@@ -317,13 +344,17 @@ impl Scene {
         self.samples * self.sections
     }
     pub fn phase(&self, frame: u32) -> f64 {
-        let n = self.count();
-        let f = frame % n;
-        if self.reverse && f != 0 {
-            (n - f) as f64 / n as f64
+        self.phase_fraction(frame as f64)
+    }
+    pub fn phase_fraction(&self, frame: f64) -> f64 {
+        let n = self.count() as f64;
+        let f = frame.rem_euclid(n);
+        let p = if self.reverse && f != 0. {
+            (n - f) / n
         } else {
-            f as f64 / n as f64
-        }
+            f / n
+        };
+        self.animation.warp(p)
     }
     // Sample the closed motion curve directly so scrubbing, tile order and
     // rendering speed cannot affect a frame. Reduce angles before GPU upload.
@@ -463,6 +494,7 @@ pub fn samples(s: &Scene, phase: f32, bundle_spin: f32, axes: &[bool; 12]) -> Ve
                 width *= 0.9 + 0.065 * blend(m.branches, next.branches).ln_1p().min(5.);
             }
             let spin = u * TAU / 12. * s.twist as f32
+                + s.animation.twist_offset * (u * TAU / 12.).sin()
                 + 0.38 * (u * PI + time).sin()
                 + bundle_spin
                 + s.motion * 0.3 * (time * 2. + u * PI / 3.).sin();

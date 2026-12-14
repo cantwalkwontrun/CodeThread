@@ -10,8 +10,8 @@ enum Transport {
 impl Transport {
     fn clicked(self, ui: &mut Ui) -> bool {
         let (label, tip) = match self {
-            Self::Play => ("Play", "Play · Space"),
-            Self::Pause => ("Pause", "Pause · Space"),
+            Self::Play => ("Play", "Play"),
+            Self::Pause => ("Pause", "Pause"),
             Self::Restart => ("Restart", "Return to the start without changing playback"),
             Self::Stop => ("Stop", "Stop and return to the first frame"),
         };
@@ -123,7 +123,7 @@ impl Studio {
             let mut frame = self.frame();
             if ui
                 .button("−1")
-                .on_hover_text("Previous frame · Left")
+                .on_hover_text(format!("Previous frame · {}", self.prefs.keys.name(2)))
                 .clicked()
             {
                 self.seek_frame(frame.saturating_sub(1));
@@ -138,7 +138,7 @@ impl Studio {
             }
             if ui
                 .button("+1")
-                .on_hover_text("Next frame · Right")
+                .on_hover_text(format!("Next frame · {}", self.prefs.keys.name(3)))
                 .clicked()
             {
                 self.seek_frame(frame + 1);

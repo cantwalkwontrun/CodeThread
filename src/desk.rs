@@ -1,0 +1,890 @@
+use super::*;
+use crate::animate::{CHANNELS, Track, param};
+use std::collections::VecDeque;
+#[derive(Default)]
+pub(super) struct Desk {
+    pub thumbs: std::collections::HashMap<PathBuf, TextureHandle>,
+    past: VecDeque<Scene>,
+    future: Vec<Scene>,
+    merging: bool,
+    travel: bool,
+    channel: usize,
+    key: usize,
+    edit: Option<(usize, f64)>,
+    find: String,
+    lookup: String,
+    pub adaptive: bool,
+    pub limit: u32,
+    pub issued: Option<Instant>,
+    pub suspend: bool,
+    pub focus: bool,
+    gallery: Vec<Card>,
+    worker: Option<PreviewWorker>,
+    cursor: usize,
+    stamp: Option<f64>,
+    locks: [bool; 5],
+    seed: u32,
+    pinned: Option<Scene>,
+    pub compare: bool,
+    recovery: Option<Instant>,
+    last_saved: Option<Scene>,
+    pending: Option<mpsc::Receiver<Result<Scene, String>>>,
+}
+#[derive(Clone)]
+struct Card {
+    scene: Scene,
+    name: String,
+    image: Option<TextureHandle>,
+}
+impl Card {
+    fn new(scene: Scene, name: String) -> Self {
+        Self {
+            scene,
+            name,
+            image: None,
+        }
+    }
+}
+fn vary(s: &Scene, locks: [bool; 5], seed: u32) -> Scene {
+    let mut t = s.clone();
+    let mut state = seed;
+    let mut rand = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 8) as f32 / 16777216.
+    };
+    if !locks[0] {
+        t.volume = 0.55 + rand();
+        t.square = rand();
+        t.straight = rand();
+        t.twist = (rand() * 16.).round() as i32 - 8;
+        t.profile_square = rand();
+    }
+    if !locks[1] {
+        let sets = crate::palettes::builtins();
+        t.palette = sets[(rand() * sets.len() as f32) as usize].colours;
+    }
+    if !locks[2] {
+        t.camera.automate = true;
+        t.camera.sweep = rand() * 160. - 80.;
+        t.camera.lift = rand() * 50. - 25.;
+        t.camera.push = rand() * 0.26;
+        t.camera.cycles = 1 + (rand() * 3.) as u32;
+    }
+    if !locks[3] {
+        t.auto_cycles = 1 + (rand() * 3.) as u32;
+        t.auto_motion = 0.3 + rand() * 1.9;
+        t.mute_motion = false;
+        t.rotation = std::array::from_fn(|_| rand() * 140. - 70.);
+    }
+    if !locks[4] {
+        t.cycles = 1 + (rand() * 8.) as u32;
+        t.energy = 0.6 + rand() * 1.6;
+    }
+    t
+}
+impl Desk {
+    pub fn new() -> Self {
+        Self {
+            seed: 7389,
+            locks: [true, true, false, false, true],
+            limit: 1280,
+            ..Default::default()
+        }
+    }
+    pub fn clear(&mut self) {
+        self.gallery.clear();
+        self.compare = false;
+        self.cursor = 0;
+        self.pinned = None;
+        self.worker = None;
+        self.last_saved = None;
+        self.recovery = None;
+        self.past.clear();
+        self.future.clear();
+        self.merging = false;
+        self.travel = true;
+        self.edit = None;
+    }
+    pub fn leave_gallery(&mut self) {
+        self.worker = None;
+        self.cursor = 0;
+        self.stamp = None;
+    }
+    pub fn log(&mut self, prev: Scene, scene: &Scene, drag: bool) {
+        if !self.travel && scene != &prev {
+            if !self.merging {
+                if self.past.len() >= 48 {
+                    self.past.pop_front();
+                }
+                self.past.push_back(prev);
+            }
+            self.future.clear();
+            self.merging = drag;
+        }
+        if !drag {
+            self.merging = false
+        }
+        self.travel = false;
+    }
+}
+fn smooth(path: &mut Arc<Vec<crate::camera::Key>>) {
+    let old = path.clone();
+    let n = old.len();
+    for (i, k) in Arc::make_mut(path).iter_mut().enumerate() {
+        for j in 0..3 {
+            k.view[j] =
+                0.5 * k.view[j] + 0.25 * (old[(i + n - 1) % n].view[j] + old[(i + 1) % n].view[j]);
+        }
+    }
+}
+impl Studio {
+    pub(super) fn install_edit(&mut self, s: Scene) {
+        self.desk.compare = false;
+        self.desk.worker = None;
+        self.palettes.loaded(&s.palette);
+        self.rate = s.rate_name();
+        self.rate_error = None;
+        self.scene = s;
+        self.selected_event = 0;
+        self.key_index = 0;
+        self.camera_undo = None;
+        self.visual_undo = None;
+
+        self.last = None;
+        self.inspect = false;
+    }
+    pub(super) fn history(&mut self, redo: bool) {
+        let d = &mut self.desk;
+        let next = if redo {
+            d.future
+                .pop()
+                .inspect(|_| d.past.push_back(self.scene.clone()))
+        } else {
+            d.past
+                .pop_back()
+                .inspect(|_| d.future.push(self.scene.clone()))
+        };
+        if let Some(s) = next {
+            d.travel = true;
+            d.merging = false;
+            d.edit = None;
+            self.install_edit(s);
+        }
+    }
+    pub(super) fn tools_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding.x = 5.;
+            ui.spacing_mut().item_spacing.x = 3.;
+            for (i, name) in [(5, "Animate"), (6, "Library"), (7, "Queue"), (8, "Find")] {
+                ui.selectable_value(&mut self.page, i, name);
+            }
+            ui.separator();
+            if ui
+                .add_enabled(!self.desk.past.is_empty(), Button::new("Undo"))
+                .clicked()
+            {
+                self.history(false)
+            }
+            if ui
+                .add_enabled(!self.desk.future.is_empty(), Button::new("Redo"))
+                .clicked()
+            {
+                self.history(true)
+            }
+        });
+    }
+    pub(super) fn timeline(&mut self, ui: &mut Ui) {
+        title(ui, "Motion director");
+        let phase = self.scene.phase(self.frame());
+        let s = &mut self.scene;
+        ui.add(Slider::new(&mut s.animation.pilot, 0.0..=1.).text("Autopilot"));
+        ui.add(Slider::new(&mut s.animation.react, 0.0..=1.).text("Follow pulses"));
+        ui.add(Slider::new(&mut s.animation.ramp, -0.95..=0.95).text("Speed ramp"));
+        ui.small(
+            "Positive ramps slow down at the seam. Autopilot drives the camera, drift and volume.",
+        );
+        ui.horizontal_wrapped(|ui|{
+ if ui.add_enabled(s.camera.path.len()>2,Button::new("Smooth take")).clicked(){self.camera_undo=Some(s.camera.clone());smooth(&mut s.camera.path);}
+ if ui.button("Soften seam").on_hover_text("Reduce speed at both ends and blend neighbouring camera keys. Check the result in Output.").clicked(){s.animation.ramp=0.9;if s.camera.path.len()>2{smooth(&mut s.camera.path);}s.camera.ease=crate::camera::Ease::Smooth;}
+ });
+        ui.separator();
+        title(ui, "Parameter timeline");
+        let d = &mut self.desk;
+        let label = ui.label("Filter channels");
+        ui.add(TextEdit::singleline(&mut d.find).hint_text("Try scale or zoom"))
+            .labelled_by(label.id)
+            .on_hover_text("Filter by parameter name");
+        ui.horizontal_wrapped(|ui| {
+            for &i in &self.prefs.channels {
+                if i < CHANNELS
+                    && ui
+                        .selectable_value(&mut d.channel, i, format!("★ {}", param(s, i).0))
+                        .changed()
+                {
+                    d.key = 0;
+                    d.edit = None;
+                }
+            }
+        });
+        let (name, _, _, _) = param(s, d.channel);
+        ComboBox::from_label("Channel")
+            .width(270.)
+            .selected_text(&name)
+            .show_ui(ui, |ui| {
+                for i in 0..CHANNELS {
+                    let label = param(s, i).0;
+                    if label.to_lowercase().contains(&d.find.to_lowercase())
+                        && ui.selectable_value(&mut d.channel, i, label).changed()
+                    {
+                        d.edit = None;
+                        d.key = 0;
+                    }
+                }
+            });
+        let (name, min, max, base) = param(s, d.channel);
+        ui.horizontal_wrapped(|ui| {
+            for tr in s.animation.tracks.iter() {
+                if ui
+                    .selectable_value(&mut d.channel, tr.channel, param(s, tr.channel).0)
+                    .changed()
+                {
+                    d.edit = None;
+                    d.key = 0;
+                }
+            }
+        });
+        if name != param(s, d.channel).0 {
+            return;
+        }
+        let ch = d.channel;
+        let active = s.animation.tracks.iter().find(|t| t.channel == ch);
+        let sample = active.map_or(base, |t| t.sample(phase));
+        let mut v = d.edit.filter(|e| e.0 == ch).map_or(sample, |e| e.1);
+        if ui.add(Slider::new(&mut v, min..=max).text(&name)).changed() {
+            d.edit = Some((ch, v));
+            self.playing = false;
+        }
+        let limit = active.is_some_and(|tr| tr.keys.len() >= 4096)
+            || s.animation
+                .tracks
+                .iter()
+                .map(|t| t.keys.len())
+                .sum::<usize>()
+                >= 65536;
+        let update = active.is_some_and(|tr| tr.keys.iter().any(|k| (k[0] - phase).abs() < 1e-9));
+        if limit && !update {
+            ui.colored_label(AMBER, "Key limit reached. Remove a key to add another.");
+        }
+        let add = ui
+            .add_enabled(
+                !limit || update,
+                Button::new(format!("Set key at {:.2}% of source", phase * 100.)),
+            )
+            .clicked();
+        if ch == 4 {
+            ui.small("Animated twist winds back along the return path to keep each strand closed.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            let pinned = self.prefs.channels.contains(&ch);
+            if ui
+                .small_button(if pinned {
+                    "Unpin channel"
+                } else {
+                    "Pin channel"
+                })
+                .clicked()
+            {
+                if pinned {
+                    self.prefs.channels.retain(|x| *x != ch);
+                } else {
+                    self.prefs.channels.push(ch);
+                }
+                if let Err(e) = self.prefs.write() {
+                    self.note = e;
+                    self.error = true;
+                }
+            }
+        });
+        ui.small("Set two keys at different times. Drag points to change timing and value. Tracks override base values.");
+        if active.is_none() && !add {
+            return;
+        }
+        let period = s.period();
+        let mut edited = active.cloned().unwrap_or_else(|| Track {
+            channel: ch,
+            ease: Default::default(),
+            keys: vec![],
+        });
+        let tr = &mut edited;
+        if add {
+            tr.put(phase, v);
+            d.edit = None;
+            d.key = tr.keys.partition_point(|k| k[0] < phase - 2e-9);
+        }
+        d.key = d.key.min(tr.keys.len() - 1);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 138.), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 6., INK);
+        let box_ = rect.shrink(8.);
+        let at = |t: f64, x: f64| {
+            pos2(
+                box_.left() + box_.width() * t as f32,
+                box_.bottom() - box_.height() * ((x - min) / (max - min)) as f32,
+            )
+        };
+        for j in 0..=4 {
+            let t = j as f64 / 4.;
+            painter.line_segment([at(t, min), at(t, max)], Stroke::new(1., PANEL));
+        }
+        painter.add(Shape::line(
+            (0..=180)
+                .map(|j| {
+                    let p = j as f64 / 180.;
+                    at(p, tr.sample(p))
+                })
+                .collect(),
+            Stroke::new(1.5, MINT),
+        ));
+        painter.line_segment([at(phase, min), at(phase, max)], Stroke::new(1., AMBER));
+        for (i, &[p, x]) in tr.keys.iter().enumerate() {
+            painter.circle_filled(at(p, x), 4., if d.key == i { AMBER } else { MINT });
+        }
+        if let Some(pos) = response.interact_pointer_pos() {
+            let t = ((pos.x - box_.left()) / box_.width()).clamp(0., 0.999999) as f64;
+            if response.drag_started() || response.clicked() {
+                let pos = response
+                    .ctx
+                    .input(|i| i.pointer.press_origin())
+                    .unwrap_or(pos);
+                d.key = tr
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, k)| at(k[0], k[1]).distance(pos) as u32)
+                    .unwrap()
+                    .0;
+                d.edit = None;
+            }
+            if response.dragged() {
+                let lo = if d.key == 0 {
+                    0.
+                } else {
+                    tr.keys[d.key - 1][0] + 2e-9
+                };
+                let hi = tr.keys.get(d.key + 1).map_or(0.999999999, |k| k[0] - 2e-9);
+                if lo <= hi {
+                    tr.keys[d.key] = [
+                        t.clamp(lo, hi),
+                        min + (max - min)
+                            * ((box_.bottom() - pos.y) / box_.height()).clamp(0., 1.) as f64,
+                    ];
+                }
+            }
+        }
+        use crate::camera::Ease;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut tr.ease, Ease::Linear, "Linear");
+            ui.selectable_value(&mut tr.ease, Ease::Smooth, "Smooth");
+            ui.selectable_value(&mut tr.ease, Ease::InOut, "Ease in/out");
+        });
+        ui.horizontal_wrapped(|ui| {
+            let mut k = d.key + 1;
+            let l = ui.label("Key");
+            ui.add(DragValue::new(&mut k).range(1..=tr.keys.len()))
+                .labelled_by(l.id);
+            d.key = k - 1;
+            if ui.button("Seek").clicked() {
+                let p = s.animation.inverse(tr.keys[d.key][0]);
+                self.time = if s.reverse { (1. - p) % 1. } else { p } * period;
+                self.playing = false;
+                d.edit = None;
+            }
+            if ui.button("Delete key").clicked() {
+                tr.keys.remove(d.key);
+            }
+            if ui.button("Clear track").clicked() {
+                tr.keys.clear();
+            }
+        });
+        if !tr.keys.is_empty() {
+            d.key = d.key.min(tr.keys.len() - 1);
+            let lo = if d.key == 0 {
+                0.
+            } else {
+                tr.keys[d.key - 1][0] + 1e-8
+            };
+            let hi = tr.keys.get(d.key + 1).map_or(0.99999999, |k| k[0] - 1e-8);
+            if lo < hi {
+                ui.add(
+                    Slider::new(&mut tr.keys[d.key][0], lo..=hi)
+                        .text("Key time")
+                        .max_decimals(8),
+                );
+            }
+            ui.add(Slider::new(&mut tr.keys[d.key][1], min..=max).text("Key value"));
+        }
+        if active != Some(&edited) {
+            let tracks = Arc::make_mut(&mut s.animation.tracks);
+            if let Some(i) = tracks.iter().position(|t| t.channel == ch) {
+                if edited.keys.is_empty() {
+                    tracks.remove(i);
+                } else {
+                    tracks[i] = edited;
+                }
+            } else {
+                tracks.push(edited);
+            }
+        }
+    }
+
+    pub(super) fn library(&mut self, ui: &mut Ui) {
+        title(ui, "Presets");
+        if ui
+            .button("Obsidian Weave   ·   Original")
+            .on_hover_text(
+                "Built-in v0.4 master. Restores the entire scene. Undo returns to your edit.",
+            )
+            .clicked()
+        {
+            self.install_edit(original());
+            self.time = 0.;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Save preset").clicked() {
+                self.save_scene(ui.ctx(), None);
+            }
+            if ui.button("Pin A").clicked() {
+                self.desk.pinned = Some(self.scene.clone());
+            }
+            if ui
+                .add_enabled(self.desk.pinned.is_some(), Button::new("Compare A / B"))
+                .clicked()
+            {
+                self.desk.gallery = vec![
+                    Card::new(self.desk.pinned.clone().unwrap(), "A".into()),
+                    Card::new(self.scene.clone(), "B".into()),
+                ];
+                self.desk.cursor = 0;
+                self.desk.worker = None;
+                self.desk.compare = true;
+            }
+        });
+        if let Some(p) = self.current_path.clone() {
+            let fav = self.prefs.favourites.contains(&p);
+            if ui
+                .button(if fav {
+                    "Unpin saved preset"
+                } else {
+                    "Pin saved preset"
+                })
+                .clicked()
+            {
+                if fav {
+                    self.prefs.favourites.retain(|a| a != &p);
+                } else {
+                    self.prefs.favourites.push(p);
+                }
+                if let Err(e) = self.prefs.write() {
+                    self.note(Err(e));
+                }
+            }
+        }
+        ui.collapsing("Pinned presets and recent scenes", |ui| {
+            ui.small("Enable recent scenes in Options. Only saved files appear here.");
+            for (f, p) in self
+                .prefs
+                .favourites
+                .clone()
+                .into_iter()
+                .map(|p| (true, p))
+                .chain(self.prefs.recent.clone().into_iter().map(|p| (false, p)))
+            {
+                let name = p.file_stem().unwrap_or_default().to_string_lossy();
+                if let Some(texture) = self.desk.thumbs.get(&p) {
+                    ui.add(
+                        Image::new((texture.id(), texture.resolution_vec2()))
+                            .alt_text(name.to_string()),
+                    );
+                } else if ui.small_button(format!("Preview {name}")).clicked() {
+                    let path = p.clone();
+                    self.start(ui.ctx(), "Reading thumbnail", 0, move |_, stop| {
+                        let scene = export::load(&path)?.preview(212);
+                        if stop.load(Ordering::Relaxed) {
+                            return Err("Cancelled".into());
+                        }
+                        let raw = Renderer::new()?.draw_preview(&scene, 0)?;
+                        Ok(ResultKind::Thumb(
+                            path,
+                            ColorImage::from_rgba_unmultiplied(
+                                [scene.width as usize, scene.height as usize],
+                                &raw,
+                            ),
+                        ))
+                    });
+                }
+
+                if ui
+                    .button(format!("{}  {name}", if f { "Pinned" } else { "Recent" }))
+                    .on_hover_text(p.display().to_string())
+                    .clicked()
+                {
+                    self.request(ui.ctx(), Action::Open(p));
+                }
+            }
+        });
+        if let Some(dir) = recovery_dir() {
+            ui.collapsing("Recover autosaves",|ui|{
+ ui.small("Optional local recovery copies are kept separately from your project. Enable in Options.");
+ if ui.button("Open recovery folder").clicked(){let _=std::fs::create_dir_all(&dir);let _=std::process::Command::new("explorer.exe").arg(&dir).spawn();}
+ let mut files:Vec<_>=std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e|e.path()).filter(|p|p.extension().is_some_and(|e|e=="json")).collect();files.sort();
+ for f in files.into_iter().rev().take(12){if ui.button(f.file_name().unwrap().to_string_lossy()).clicked(){self.request(ui.ctx(),Action::Open(f));}}
+ });
+        }
+        ui.separator();
+        title(ui, "Generate variations");
+        ui.small("Lock the parts to keep. Source data is always preserved.");
+        let d = &mut self.desk;
+        ui.horizontal_wrapped(|ui| {
+            for (j, l) in ["Geometry", "Palette", "Camera", "Motion", "Activity"]
+                .iter()
+                .enumerate()
+            {
+                ui.checkbox(&mut d.locks[j], *l);
+            }
+        });
+        ui.horizontal(|ui| {
+            let l = ui.label("Seed");
+            ui.add(DragValue::new(&mut d.seed)).labelled_by(l.id);
+            if ui.button("Next set").clicked() {
+                d.seed = d.seed.wrapping_add(12);
+            }
+        });
+        if ui
+            .add_enabled(
+                d.locks.contains(&false) && self.scene.validate().is_ok(),
+                Button::new("Generate 12 previews"),
+            )
+            .clicked()
+        {
+            d.worker = None;
+            d.cursor = 0;
+            d.compare = true;
+            d.gallery = (0..12)
+                .map(|i| {
+                    let seed = d.seed.wrapping_add(i);
+                    Card::new(vary(&self.scene, d.locks, seed), format!("Seed {seed}"))
+                })
+                .collect();
+        }
+        if !d.gallery.is_empty() {
+            ui.checkbox(&mut d.compare, "Show animated previews");
+        }
+    }
+    pub(super) fn gallery(&mut self, ui: &mut Ui) {
+        let d = &mut self.desk;
+        let n = d.gallery.len();
+        if n == 0 {
+            return;
+        }
+        let w = d.worker.get_or_insert_with(PreviewWorker::new);
+        if let Some(result) = w.poll() {
+            match result {
+                Ok(image) => {
+                    let card = &mut d.gallery[d.cursor];
+                    if let Some(t) = &mut card.image {
+                        t.set(image, TextureOptions::LINEAR);
+                    } else {
+                        card.image = Some(ui.ctx().load_texture(
+                            &card.name,
+                            image,
+                            TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                Err(e) => {
+                    self.note = e;
+                    self.error = true;
+                    d.compare = false;
+                    return;
+                }
+            }
+            d.cursor = (d.cursor + 1) % n;
+        }
+        if !w.busy
+            && (d.cursor != 0
+                || d.stamp != Some(self.time)
+                || d.gallery.iter().any(|c| c.image.is_none()))
+        {
+            if d.cursor == 0 {
+                d.stamp = Some(self.time);
+            }
+            let card = &d.gallery[d.cursor];
+            let mut small = card.scene.preview(if n > 2 { 300 } else { 640 });
+            small.visual.temporal = 2;
+            small.visual.spatial = 1;
+            let f = small.frame_at(d.stamp.unwrap_or(self.time));
+            w.busy = w.tx.send((small, f, ui.ctx().clone())).is_ok();
+        }
+        let cols = if n == 2 {
+            2
+        } else if ui.available_width() < 690. {
+            3
+        } else {
+            4
+        };
+        let width = (ui.available_width() / cols as f32 - 10.).max(76.);
+        let height = (ui.available_height() / n.div_ceil(cols) as f32 - 35.)
+            .max(60.)
+            .min(width * 0.65);
+        let mut pick = None;
+        let mut queue = None;
+        ScrollArea::vertical().show(ui, |ui| {
+            for (row, cards) in d.gallery.chunks(cols).enumerate() {
+                ui.horizontal(|ui| {
+                    for (j, card) in cards.iter().enumerate() {
+                        let i = row * cols + j;
+                        ui.push_id(i, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(width, height), Sense::click());
+                                ui.painter().rect_filled(rect, 4., INK);
+                                if let Some(t) = &card.image {
+                                    let size = t.resolution_vec2();
+                                    let fit = (width / size.x).min(height / size.y);
+                                    ui.painter().image(
+                                        t.id(),
+                                        Rect::from_center_size(rect.center(), size * fit),
+                                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button(&card.name).clicked() || resp.clicked() {
+                                        pick = Some(i);
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            self.rate_error.is_none(),
+                                            Button::new("+ Queue").small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        queue = Some(i);
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+            }
+        });
+        if let Some(i) = queue
+            && let Some(folder) = rfd::FileDialog::new().pick_folder()
+        {
+            let result = self.batch.enqueue(
+                &d.gallery[i].scene,
+                &folder,
+                d.gallery[i].scene.frame_at(self.time),
+            );
+            self.note(result.map(|_| "Added to Queue".into()));
+        }
+        if let Some(i) = pick {
+            let scene = self.desk.gallery[i].scene.clone();
+            self.desk.compare = false;
+            self.install_edit(scene);
+        }
+    }
+    pub(super) fn find_settings(&mut self, ui: &mut Ui) {
+        title(ui, "Find a control");
+        if ui.button("Keyboard shortcuts").clicked() {
+            self.page = 9;
+        }
+        let label = ui.label("Search settings");
+        ui.add(
+            TextEdit::singleline(&mut self.desk.lookup).hint_text("Try camera, trace or colour"),
+        )
+        .labelled_by(label.id);
+        for (page, label) in [
+            (0, "Shape · geometry, filaments, square, points, twist"),
+            (
+                0,
+                "Shape · family, torus, GPU, HDR look, focus, contrast, shutter, antialiasing",
+            ),
+            (4, "Motion · camera, recording, speed, reverse, spin"),
+            (5, "Animate · curves, keyframes, ramp, autopilot"),
+            (1, "Light · colour, palette, exposure, background"),
+            (2, "Activity · Git, trace, live, IDE, workflow"),
+            (3, "Output · dimensions, fps, duration, check loop"),
+            (7, "Queue · batch, encoder, HDR, recovery, estimates"),
+            (
+                6,
+                "Library · favourites, variations, compare A/B, presets, autosaves",
+            ),
+        ] {
+            if label
+                .to_lowercase()
+                .contains(&self.desk.lookup.to_lowercase())
+                && ui.button(label).clicked()
+            {
+                self.page = page;
+            }
+        }
+        ui.separator();
+        if ui.button("Focus mode   ·   Esc to exit").clicked() {
+            self.desk.focus = true;
+        }
+        ui.checkbox(&mut self.desk.adaptive, "Adaptive preview");
+        ui.checkbox(&mut self.desk.suspend, "Pause preview when inactive");
+        if self.desk.adaptive {
+            ui.small(format!("Current preview limit   {} px", self.desk.limit));
+        }
+    }
+    pub(super) fn autosave(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.desk.pending {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.desk.pending = None;
+                    match r {
+                        Ok(s) => self.desk.last_saved = Some(s),
+                        Err(e) => self.note(Err(e)),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                _ => self.desk.pending = None,
+            }
+        }
+        if !self.prefs.autosave
+            || self.desk.last_saved.as_ref() == Some(&self.scene)
+            || !self.dirty()
+            || self.take.is_some()
+            || self.scene.validate().is_err()
+        {
+            return;
+        }
+        let t = self.desk.recovery.get_or_insert_with(Instant::now);
+        let wait = Duration::from_secs(45).saturating_sub(t.elapsed());
+        ctx.request_repaint_after(wait);
+        if !wait.is_zero() {
+            return;
+        }
+        *t = Instant::now();
+        if let Some(dir) = recovery_dir() {
+            let s = self.scene.clone();
+            let (tx, rx) = mpsc::channel();
+            self.desk.pending = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(snapshot(dir, &s).map(|_| s));
+                ctx.request_repaint();
+            });
+        }
+    }
+}
+fn original() -> Scene {
+    serde_json::from_str(include_str!("../Obsidian.json")).expect("bundled Obsidian preset")
+}
+pub(super) fn recovery_dir() -> Option<PathBuf> {
+    crate::data_path("Recovery")
+}
+fn snapshot(dir: PathBuf, s: &Scene) -> Result<(), String> {
+    use std::{fs, time::SystemTime};
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let file = dir.join(format!("Recovery-{stamp}-{}.json", std::process::id()));
+    export::save(&file, s)?;
+    let mut paths: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+                s.strip_prefix("Recovery-")
+                    .and_then(|t| t.strip_suffix(".json"))
+                    .and_then(|t| t.split_once('-'))
+                    .is_some_and(|(x, y)| {
+                        x.len() == 13 && x.parse::<u64>().is_ok() && y.parse::<u32>().is_ok()
+                    })
+            })
+        })
+        .collect();
+    paths.sort();
+    for p in paths.iter().rev().skip(8) {
+        let _ = fs::remove_file(p);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn variation_and_recovery() {
+        let master = original();
+        master.validate().unwrap();
+        let b = vary(&master, [true, true, false, false, true], 7389);
+        assert_ne!(master.camera, b.camera);
+        assert_eq!(master.workflow, b.workflow);
+        assert_eq!(master.palette, b.palette);
+        assert_eq!(b, vary(&master, [true, true, false, false, true], 7389));
+        assert_eq!(master, vary(&master, [true; 5], 11));
+        let dir = tempfile::tempdir().unwrap();
+        snapshot(dir.path().to_owned(), &b).unwrap();
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(export::load(&file).unwrap(), b);
+    }
+    #[test]
+    fn edits_coalesce_and_gallery_resets() {
+        let mut d = Desk::new();
+        let mut s = Scene::default();
+        let before = s.clone();
+        for n in 2..8 {
+            let old = s.clone();
+            s.energy = n as f32;
+            d.log(old, &s, true);
+        }
+        assert_eq!(d.past.len(), 1);
+        assert_eq!(d.past[0], before);
+        d.gallery.push(Card::new(s, "Test".into()));
+        d.compare = true;
+        d.clear();
+        assert!(d.gallery.is_empty() && !d.compare && d.past.is_empty());
+    }
+    #[test]
+    fn animation_safe_and_closed() {
+        let mut s = original();
+        s.animation.ramp = 0.92;
+        for ch in 0..CHANNELS {
+            let (_, a, b, _) = param(&s, ch);
+            let mut t = Track {
+                channel: ch,
+                ease: Default::default(),
+                keys: vec![],
+            };
+            t.put(0.1, a);
+            t.put(0.9, b);
+            assert!((t.sample(0.) - t.sample(1.)).abs() < 1e-6);
+            Arc::make_mut(&mut s.animation.tracks).push(t);
+        }
+        s.validate().unwrap();
+        for p in [0., 0.1, 0.5, 0.9, 0.999] {
+            assert!((p - s.animation.inverse(s.animation.warp(p))).abs() < 1e-9);
+        }
+        assert_eq!(
+            crate::animate::evaluate(&s, 0.),
+            crate::animate::evaluate(&s, s.phase(s.count()))
+        );
+        Arc::make_mut(&mut s.animation.tracks)[0].keys[0][0] = 0.99;
+        assert!(s.validate().is_err());
+    }
+}

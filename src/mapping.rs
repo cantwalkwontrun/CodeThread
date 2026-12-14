@@ -84,10 +84,10 @@ impl Scene {
         for (i, m) in p.modules.iter().enumerate() {
             let k = i * 12 / p.modules.len();
             let b = &mut bins[k];
-            b[0] += (m.functions + m.classes + 1) as f32;
+            b[0] += m.functions as f32 + m.classes as f32 + 1.;
             b[1] += m.branches as f32;
             b[2] += m.incoming as f32;
-            b[3] += (m.parallel + m.recursive) as f32;
+            b[3] += m.parallel as f32 + m.recursive as f32;
             b[4] += 1. + (m.bytes as f32).ln_1p() * 0.3;
         }
         let mut activity = [0f32; 12];
@@ -117,6 +117,7 @@ impl Scene {
             k[2] += 72. * (t * 3. + refs.ln_1p() + off).sin() + growth * 85.;
             k[3] += 96. * (t * 2. + threads.ln_1p() + off).cos();
         }
+        crate::live::shape(&mut s, p, phase);
         s.split *= 0.4
             + 0.6
                 * (p.modules.iter().map(|m| m.parallel as u64).sum::<u64>() as f32
@@ -131,6 +132,8 @@ impl Scene {
         if self.mode == Mode::Obsidian || self.fixed_weave {
             return vec![[0.; 4]; self.filaments as usize];
         }
+        let heat = crate::live::heatmap(p, self.live.heat);
+        let focus = self.live.focus.filter(|&i| i < p.functions.len());
         let mut module_targets = vec![None; n];
         for e in &p.edges {
             if e.imports > 0 {
@@ -145,13 +148,18 @@ impl Scene {
         }
         (0..self.filaments as usize)
             .map(|i| {
-                let fid = if p.functions.len() > self.filaments as usize {
-                    i * p.functions.len() / self.filaments as usize
-                } else {
-                    i % p.functions.len().max(1)
-                };
+                let fid = crate::live::function(p, i, self.filaments as usize, focus);
                 let f = p.functions.get(fid);
-                let from = f.map_or(i % n, |v| v.module);
+                let from = if p.functions.is_empty() && heat.len() > self.filaments as usize {
+                    // Keep the hottest operation in each sector even when the
+                    // trace has more distinct operations than visible strands.
+                    let count = self.filaments as usize;
+                    (i * n / count..(i + 1) * n / count)
+                        .max_by(|&a, &b| heat[a].total_cmp(&heat[b]))
+                        .unwrap_or(i % n)
+                } else {
+                    f.map_or(i % n, |v| v.module)
+                };
                 let target = targets
                     .get(fid)
                     .copied()
@@ -169,7 +177,13 @@ impl Scene {
                 } else {
                     1.
                 };
-                [home, target as f32 / n as f32, gain.min(3.), turn]
+                // The shader reserves gains 4–6 for the heat ramp and >6 for spotlight.
+                let weight = match focus {
+                    Some(id) if fid == id => 7.,
+                    Some(_) => 0.05,
+                    None => heat.get(from).map_or(gain.min(3.), |v| 4. + 2. * v),
+                };
+                [home, target as f32 / n as f32, weight, turn]
             })
             .collect()
     }
@@ -178,8 +192,8 @@ impl Scene {
         let n = p.modules.len().max(1);
         match self.mode {
             Mode::Obsidian => self.workflow.events(phase, self.cycles),
-            Mode::Execution => timeline(&p.trace, n, phase, &p.trace_threads, self.count()),
-            Mode::Evolution => timeline(&p.commits, n, phase, &[], self.count()),
+            Mode::Execution => timeline(&p.trace, n, phase, &p.trace_threads, self, &p.outcomes),
+            Mode::Evolution => timeline(&p.commits, n, phase, &[], self, &[]),
             Mode::Architectural => {
                 let mut out = vec![];
                 let edges = p.edges.len();
@@ -252,22 +266,42 @@ impl Scene {
 pub fn display_duration(p: &Pulse, frames: u32) -> f32 {
     p.duration.max(0.018).max(2. / frames as f32).min(1.)
 }
+pub fn visual_duration(p: &Pulse, s: &Scene) -> f32 {
+    display_duration(p, s.count())
+        .max(2. * (1. + s.animation.ramp.abs()) / s.count() as f32)
+        .min(1.)
+}
 pub fn locate(p: &Pulse, s: &Scene) -> u32 {
     let n = s.count();
-    let middle = p.start as f64 + display_duration(p, n) as f64 * 0.5;
-    let index = (middle * n as f64).round() as u32 % n;
+    let middle = p.start as f64 + visual_duration(p, s) as f64 * 0.5;
+    let index = (s.animation.inverse(middle.rem_euclid(1.)) * n as f64).round() as u32 % n;
     if s.reverse { (n - index) % n } else { index }
 }
-fn timeline(events: &[Pulse], n: usize, phase: f32, threads: &[usize], frames: u32) -> Vec<Event> {
+fn timeline(
+    events: &[Pulse],
+    n: usize,
+    phase: f32,
+    threads: &[usize],
+    s: &Scene,
+    outcomes: &[crate::live::Outcome],
+) -> Vec<Event> {
     let mut active = vec![];
     for (index, pulse) in events.iter().enumerate() {
-        let t = (phase - pulse.start).rem_euclid(1.) / display_duration(pulse, frames);
+        let t = (phase - pulse.start).rem_euclid(1.) / visual_duration(pulse, s);
         if t >= 1. {
             continue;
         }
         let start = pulse.from as f32 / n as f32;
         let dest = pulse.to as f32 / n as f32;
-        let sign = if pulse.reverse { -1. } else { 1. };
+        use crate::live::Outcome;
+        let (status, width, power, reverse) = match outcomes.get(index).copied().unwrap_or_default()
+        {
+            Outcome::Normal => ("Recorded", 0.082, 1., pulse.reverse),
+            Outcome::Error => ("Failed", 0.105, 2.5, true),
+            Outcome::Retry => ("Retry", 0.165, 1.45, false),
+            Outcome::Recovered => ("Recovered", 0.067, 2., false),
+        };
+        let sign = if reverse { -1. } else { 1. };
         let length = if pulse.from == pulse.to {
             1.
         } else {
@@ -276,14 +310,14 @@ fn timeline(events: &[Pulse], n: usize, phase: f32, threads: &[usize], frames: u
         active.push(Event {
             source: index,
             target: pulse.to,
-            status: "Recorded",
+            status,
             start: pulse.start,
-            duration: display_duration(pulse, frames),
+            duration: visual_duration(pulse, s),
             position: (start + sign * length * t).rem_euclid(1.) * 12.,
-            width: 0.082,
+            width,
             lane: pulse.lane,
-            strength: pulse.strength * (std::f32::consts::PI * t).sin().sqrt(),
-            reverse: pulse.reverse,
+            strength: power * pulse.strength * (std::f32::consts::PI * t).sin().sqrt(),
+            reverse,
         });
     }
     if active.len() > 40 {

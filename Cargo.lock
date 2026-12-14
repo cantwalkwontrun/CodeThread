@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "codethread"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arboard",
  "base64",
@@ -642,6 +642,7 @@ dependencies = [
  "egui_kittest",
  "encoding_rs_io",
  "getrandom",
+ "half",
  "ignore",
  "image",
  "json5",

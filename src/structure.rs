@@ -53,6 +53,10 @@ pub struct Profile {
     pub excluded_entries: Option<usize>,
     pub coverage: Vec<[usize; 2]>,
     pub trace_threads: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<crate::live::Outcome>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub epochs: Vec<crate::live::Epoch>,
     pub modules: Vec<Module>,
     pub functions: Vec<Function>,
     pub edges: Vec<Edge>,
@@ -69,6 +73,9 @@ pub struct Profile {
 // Inspection labels stay in memory and never enter a saved scene or renderer equality.
 #[derive(Debug, Default, Clone)]
 pub struct Local {
+    // A profile is immutable after analysis. Avoid rerunning its edge
+    // reduction for every tile, time sample and preview frame.
+    pub dependency_shape: std::sync::OnceLock<crate::live::Epoch>,
     pub direct_imports: HashSet<(usize, usize)>,
     pub branches: Vec<String>,
     pub folder: Option<std::path::PathBuf>,
@@ -78,6 +85,9 @@ pub struct Local {
     pub excluded: Vec<String>,
     pub paths: Vec<String>,
     pub scopes: Vec<String>,
+    pub revisions: Vec<String>,
+    pub respects_ignore: bool,
+    pub symbols: Vec<String>,
     pub trace: Vec<String>,
     pub thread_names: Vec<String>,
     pub commits: Vec<String>,
@@ -213,6 +223,15 @@ impl Index {
                     if !nm.is_empty() {
                         self.defs.entry(nm.to_owned()).or_default().push(id);
                     }
+                    let label = if nm.is_empty() {
+                        "anonymous".into()
+                    } else {
+                        nm.chars().take(100).collect::<String>()
+                    };
+                    self.profile
+                        .local
+                        .symbols
+                        .push(format!("{label} · line {}", n.start_position().row + 1));
                     self.profile.functions.push(Function {
                         module: mid,
                         branches: 0,
@@ -509,7 +528,14 @@ impl Profile {
     pub fn validate(&self) -> Result<(), String> {
         let n = self.modules.len();
         let f = self.functions.len();
-        if self.functions.iter().any(|x| x.module >= n)
+        if (!self.outcomes.is_empty() && self.outcomes.len() != self.trace.len())
+            || self.epochs.len() > 16
+            || self.epochs.iter().any(|e| !e.valid())
+            || self
+                .epochs
+                .windows(2)
+                .any(|pair| pair[0].phase >= pair[1].phase)
+            || self.functions.iter().any(|x| x.module >= n)
             || self.edges.iter().any(|x| x.from >= n || x.to >= n)
             || self.links.iter().any(|&(a, b)| a >= f || b >= f)
             || self.trace.iter().chain(&self.commits).any(|p| {

@@ -109,8 +109,7 @@ impl Editors {
         };
     }
     pub fn new() -> Self {
-        let path =
-            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("CodeThread/ides.json"));
+        let path = crate::data_path("ides.json");
         let mut s = Self {
             profiles: vec![],
             path,
@@ -330,7 +329,7 @@ impl Editors {
             1 => {
                 ui.small("In VS Code, use Extensions → Install from VSIX, then run CodeThread: Choose CodeThread.exe.");
                 if ui.button("Copy VSIX path").clicked() {
-                    let path = dir.join("CodeThread-VSCode-0.4.0.vsix");
+                    let path = dir.join("CodeThread-VSCode-0.5.0.vsix");
                     if path.is_file() {
                         self.copy(path.display().to_string());
                     } else {

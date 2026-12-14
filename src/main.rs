@@ -1,10 +1,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod activity;
+mod animate;
 mod background;
+mod batch;
 mod brand;
 mod bridge;
 mod camera;
 mod child_job;
+mod live;
+mod visual;
 use background::{Background, Fit, Picture};
 mod export;
 mod gpu;
@@ -19,7 +23,7 @@ mod structure;
 mod studio;
 use scene::Scene;
 use std::path::{Path, PathBuf};
-const USAGE: &str = "CodeThread 0.4.0   •   Obsidian Weave\nRun without options for the editor.\n--scene FILE.json   --input PATH_OR_ZIP   --repo HTTPS_URL   --private   --trace JSON\n--open PATH   --project-file PATH (open parent folder in editor)   --editor-stdin FILENAME (source on stdin)\n--mode obsidian|architectural|execution|evolution   --manual-detail   --text STRING\n--list-palettes   --palette NAME\n--width N   --height N   --seconds N   --fps N   --seed N\n--filaments N   --sections N   --samples N   --cycles N   --crf N\n--save FILE.json   --png FILE.png   --frame N   --mp4 FILE.mp4\n--background vignette|solid|#RRGGBB|transparent   --picture IMAGE   --fit cover|contain|stretch   --opacity 0..1\n--fps 1..1000 or 60000/1001   --speed 0.125..32   --auto-motion 0..4   --auto-cycles 1..16   --reverse\n--camera YAW,TILT,ZOOM   --camera-sweep DEGREES   --camera-tilt DEGREES   --camera-push 0..0.8   --camera-cycles N   --camera-turns N   --repeat 1..100\n--twist N   --drift N   --rotation XW,YZ,ZW   --spin N   --orbits XW,YZ,ZW   --swings XW,YZ,ZW   --straight 0..1   --square 0..1   --profile-square 0..1\n--fixed-weave   --branch NAME   --range TO|FROM..TO   --ignore   --refresh CODE --open PATH\n--sequence NEW_FOLDER   --mov ALPHA.mov   --preflight   --check-loop\nExisting output files are protected.";
+const USAGE: &str = "CodeThread 0.5.0   •   Obsidian Weave\nRun without options for the editor.\n--scene FILE.json   --input PATH_OR_ZIP   --repo HTTPS_URL   --private   --trace JSON\n--open PATH   --project-file PATH (open parent folder in editor)   --editor-stdin FILENAME (source on stdin)\n--mode obsidian|architectural|execution|evolution   --manual-detail   --text STRING\n--list-palettes   --palette NAME\n--width N   --height N   --seconds N   --fps N   --seed N\n--filaments N   --sections N   --samples N   --cycles N   --crf N\n--save FILE.json   --png FILE.png   --png16 FILE.png   --exr FILE.exr   --family NAME   --pilot 0..1   --react 0..1   --ramp -0.95..0.95   --frame N   --mp4 FILE.mp4\n--background vignette|solid|#RRGGBB|transparent   --picture IMAGE   --fit cover|contain|stretch   --opacity 0..1\n--fps 1..1000 or 60000/1001   --speed 0.125..32   --auto-motion 0..4   --auto-cycles 1..16   --reverse\n--camera YAW,TILT,ZOOM   --camera-sweep DEGREES   --camera-tilt DEGREES   --camera-push 0..0.8   --camera-cycles N   --camera-turns N   --repeat 1..100\n--twist N   --drift N   --rotation XW,YZ,ZW   --spin N   --orbits XW,YZ,ZW   --swings XW,YZ,ZW   --straight 0..1   --square 0..1   --profile-square 0..1\n--fixed-weave   --branch NAME   --range TO|FROM..TO   --ignore   --refresh CODE --open PATH\n--sequence NEW_FOLDER   --mov ALPHA.mov   --preflight   --check-loop\nExisting output files are protected.";
 fn main() {
     let first = std::env::args_os().nth(1);
     if first.is_none()
@@ -60,6 +64,15 @@ fn main() {
         std::process::exit(1);
     }
 }
+fn data_path(name: &str) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir.join("portable.flag").is_file()
+    {
+        return Some(dir.join("Data").join(name));
+    }
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("CodeThread").join(name))
+}
 fn cli() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--refresh") {
@@ -86,6 +99,8 @@ fn cli() -> Result<(), String> {
     let mut s = Scene::default();
     let mut frame = 0;
     let mut still = None;
+    let mut png16 = None;
+    let mut exr = None;
     let mut movie = None;
     let mut mov = false;
     let mut save = None;
@@ -242,6 +257,17 @@ fn cli() -> Result<(), String> {
             }
             "--cycles" => s.cycles = num()?,
             "--crf" => s.crf = num()?,
+            "--exr" => exr = Some(PathBuf::from(v)),
+            "--png16" => png16 = Some(PathBuf::from(v)),
+            "--family" => {
+                s.visual.family = visual::Family::ALL
+                    .into_iter()
+                    .find(|f| format!("{f:?}").eq_ignore_ascii_case(v))
+                    .ok_or("Unknown geometry family")?
+            }
+            "--pilot" => s.animation.pilot = v.parse().map_err(|_| "Invalid pilot intensity")?,
+            "--react" => s.animation.react = v.parse().map_err(|_| "Invalid pulse response")?,
+            "--ramp" => s.animation.ramp = v.parse().map_err(|_| "Invalid speed ramp")?,
             "--png" => still = Some(PathBuf::from(v)),
             "--mov" | "--mp4" => {
                 mov = arg == "--mov";
@@ -321,13 +347,25 @@ fn cli() -> Result<(), String> {
         println!("{}", export::estimate(&s));
         println!("{}", export::preflight(&s, |_| true, cancel)?);
     }
-    if still.is_some() || movie.is_some() || check || sequence.is_some() {
+    if png16.is_some()
+        || exr.is_some()
+        || still.is_some()
+        || movie.is_some()
+        || check
+        || sequence.is_some()
+    {
         let mut r = gpu::Renderer::new()?;
         if check {
             println!("{}", export::check_loop(&s, &mut r, cancel)?);
         }
         if let Some(path) = sequence {
             export::sequence(&path, &s, &mut r, |_| true, cancel)?;
+        }
+        if let Some(p) = png16 {
+            batch::precision::render(&p, &s, &mut r, frame, cancel, false)?;
+        }
+        if let Some(p) = exr {
+            batch::precision::render(&p, &s, &mut r, frame, cancel, true)?;
         }
         if let Some(p) = still {
             export::still(&p, &s, &mut r, frame, cancel)?;

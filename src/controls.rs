@@ -364,7 +364,7 @@ impl Studio {
             if seek{self.time=crate::mapping::locate(x,s) as f64/s.rate();self.last=None;self.playing=false;}
             if let Some(name)=names.get(self.selected_event){ui.label(name);}
             ui.label(format!("Lane {} · source start {:.3} s · source duration {:.3} s",x.lane+1,x.start as f64*period,x.duration as f64*period));
-            ui.small(format!("Visual duration {:.3} s. Short pulses span at least two frames. Up to 40 active pulses are shown, prioritising distinct threads.",crate::mapping::display_duration(x,s.count()) as f64*period));
+            ui.small(format!("Visual duration {:.3} s. Short pulses span at least two frames. Up to 40 active pulses are shown, prioritising distinct threads.",crate::mapping::visual_duration(x,s) as f64*period));
         }
         ui.separator();
         let events=s.traffic(s.phase(s.frame_at(self.time)) as f32);

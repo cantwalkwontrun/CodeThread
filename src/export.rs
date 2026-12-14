@@ -19,7 +19,7 @@ fn check(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-fn destination(path: &Path) -> Result<&Path, String> {
+pub(crate) fn destination(path: &Path) -> Result<&Path, String> {
     if path.try_exists().map_err(|e| e.to_string())? {
         return Err("File exists. Choose a new filename.".into());
     }
@@ -31,7 +31,7 @@ fn destination(path: &Path) -> Result<&Path, String> {
 
 // Stage next to the destination so a completed file can be committed in one
 // no-overwrite operation. A failed encoder or cancelled write leaves no PNG.
-fn write_new(
+pub(crate) fn write_new(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -168,7 +168,7 @@ pub fn movie(
     encode(path, s, r, s.total(), progress, cancel)
 }
 
-fn run_encoder(
+pub(crate) fn run_encoder(
     cmd: &mut Command,
     cancel: &AtomicBool,
     feed: impl FnOnce(&mut ChildStdin) -> Result<(), String>,
@@ -237,6 +237,75 @@ fn run_encoder(
     }
     Ok(())
 }
+pub(crate) fn encoder_command() -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+pub(crate) fn configure_encoder(
+    cmd: &mut Command,
+    s: &Scene,
+    encoder: &str,
+    threads: Option<u32>,
+    mbps: u32,
+) {
+    let alpha = s.background == crate::Background::Transparent;
+    if alpha {
+        cmd.args([
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "4",
+            "-pix_fmt",
+            "yuva444p10le",
+            "-alpha_bits",
+            "16",
+            "-threads",
+            &threads.unwrap_or(2).to_string(),
+            "-f",
+            "mov",
+        ]);
+    } else {
+        cmd.args([
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-c:v",
+            encoder,
+            "-threads",
+            &threads
+                .unwrap_or(if u64::from(s.width) * u64::from(s.height) > 16_000_000 {
+                    2
+                } else {
+                    0
+                })
+                .to_string(),
+        ]);
+        if encoder == "libx264" {
+            cmd.args([
+                "-tune",
+                "zerolatency",
+                "-preset",
+                "fast",
+                "-crf",
+                &s.crf.to_string(),
+            ]);
+        } else {
+            cmd.args(["-b:v", &format!("{mbps}M")]);
+        }
+        cmd.args(["-movflags", "+faststart", "-f", "mp4"]);
+    }
+}
 pub(crate) fn encode(
     path: &Path,
     s: &Scene,
@@ -258,13 +327,7 @@ pub(crate) fn encode(
         } else {
             "movie.mp4"
         });
-    let mut cmd = Command::new("ffmpeg");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let alpha = s.background == crate::Background::Transparent;
+    let mut cmd = encoder_command();
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -283,51 +346,7 @@ pub(crate) fn encode(
         "pipe:0",
         "-an",
     ]);
-    if alpha {
-        cmd.args([
-            "-c:v",
-            "prores_ks",
-            "-profile:v",
-            "4",
-            "-pix_fmt",
-            "yuva444p10le",
-            "-alpha_bits",
-            "16",
-            "-threads",
-            "2",
-            "-f",
-            "mov",
-        ]);
-    } else {
-        cmd.args([
-            "-vf",
-            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-c:v",
-            "libx264",
-            "-threads",
-            if u64::from(s.width) * u64::from(s.height) > 16_000_000 {
-                "2"
-            } else {
-                "0"
-            },
-            "-tune",
-            "zerolatency",
-            "-preset",
-            "fast",
-            "-crf",
-            &s.crf.to_string(),
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-        ]);
-    }
+    configure_encoder(&mut cmd, s, "libx264", None, 0);
     run_encoder(cmd.arg(&temp), cancel, |input| {
         for frame in 0..count {
             if !progress(frame) {
@@ -340,7 +359,7 @@ pub(crate) fn encode(
     commit_film(path, dir, temp, progress(count), cancel)
 }
 
-fn commit_film(
+pub(crate) fn commit_film(
     path: &Path,
     dir: tempfile::TempDir,
     temp: std::path::PathBuf,
@@ -368,16 +387,20 @@ fn commit_film(
 pub fn estimate(s: &Scene) -> String {
     let (sections, strands) = s.counts();
     let points = sections as u64 * strands as u64 * s.samples as u64;
-    let w = s.width.min(4096) as u64;
-    let h = if s.width > 4096 || s.height > 4096 {
-        2560
+    let limit = s.visual.tile_limit();
+    let tiled = s.width > limit || s.height > limit;
+    let w = u64::from(s.width.min(limit));
+    let rows = (if s.width > 16384 { 1024 } else { 2048 }).min(limit - 512);
+    let h = u64::from(if tiled { rows + 512 } else { s.height });
+    let gpu = (144 * 1048576 + 19 * w * h).div_ceil(1048576);
+    let strip = if tiled {
+        4 * u64::from(s.width) * u64::from(s.height.min(rows))
     } else {
-        s.height
-    } as u64;
-    let gpu = (130_000_000 + 19 * w * h).div_ceil(1048576);
-    let cpu = (4 * w * h + 4 * s.width as u64 * 2048).div_ceil(1048576);
+        0
+    };
+    let cpu = (4 * w * h + strip).div_ceil(1048576);
     format!(
-        "{sections} sections × {strands} strands × {} samples\n{points} / 4,000,000 points\nApprox. {gpu} MiB GPU · {cpu} MiB staging per renderer\n{:.1} MiB per raw frame before encoding",
+        "{sections} sections × {strands} strands × {} samples\n{points} / 4,000,000 points\nRGBA8 estimate {gpu} MiB GPU · {cpu} MiB staging per renderer\n{:.1} MiB per raw frame before encoding",
         s.samples,
         s.width as f64 * s.height as f64 / 262144.
     )
@@ -392,7 +415,10 @@ pub fn preflight(
     let file = temp.path().join("test.mp4");
     let mut r = Renderer::new()?;
     let count = s.total().min(3);
+    let started = std::time::Instant::now();
     encode(&file, s, &mut r, count, progress, cancel)?;
+    let scale = s.total() as f64 / count as f64;
+    let projected = started.elapsed().as_secs_f64() * scale;
     let bytes = file.metadata().map_err(|e| e.to_string())?.len();
     if bytes < 64 {
         return Err("Empty test encode".into());
@@ -403,10 +429,12 @@ pub fn preflight(
         "H.264"
     };
     Ok(format!(
-        "{codec} passed · {} × {} · {} fps · {count} frames · {bytes} bytes",
+        "{codec} passed · {} × {} · {} fps · {count} frames · {bytes} bytes\nRough projection including startup · {:.1} min · {:.1} MiB",
         s.width,
         s.height,
-        s.rate_name()
+        s.rate_name(),
+        projected / 60.,
+        bytes as f64 * scale / 1048576.
     ))
 }
 pub fn sequence(

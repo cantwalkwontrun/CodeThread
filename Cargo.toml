@@ -1,6 +1,6 @@
 [package]
 name = "codethread"
-version = "0.4.0"
+version = "0.5.0"
 license = "MIT"
 repository = "https://github.com/cantwalkwontrun/CodeThread"
 edition = "2024"
@@ -10,6 +10,7 @@ name = "CodeThread"
 path = "src/main.rs"
 
 [dependencies]
+half="2"
 arboard={version="3.7",default-features=false}
 wgpu = { version = "30.0.2", default-features = false, features = ["std","wgsl","vulkan","dx12"] }
 eframe = {version="0.38.0",default-features=false,features=["glow","clipboard","accesskit","default_fonts","x11","wayland"]}

@@ -3,14 +3,21 @@ use super::*;
 #[serde(default)]
 pub(super) struct Preferences {
     pub paused: bool,
+    pub autosave: bool,
+    pub history: bool,
+    pub channels: Vec<usize>,
+    pub favourites: Vec<PathBuf>,
+    pub recent: Vec<PathBuf>,
+    pub keys: super::keys::Keys,
+    pub contrast: bool,
+    pub reduced: bool,
     large: bool,
     pub restore: bool,
     pub last: Option<PathBuf>,
 }
 impl Preferences {
     fn path() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|p| PathBuf::from(p).join("CodeThread/preferences.json"))
+        crate::data_path("preferences.json")
     }
     pub fn read() -> Self {
         Self::path()
@@ -18,7 +25,7 @@ impl Preferences {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
-    fn write(&self) -> Result<(), String> {
+    pub(super) fn write(&self) -> Result<(), String> {
         let path = Self::path().ok_or("Preferences directory unavailable")?;
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(path, serde_json::to_vec(self).map_err(|e| e.to_string())?)
@@ -26,6 +33,8 @@ impl Preferences {
     }
     pub fn apply(&self, ctx: &Context) {
         ctx.global_style_mut(|s| {
+            s.visuals.override_text_color = self.contrast.then_some(Color32::WHITE);
+            s.animation_time = if self.reduced { 0. } else { 0.12 };
             s.text_styles.insert(
                 TextStyle::Small,
                 FontId::proportional(if self.large { 14. } else { 12. }),
@@ -88,7 +97,15 @@ impl Studio {
             let mut change=ui.checkbox(&mut self.prefs.paused,"Start paused").changed();
             change|=ui.checkbox(&mut self.prefs.large,"Larger guidance text").changed();
             change|=ui.checkbox(&mut self.prefs.restore,"Reopen last saved scene").changed();
-            ui.set_max_width(260.);
+            ui.set_max_width(270.);
+ change|=ui.checkbox(&mut self.prefs.history,"Remember recent scenes").changed();
+ if !self.prefs.history{self.prefs.recent.clear();}
+ change|=ui.checkbox(&mut self.prefs.autosave,"Auto-recover every 45 seconds").changed();
+ ui.small("Keeps eight recent local snapshots with project and picture data in Library.");
+ change|=ui.checkbox(&mut self.prefs.contrast,"High contrast text").changed();
+ if ui.checkbox(&mut self.prefs.reduced,"Reduced motion").changed(){change=true;if self.prefs.reduced{self.playing=false;}}
+ if ui.button("Check releases on GitHub").clicked()&&let Err(e)=std::process::Command::new("explorer.exe").arg("https://github.com/cantwalkwontrun/CodeThread/releases/latest").spawn(){self.note(Err(e.to_string()));}
+ if ui.button("Keyboard shortcuts…").clicked(){self.page=9;ui.close();}
             ui.small("Reopening stores the scene path on this PC. Scenes may contain project data and images.");
             if change{
                 self.prefs.apply(ui.ctx());
@@ -97,11 +114,19 @@ impl Studio {
             }
             ui.separator();
             ui.checkbox(&mut self.lock_seconds,"Keep elapsed time when retiming");
-            ui.small("Space plays or pauses. Arrow keys step frames. F11 toggles Cinema. Right-click a slider to reset it.");
+            ui.small("Use Tab and Shift+Tab to navigate. Right-click a slider to reset it.");
         });
     }
     pub(super) fn remember(&mut self, p: PathBuf) {
         self.current_path = Some(p.clone());
+        if self.prefs.history {
+            self.prefs.recent.retain(|x| x != &p);
+            self.prefs.recent.insert(0, p.clone());
+            self.prefs.recent.truncate(10);
+            if let Err(e) = self.prefs.write() {
+                self.note(Err(e));
+            }
+        }
         if self.prefs.restore {
             self.prefs.last = Some(p);
             if let Err(e) = self.prefs.write() {
@@ -110,6 +135,7 @@ impl Studio {
         }
     }
     pub(super) fn loaded(&mut self, s: Scene, p: PathBuf) {
+        self.desk.clear();
         self.palettes.loaded(&s.palette);
         self.rate = s.rate_name();
         self.scene = s;
@@ -128,7 +154,17 @@ impl Studio {
         self.checks = [None, None];
         self.trace_offer = None;
         self.note(Ok("Scene loaded".into()));
-        self.remember(p);
+        self.recovered = super::desk::recovery_dir()
+            .as_deref()
+            .is_some_and(|dir| Some(dir) == p.parent());
+        if self.recovered {
+            self.current_path = None;
+            self.note(Ok(
+                "Recovered an unsaved copy. Use Save as to keep it.".into()
+            ));
+        } else {
+            self.remember(p);
+        }
     }
     pub(super) fn open(&mut self, ctx: &Context, path: PathBuf) {
         self.loading = Some(path.clone());
@@ -150,7 +186,7 @@ impl Studio {
             let scene = self.scene.clone();
             self.start(ctx, "Saving scene", 0, move |_, _| {
                 export::save(&path, &scene)?;
-                Ok(ResultKind::SceneSaved(path))
+                Ok(ResultKind::SceneSaved(path, Box::new(scene)))
             });
             self.job.as_mut().unwrap().cancellable = false;
         } else {
@@ -158,7 +194,10 @@ impl Studio {
         }
     }
     pub(super) fn dirty(&self) -> bool {
-        self.scene != self.baseline || self.take.is_some() || self.rate_error.is_some()
+        self.recovered
+            || self.scene != self.baseline
+            || self.take.is_some()
+            || self.rate_error.is_some()
     }
     pub(super) fn request(&mut self, ctx: &Context, action: Action) {
         if self.dirty() {
@@ -263,6 +302,12 @@ impl Studio {
         let s = &mut self.scene;
         macro_rules! copy{($($f:ident),*)=>{$(s.$f=src.$f;)*}}
         if page == 0 {
+            s.visual.family = src.visual.family;
+            s.visual.winding = src.visual.winding;
+            s.visual.frequency = src.visual.frequency;
+            s.visual.offset = src.visual.offset;
+            s.visual.harmonic = src.visual.harmonic;
+            s.visual.amplitude = src.visual.amplitude;
             copy!(
                 filaments,
                 samples,
@@ -281,6 +326,9 @@ impl Studio {
                 auto_detail
             );
         } else {
+            s.visual.taper = src.visual.taper;
+            s.visual.grade = src.visual.grade;
+            s.visual.contrast = src.visual.contrast;
             copy!(palette, thread, exposure, bloom, energy);
             self.palettes.loaded(&s.palette);
         }

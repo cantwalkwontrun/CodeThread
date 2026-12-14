@@ -16,6 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "desk.rs"]
+mod desk;
+#[path = "keys.rs"]
+mod keys;
 #[path = "motion.rs"]
 mod motion;
 #[path = "session.rs"]
@@ -72,7 +76,7 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
             }
             studio.prefs = Preferences::read();
             studio.prefs.apply(&cc.egui_ctx);
-            studio.playing = !studio.prefs.paused;
+            studio.playing = !studio.prefs.paused && !studio.prefs.reduced;
             if input.is_none()
                 && studio.prefs.restore
                 && let Some(path) = studio.prefs.last.clone()
@@ -112,8 +116,9 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
     .map_err(|e| e.to_string())
 }
 enum ResultKind {
+    Thumb(PathBuf, ColorImage),
     Loaded(Box<Scene>, PathBuf),
-    SceneSaved(PathBuf),
+    SceneSaved(PathBuf, Box<Scene>),
     Preview(Workflow),
     Ends([ColorImage; 2]),
     Check(usize, Result<String, String>),
@@ -189,6 +194,10 @@ impl PreviewWorker {
     }
 }
 struct Studio {
+    desk: desk::Desk,
+    capture: Option<usize>,
+    batch: crate::batch::Batch,
+    live_ui: crate::live::Monitor,
     #[cfg(windows)]
     tray: Option<crate::brand::tray::Tray>,
     logo: Option<TextureHandle>,
@@ -210,6 +219,7 @@ struct Studio {
     preview_error: Option<String>,
     confirm: Option<Action>,
     resume: Option<Action>,
+    recovered: bool,
     baseline: Scene,
     current_path: Option<PathBuf>,
     prefs: Preferences,
@@ -301,6 +311,10 @@ impl Studio {
         Ok(Self {
             #[cfg(windows)]
             tray: None,
+            desk: desk::Desk::new(),
+            capture: None,
+            batch: Default::default(),
+            live_ui: Default::default(),
             logo: None,
             scene: Scene::default(),
             preview_worker: PreviewWorker::new(),
@@ -320,6 +334,7 @@ impl Studio {
             preview_error: None,
             confirm: None,
             resume: None,
+            recovered: false,
             baseline: Scene::default(),
             current_path: None,
             prefs: Preferences::default(),
@@ -407,6 +422,8 @@ impl Studio {
         });
     }
     fn apply_workflow(&mut self, w: Workflow) {
+        self.scene.live.focus = None;
+        self.scene.live.travel = false;
         self.pending = None;
         self.selected_event = 0;
         self.note(Ok(if w.profile.recorded > 0 {
@@ -451,9 +468,21 @@ impl Studio {
                 return;
             }
             match result {
+                Ok(Ok(ResultKind::Thumb(p, img))) => {
+                    if self.desk.thumbs.len() >= 24 {
+                        self.desk.thumbs.clear();
+                    }
+                    self.desk.thumbs.insert(
+                        p,
+                        ctx.load_texture("Scene preview", img, TextureOptions::LINEAR),
+                    );
+                    self.note(Ok("Thumbnail ready".into()));
+                }
                 Ok(Ok(ResultKind::Loaded(s, path))) => self.loaded(*s, path),
-                Ok(Ok(ResultKind::SceneSaved(path))) => {
-                    self.baseline = self.scene.clone();
+                Ok(Ok(ResultKind::SceneSaved(path, snapshot))) => {
+                    self.desk.thumbs.remove(&path);
+                    self.recovered = false;
+                    self.baseline = *snapshot;
                     self.remember(path.clone());
                     self.note(Ok(format!("Scene saved to {}", path.display())));
                     self.saved = Some(path);
@@ -490,8 +519,10 @@ impl Studio {
                     );
                 }
                 Ok(Ok(ResultKind::Picture(pic))) => {
+                    let before = self.scene.clone();
                     self.scene.picture = Some(pic);
                     self.scene.background = crate::Background::Picture;
+                    self.desk.log(before, &self.scene, false);
                     self.note(Ok(
                         "Picture loaded. Scene saves include the original image and its metadata."
                             .into(),
@@ -565,6 +596,7 @@ impl Studio {
         }
     }
     fn toggle(&mut self, ctx: &Context) {
+        self.capture = None;
         if self.take.is_some() {
             return;
         }
@@ -636,7 +668,7 @@ impl Studio {
                     }
                 });
                 if ui
-                    .button("Cinema   F11")
+                    .button(format!("Cinema   {}", self.prefs.keys.name(4)))
                     .on_hover_text("Esc to return to the editor")
                     .clicked()
                 {
@@ -1127,6 +1159,7 @@ impl Studio {
                 ui.selectable_value(&mut self.page, id, name);
             }
         });
+        ui.add_enabled_ui(self.job.is_none(), |ui| self.tools_row(ui));
         ui.separator();
         ui.add_enabled_ui(self.job.is_none(), |ui| {
             ScrollArea::vertical()
@@ -1134,13 +1167,41 @@ impl Studio {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     match self.page {
-                        0 => self.shape(ui),
-                        1 => self.light(ui),
-                        2 => self.flow(ui),
+                        0 => {
+                            ui.collapsing("Geometry family, lens and GPU", |ui| {
+                                crate::visual::panel(ui, &mut self.scene)
+                            });
+                            self.shape(ui)
+                        }
+                        5 => self.timeline(ui),
+                        6 => self.library(ui),
+                        7 => {
+                            let f = self.frame();
+                            if self.rate_error.is_some() {
+                                ui.colored_label(
+                                    AMBER,
+                                    "Correct the frame rate in Output before queueing.",
+                                );
+                            }
+                            ui.add_enabled_ui(
+                                self.rate_error.is_none() || self.batch.active(),
+                                |ui| self.batch.panel(ui, &self.scene, f),
+                            );
+                        }
+                        8 => self.find_settings(ui),
+                        9 => self.shortcuts(ui),
+                        1 => {
+                            self.reset_panel(ui);
+                            self.light(ui)
+                        }
+                        2 => {
+                            self.live_ui.panel(ui, &mut self.scene);
+                            self.flow(ui)
+                        }
                         4 => self.motion(ui),
                         _ => self.output(ui),
                     }
-                    if self.page <= 1 {
+                    if self.page == 0 {
                         self.reset_panel(ui);
                     }
                 });
@@ -1166,7 +1227,30 @@ impl Studio {
             }
         }
     }
+    fn preview_limit(&self) -> u32 {
+        if self.cinema {
+            1920
+        } else if self.batch.active() {
+            640
+        } else if self.desk.adaptive {
+            self.desk.limit
+        } else {
+            1280
+        }
+    }
     fn preview(&mut self, ui: &mut Ui) {
+        if self.desk.suspend && !ui.ctx().input(|i| i.focused) && self.take.is_none() {
+            self.draw_texture(ui);
+            return;
+        }
+        if self.page != 6 || !self.desk.compare || self.cinema {
+            self.desk.leave_gallery();
+        }
+        if self.page == 6 && self.desk.compare && !self.cinema && self.job.is_none() {
+            self.gallery(ui);
+            return;
+        }
+
         if self.scene.validate().is_err() {
             if self.cinema {
                 self.toggle(ui.ctx());
@@ -1176,9 +1260,23 @@ impl Studio {
             ui.colored_label(AMBER, "Preview on hold  ·  showing last valid frame");
             return;
         }
-        let s = self.scene.preview(if self.cinema { 1920 } else { 1280 });
+        let s = self.scene.preview(self.preview_limit());
         let frame = self.frame();
         let result = self.preview_worker.poll();
+        if result.is_some()
+            && let Some(issued) = self.desk.issued.take()
+            && self.desk.adaptive
+            && self.take.is_none()
+            && self.playing
+            && !self.cinema
+        {
+            let ms = issued.elapsed().as_millis();
+            if ms > 70 {
+                self.desk.limit = self.desk.limit.saturating_sub(160).max(480);
+            } else if ms < 20 {
+                self.desk.limit = (self.desk.limit + 160).min(1280);
+            }
+        }
         if matches!(result, Some(Ok(_))) {
             self.presented = self.cache.as_ref().map(|(s, _)| s.clone());
         }
@@ -1194,6 +1292,7 @@ impl Studio {
                 .send((s.clone(), frame, ui.ctx().clone()))
                 .is_ok()
             {
+                self.desk.issued = Some(Instant::now());
                 self.preview_worker.busy = true;
                 self.cache = Some((s, frame));
             } else {
@@ -1251,6 +1350,18 @@ impl Studio {
         if self.committed_exit {
             return;
         }
+        if self.batch.active() && (self.closing || ctx.input(|i| i.viewport().close_requested())) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.closing = true;
+            self.batch.cancel();
+            if let Some(j) = &self.job
+                && j.cancellable
+            {
+                j.cancel.store(true, Ordering::Relaxed);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         if self.closing && self.job.is_none() {
             self.closing = false;
             self.request(ctx, Action::Exit);
@@ -1274,33 +1385,38 @@ impl Studio {
             self.last = None;
             return;
         }
+        let old = self.scene.period();
         let free = self.confirm.is_none() && self.trace_offer.is_none();
+        if free && self.take.is_none() && self.job.is_none() {
+            if self.capture.is_none() && !self.cinema && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.desk.focus = false;
+            }
+            if self.page != 9 {
+                self.capture = None;
+            }
+            self.key_event(&ctx);
+            if self.job.is_none()
+                && self.confirm.is_none()
+                && self.live_ui.tick(&ctx, &mut self.scene)
+            {
+                self.selected_event = 0;
+            }
+        }
+        if free
+            && self.job.is_none()
+            && self.take.is_none()
+            && let Some(frame) = self.live_ui.follow_frame(&self.scene)
+        {
+            self.selected_event = self.scene.workflow.profile.trace.len().saturating_sub(1);
+            self.time = frame as f64 / self.scene.rate();
+            self.last = None;
+        }
+        self.autosave(&ctx);
         if free && self.take.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.discard_take();
         }
-        if free && self.take.is_none() && !ctx.egui_wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
-                self.seek_frame(self.frame().saturating_sub(1));
-            }
-            if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
-                self.seek_frame(self.frame() + 1);
-            }
-        }
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
-        }
-        if free
-            && self.take.is_none()
-            && ctx.input(|i| i.key_pressed(Key::F11) || (self.cinema && i.key_pressed(Key::Escape)))
-        {
-            self.toggle(&ctx);
-        }
-        if free
-            && self.take.is_none()
-            && !ctx.egui_wants_keyboard_input()
-            && ctx.input(|i| i.key_pressed(Key::Space))
-        {
-            self.toggle_playback();
         }
         if free
             && self.take.is_none()
@@ -1329,8 +1445,13 @@ impl Studio {
             .last
             .replace(now)
             .map_or(0., |prev| (now - prev).as_secs_f64());
-        self.advance_clock(dt);
-        if self.playing && self.job.is_none() && free {
+        let suspended = self.desk.suspend && !ctx.input(|i| i.focused) && self.take.is_none();
+        if !suspended {
+            self.advance_clock(dt);
+        } else {
+            self.last = None;
+        }
+        if !suspended && self.playing && self.job.is_none() && free {
             ctx.request_repaint_after(Duration::from_secs_f64(
                 0.8 / self
                     .scene
@@ -1366,20 +1487,21 @@ impl Studio {
             self.refresh = true;
         }
         if !self.cinema {
-            Panel::top("header")
-                .exact_size(62.)
-                .frame(
-                    Frame::new()
-                        .fill(PANEL)
-                        .inner_margin(Margin::symmetric(18, 12)),
-                )
-                .show(ui, |ui| self.top(ui));
-            let old = self.scene.period();
-            Panel::right("settings")
-                .exact_size(382.)
-                .resizable(false)
-                .frame(Frame::new().fill(PANEL).inner_margin(16))
-                .show(ui, |ui| self.side(ui));
+            if !self.desk.focus {
+                Panel::top("header")
+                    .exact_size(62.)
+                    .frame(
+                        Frame::new()
+                            .fill(PANEL)
+                            .inner_margin(Margin::symmetric(18, 12)),
+                    )
+                    .show(ui, |ui| self.top(ui));
+                Panel::right("settings")
+                    .exact_size(382.)
+                    .resizable(false)
+                    .frame(Frame::new().fill(PANEL).inner_margin(16))
+                    .show(ui, |ui| self.side(ui));
+            }
             self.retime(old);
             Panel::bottom("transport")
                 .exact_size(118.)
@@ -1443,7 +1565,16 @@ impl eframe::App for Studio {
         self.lifecycle(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let before = self.scene.clone();
+        let take = self.take.is_some();
         self.paint(ui);
+        if !take && self.take.is_none() {
+            self.desk.log(
+                before,
+                &self.scene,
+                ui.ctx().input(|i| i.pointer.primary_down()),
+            );
+        }
     }
 }
 
@@ -1736,9 +1867,11 @@ mod tests {
         h.get_by_label("Restart").click();
         h.run();
         assert_eq!(h.state().frame(), 0);
-        for (i, name) in ["Shape", "Light", "Activity", "Output", "Motion"]
-            .iter()
-            .enumerate()
+        for (i, name) in [
+            "Shape", "Light", "Activity", "Output", "Motion", "Animate", "Library", "Queue", "Find",
+        ]
+        .iter()
+        .enumerate()
         {
             h.get_by_label(name).click();
             h.run();

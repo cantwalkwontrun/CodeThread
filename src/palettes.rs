@@ -81,7 +81,7 @@ pub fn builtins() -> Vec<Set> {
         .collect()
 }
 fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("CodeThread/palettes"))
+    crate::data_path("palettes")
 }
 fn key(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!(

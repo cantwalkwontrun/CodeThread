@@ -145,6 +145,9 @@ impl Studio {
             return;
         }
         let take = self.take.take().unwrap();
+        let mut previous = self.scene.clone();
+        previous.camera = take.original.clone();
+        self.desk.log(previous, &self.scene, false);
         self.camera_undo = Some(take.original);
         self.playing = false;
         self.time = 0.;
@@ -153,7 +156,7 @@ impl Studio {
     }
     pub(super) fn record_view(&mut self, stop: bool) {
         let n = self.scene.count();
-        let phase = self.frame() as f64 / n as f64;
+        let phase = self.scene.animation.warp(self.frame() as f64 / n as f64);
         let period = self.scene.period();
         let Some(take) = &mut self.take else { return };
         if take.stage != Stage::Capture {
@@ -396,7 +399,7 @@ impl Studio {
             seek = true;
         }
         if seek {
-            let frame = source_frame(k.phase, n);
+            let frame = source_frame(s.animation.inverse(k.phase), n);
             self.time = if s.reverse { (n - frame) % n } else { frame } as f64 / rate;
             self.playing = false;
             c.replay = true;
@@ -458,7 +461,20 @@ impl Studio {
                 ORIGINAL.camera.turns,
             );
         }
-        let v = c.uniform(phase);
+        let has = !c.path.is_empty();
+        let direct = self
+            .scene
+            .animation
+            .tracks
+            .iter()
+            .any(|tr| (20..=22).contains(&tr.channel));
+        let v = crate::animate::evaluate(&self.scene, phase)
+            .camera
+            .uniform(phase);
+        if direct {
+            ui.colored_label(AMBER,"Director tracks override keyed camera axes. Clear yaw, tilt and zoom tracks to record a new take.");
+        }
+
         ui.label(
             RichText::new(format!(
                 "View   {:.1}°   /   {:.1}°   /   {:.2}×",
@@ -468,13 +484,13 @@ impl Studio {
             ))
             .color(MINT),
         );
-        let has = !c.path.is_empty();
-        let ready = self.rate_error.is_none()
+        let ready = !direct
+            && self.rate_error.is_none()
             && self.scene.validate().is_ok()
             && self.scene.count() >= 4
             && self.preview_error.is_none()
             && self.texture.is_some()
-            && self.presented.as_ref() == Some(&self.scene.preview(1280));
+            && self.presented.as_ref() == Some(&self.scene.preview(self.preview_limit()));
         if self.rate_error.is_some() {
             ui.colored_label(AMBER, "Correct the frame rate in Output before recording.");
         } else if !ready
@@ -646,4 +662,20 @@ fn short_loop_end_and_stationary_draft() {
     a.record_view(true);
     assert!(stationary(&a.scene.camera.path));
     assert_eq!(a.scene.camera.path[0].view[0], 22.);
+}
+
+#[test]
+fn accepted_take_is_one_undo_step() {
+    let mut s = Studio::new().unwrap();
+    let original = s.scene.camera.clone();
+    s.countdown = false;
+    s.begin_take(false);
+    s.scene.camera.view[0] = 41.;
+    s.record_view(true);
+    s.keep_take();
+    assert_ne!(s.scene.camera, original);
+    s.history(false);
+    assert_eq!(s.scene.camera, original);
+    s.history(true);
+    assert_eq!(s.scene.camera.path[0].view[0], 41.);
 }

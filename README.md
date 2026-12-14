@@ -8,7 +8,60 @@ CodeThread turns source code, prose, Git history and execution traces into anima
 
 ![Obsidian Weave at frame 116](assets/Obsidian.png)
 
-[Download CodeThread for Windows x64](https://github.com/cantwalkwontrun/CodeThread/releases/latest). Extract the entire ZIP and open **CodeThread.exe**. You need a Windows x64 system, a Vulkan or Direct3D 12 capable GPU and desktop OpenGL. No Rust install is required. Video needs FFmpeg on PATH with libx264 for MP4 or prores_ks for transparent MOV. Git on PATH enables repositories and history.
+## Windows packages and updates
+
+For **v0.5.0**, choose one of the two local packages. For published builds, see [GitHub releases](https://github.com/cantwalkwontrun/CodeThread/releases).
+
+- **Windows x64 MSI** installs for the current user in `%LOCALAPPDATA%\Programs\CodeThread Studio`. Launch **CodeThread Studio** from Start. Use Windows Settings → Apps → Installed apps to remove it. Settings, palettes and recovery files live in `%LOCALAPPDATA%\CodeThread`. This builds a separate installation alongside a manually extracted v0.4.0 folder. The two apps can share settings, so close one before using the other. Future installers with this upgrade code replace older MSI versions.
+- **Portable ZIP** works without registration. Extract the whole archive into a writable folder. Keep `portable.flag` beside **CodeThread.exe**. Preferences, palettes, editor profiles and optional recovery copies use the adjacent `Data` directory. For an update, extract the next version into a fresh folder and copy your Data directory. Back up scenes and exports before removing the folder. External programs such as Git and FFmpeg still use their own settings.
+- **Options → Check releases on GitHub** opens the public releases page when you request it. Installation is manual. The local packages are unsigned. The optional VS Code extension and Neovim plug-in are bundled and installed separately.
+
+## Try the director
+
+Open `examples/Director.json` to see a 12-second loop with automated framing, pulse response, camera push and colour keys. To restore the permanent master, choose **Library → Obsidian Weave · Original**. The app embeds the preset and the original shaders. Editing the copy in the project never overwrites that built-in master.
+
+1. **Animate** coordinates camera and geometry with Autopilot. Follow pulses links motion and exposure to activity. Speed ramp redistributes time within the loop without changing its total duration. Smooth take filters recorded camera keys. Soften seam reduces speed at the boundary and smooths camera keys. Verify the result using Output → Check loop, especially for abrupt events.
+2. Choose one of 144 animation channels, set a value and add a key. Seek and add another key. Change interpolation, drag a point or edit **Key**, **Key time** and **Key value** with the keyboard. Time runs from 0 to just below 1 in the source loop, before playback reversal. Curves wrap through frame zero. Pin frequently used channels. A keyed camera axis overrides the recorded path on that axis. Animated twist adds a returning winding to keep the filament closed. Resolution, sampling, integer topology and encoder settings remain fixed per render.
+3. **Library** supports pinned saved presets and optional recent files with on-demand previews. Pin A, make edits and compare A/B. Alternatively lock the parts to keep, set a seed and generate twelve previews. Source data always stays attached. Choose a preview to edit it or use **+ Queue** with the current queue settings. Save the resulting scene to reproduce the full combination.
+4. **Shape → Geometry family, lens and GPU** includes the Obsidian, Hopf, Clifford, Torus, Lissajous, Möbius, Hyperbolic and Custom families. Custom axes combine two adjacent harmonics with editable amplitudes, frequency and phase. Enable automatic framing to reduce magnification when projected strands reach the edges. Use aperture and focus for depth of field, shutter angle for motion blur and supersampling for antialiasing. Each pass costs additional rendering time. GPU selection and buffer budgets apply per renderer. Allow space for previews, exports, drivers and other apps.
+5. In **Activity → Live sources and history**, review a watched folder or local JSONL trace before following updates. Folder checks run about every three seconds while visible. Git time travel samples up to 16 matched revisions in a local Git folder and interpolates sector summaries without changing the checkout. Function spotlight, dependency geometry and heatmaps use available source and trace data. A static scan cannot determine which calls actually ran.
+6. To follow instrumented activity, append complete UTF-8 Chrome trace events to a local file, one object per line. Times and durations are in microseconds. The reader retains up to 4,096 complete lines from the newest 8 MiB. Use the optional status field for error, retry and recovered outcomes. Follow newest can seek to the latest retained pulse. An example follows.
+
+```jsonl
+{"name":"verify","ph":"X","tid":1,"ts":0,"dur":500,"status":"error"}
+{"name":"verify","ph":"X","tid":1,"ts":800,"dur":140,"status":"retry"}
+{"name":"verify","ph":"X","tid":1,"ts":1050,"dur":400,"status":"recovered"}
+```
+
+## Accessible editing
+
+Open **Options → Keyboard shortcuts** or press **F1**. Activate a binding, then press the desired key combination. Escape cancels. Clear an existing binding to reuse its combination or restore the defaults. Tab and Shift+Tab navigate controls. Enter activates a focused button. Keyboard commands yield to text editing. High contrast text, larger guidance, reduced motion and start paused are available in Options.
+
+| Default | Action |
+|---|---|
+| Space / Home | Play or pause / stop |
+| Left / Right | Step one frame |
+| F9 / F11 / Esc | Focus editor / Cinema / leave the active view |
+| Ctrl+Z / Ctrl+Y | Undo / redo scene edits |
+| Ctrl+F / Ctrl+O / Ctrl+Shift+S | Find settings / open scene / save as |
+| Ctrl+I / Ctrl+T / Ctrl+L / Ctrl+Q | Import / Animate / Library / Queue |
+
+**Find** includes adaptive preview and optional suspension when the window loses focus. Preview stops when minimised. Background exports continue. The last 48 scene edits are available for undo. Opening another file clears that history. File writes, editor preferences and external tools are separate. Enable local recovery in Options to snapshot changed unsaved scenes every 45 seconds. Up to eight copies are kept, including embedded pictures. Open one in Library and use Save as to keep it.
+
+## Queue and high precision output
+
+Choose **Queue** for multiple jobs, pause and resume, resource limits, progress estimates and recoverable exports. Choose Movie, PNG 8, PNG 16 or HDR EXR. Image formats support a single current frame or a sequence. The queue stages frames before encoding, so allow additional disk space. Use Stop and keep frames, then reopen the job folder to resume. Trust only your own folders. A structural check cannot detect every possible pixel edit. Jobs contain scene data including pictures. Encoding restarts when resuming an interrupted movie. Quick export buttons use the original direct path.
+
+NVIDIA, Intel and AMD H.264 options require a compatible GPU, driver and FFmpeg build. CPU encoding uses the scene CRF. OpenEXR stores scene-linear half-float RGBA with premultiplied alpha. PNG 16 uses tone-mapped straight alpha. HDR here refers to the EXR output. The standard MP4 is SDR.
+
+```powershell
+.\CodeThread.exe --scene examples/Director.json --check-loop --frame 42 --png16 Frame.png --exr Frame.exr | Out-Host
+.\CodeThread.exe --family Clifford --pilot 0.45 --react 0.2 --ramp 0.4 --save Clifford.json | Out-Host
+```
+
+## Requirements
+
+You need a Windows x64 system, a Vulkan or Direct3D 12 capable GPU and desktop OpenGL. No Rust install is required. Video needs FFmpeg on PATH with libx264 for MP4 or prores_ks for transparent MOV. Git on PATH enables repositories and history.
 
 ## First render
 
@@ -130,7 +183,7 @@ In **Activity → IDEs**, choose the editor or use **Add IDE**. Keep the extract
 - `:CodeThreadSelection` sends the last visual selection. You can also supply a range such as `:10,30CodeThreadSelection`.
 - `:CodeThreadProject` finds a project marker near the current file and falls back to the working directory. Supply a local directory to override it.
 
-**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-0.4.0.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
+**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-0.5.0.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
 
 **Visual Studio and JetBrains** — Choose the preset, then use **Copy program** and **Copy arguments** to configure an external tool in your IDE. They pass the saved solution or project folder.
 
