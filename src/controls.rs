@@ -192,9 +192,7 @@ impl Studio {
                 if self.scene.fixed_weave {
                     ui.small("Fixed geometry is enabled. Only activity will change.");
                 } else {
-                    ui.small(
-                        "Export uses this preview. Choose Use project to keep editing this weave.",
-                    );
+                    ui.small("Open Shape, Motion or Light to edit this project. Undo restores the previous scene.");
                 }
             }
             if !project && let Some(stamp) = &self.stamp {

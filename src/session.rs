@@ -206,6 +206,9 @@ impl Studio {
             return;
         }
         if let Some(path) = save_dialog("json", "Weave.json") {
+            if action.is_none() {
+                self.edit_import();
+            }
             self.resume = action;
             self.confirm = None;
             let scene = self.scene.clone();
@@ -373,6 +376,7 @@ impl Studio {
             self.live_ui = Default::default();
             self.refresh = false;
             self.apply_workflow(Workflow::default());
+            self.time = 0.;
             self.scene.cycles = src.cycles;
             self.note(Ok("Simulation restored".into()));
         } else if page == 3 {

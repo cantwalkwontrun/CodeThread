@@ -329,7 +329,11 @@ impl Editors {
             1 => {
                 ui.small("In VS Code, use Extensions → Install from VSIX, then run CodeThread: Choose CodeThread.exe.");
                 if ui.button("Copy VSIX path").clicked() {
-                    let path = dir.join("CodeThread-VSCode-0.5.0.vsix");
+                    let path = dir.join(concat!(
+                        "CodeThread-VSCode-",
+                        env!("CARGO_PKG_VERSION"),
+                        ".vsix"
+                    ));
                     if path.is_file() {
                         self.copy(path.display().to_string());
                     } else {

@@ -471,13 +471,18 @@ impl Studio {
         }
     }
     fn preview_import(&self) -> Option<&Workflow> {
-        self.pending.as_ref().filter(|w| {
-            matches!(self.page, 2 | 3 | 7)
-                && self.take.is_none()
-                && !w.profile.local.roots.is_empty()
-                && w.profile.recorded == 0
-                && self.stamp.as_ref() == Some(&self.stamp())
-        })
+        self.pending
+            .as_ref()
+            .filter(|_| self.take.is_none() && self.stamp.as_ref() == Some(&self.stamp()))
+    }
+    // Transfer the reviewed source once, before controls read or edit the scene.
+    // Reapplying the mapping each frame would overwrite subsequent edits.
+    fn edit_import(&mut self) {
+        if self.preview_import().is_some()
+            && let Some(w) = self.pending.take()
+        {
+            self.apply_workflow(w);
+        }
     }
     fn apply_workflow(&mut self, w: Workflow) {
         self.pending = None;
@@ -495,10 +500,7 @@ impl Studio {
             )
         }));
         Self::map_import(&mut self.scene, w, self.refresh);
-        if !self.refresh {
-            self.time = 0.;
-        }
-        self.page = 2;
+        self.last = None;
     }
     fn poll(&mut self, ctx: &Context) {
         if let Some(j) = &self.job {
@@ -752,7 +754,15 @@ impl Studio {
         });
         let s = &mut self.scene;
         if s.mode != Mode::Obsidian && !s.fixed_weave {
-            ui.checkbox(&mut s.auto_detail, "Size weave from project");
+            let (sections, filaments) = s.counts();
+            if ui
+                .checkbox(&mut s.auto_detail, "Size weave from project")
+                .changed()
+                && !s.auto_detail
+            {
+                s.sections = sections;
+                s.filaments = filaments;
+            }
         }
         if s.auto_detail && !s.fixed_weave && s.mode != Mode::Obsidian {
             let (sections, strands) = s.counts();
@@ -1354,6 +1364,9 @@ impl Studio {
             }
         });
         ui.add_enabled_ui(self.job.is_none(), |ui| self.tools_row(ui));
+        if matches!(self.page, 0 | 1 | 4 | 5 | 6) {
+            self.edit_import();
+        }
         ui.separator();
         ui.add_enabled_ui(self.job.is_none(), |ui| {
             if self.page != 4 || self.motion_tab == 0 {
@@ -1780,7 +1793,7 @@ impl Studio {
                         Label::new(
                             RichText::new(if let Some(w) = self.preview_import() {
                                 format!(
-                                    "   Import preview    /    {}    ·    Export uses this preview",
+                                    "   Import preview    /    {}    ·    Open an editing tab to keep this import",
                                     w.title()
                                 )
                             } else {
@@ -2082,6 +2095,65 @@ mod tests {
         app.pending = None;
         assert_eq!(app.render_scene(), original);
         assert_eq!(app.scene, original);
+    }
+    #[test]
+    fn editing_a_preview_keeps_the_import_and_current_counts() {
+        let _guard = crate::gpu::test_adapter();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.rs"),
+            "fn main(){dispatch()} fn dispatch(){}",
+        )
+        .unwrap();
+        let mut app = Studio::new().unwrap();
+        app.page = 2;
+        app.playing = false;
+        app.time = 3.25;
+        app.scene.twist = 17;
+        let original = app.scene.clone();
+        app.source_tab = 1;
+        app.url = "https://github.com/demo/test".into();
+        app.stamp = Some(app.stamp());
+        app.pending = Some(crate::activity::scan(dir.path()).unwrap());
+        let preview = app.render_scene();
+        assert_ne!(preview.counts(), original.counts());
+        let mut h = Harness::builder()
+            .with_size(vec2(1320., 810.))
+            .with_context_setup(theme)
+            .with_accessibility_check(true)
+            .build_ui_state(|ui, a: &mut Studio| a.paint(ui), app);
+        h.run();
+        h.get_by_label("Shape").click();
+        h.run();
+        assert_eq!(h.state().page, 0);
+        assert!(h.state().pending.is_none());
+        assert_eq!(h.state().scene, preview);
+        assert_eq!(h.state().time, 3.25);
+        h.get_by_label("Undo").click();
+        h.run();
+        assert_eq!(h.state().scene, original);
+        h.get_by_label("Redo").click();
+        h.run();
+        assert_eq!(h.state().scene, preview);
+        h.get_by_label("Size weave from project").click();
+        h.run();
+        assert!(!h.state().scene.auto_detail);
+        assert_eq!(h.state().scene.counts(), preview.counts());
+        h.get_by_label("Light").click();
+        h.run();
+        h.get_by_label("Violet Mint").click();
+        h.run();
+        let edited = h.state().scene.clone();
+        assert_ne!(edited.palette, preview.palette);
+        assert_eq!(edited.workflow, preview.workflow);
+        for tab in ["Motion", "Output", "Activity", "Animate", "Shape"] {
+            h.get_by_label(tab).click();
+            h.run();
+            assert_eq!(h.state().render_scene(), edited, "{tab}");
+        }
+        let file = dir.path().join("edited.json");
+        export::save(&file, &edited).unwrap();
+        assert_eq!(export::load(&file).unwrap(), edited);
     }
     #[test]
     fn scaled_controls_and_camera_keys() {
