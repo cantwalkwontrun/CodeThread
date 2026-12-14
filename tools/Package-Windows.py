@@ -14,8 +14,12 @@ import json
 import zipfile
 
 root = Path(__file__).resolve().parents[1]
-version = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
-name = f"CodeThread-{version}-Windows-x64"
+manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf8"))
+version = manifest["package"]["version"]
+product = manifest["bin"][0]["name"]
+if product != "CodeThread":
+    raise ValueError("The Windows app and its shortcuts must be named CodeThread")
+name = f"{product}-{version}-Windows-x64"
 upgrade = uuid.UUID("4a1ce883-8953-454d-8a88-6c6842c6e8a1")
 parser = argparse.ArgumentParser()
 parser.add_argument("--exe", type=Path, required=True)
@@ -30,21 +34,27 @@ out.mkdir(parents=True, exist_ok=True)
 def package(stage, temp):
     doc = ET.Element("Wix", xmlns="http://wixtoolset.org/schemas/v4/wxs")
     elem = ET.SubElement
-    app = elem(doc,"Package", Name="CodeThread", Manufacturer="CodeThread", Version=version,
+    app = elem(doc,"Package", Name=product, Manufacturer=product, Version=version,
                UpgradeCode=str(upgrade), Scope="perUser", Language="1033", InstallerVersion="500")
-    elem(app,"MajorUpgrade", DowngradeErrorMessage="A more recent version of CodeThread is installed.")
+    # The first 0.5.0 MSI used another install path. Remove it within the
+    # transaction, retaining rollback if this replacement fails.
+    elem(app,"MajorUpgrade", Schedule="afterInstallInitialize",
+         AllowSameVersionUpgrades="yes" if version == "0.5.0" else "no",
+         DowngradeErrorMessage="A more recent version of CodeThread is installed.")
     elem(app,"MediaTemplate", EmbedCab="yes", CompressionLevel="high")
     elem(app,"Icon",Id="app.ico",SourceFile=str(stage/"assets/CodeThread.ico"))
     elem(app,"Property",Id="ARPPRODUCTICON",Value="app.ico")
     elem(app,"Property",Id="ARPURLINFOABOUT",Value="https://github.com/cantwalkwontrun/CodeThread")
     local=elem(app,"StandardDirectory",Id="LocalAppDataFolder")
     programs=elem(local,"Directory",Id="Apps",Name="Programs")
-    install=elem(programs,"Directory",Id="INSTALLFOLDER",Name="CodeThread Studio")
+    install=elem(programs,"Directory",Id="INSTALLFOLDER",Name=product)
     menu=elem(app,"StandardDirectory",Id="ProgramMenuFolder")
-    feature=elem(app,"Feature",Id="Complete",Title="CodeThread",Level="1")
+    desktop=elem(app,"StandardDirectory",Id="DesktopFolder")
+    feature=elem(app,"Feature",Id="Complete",Title=product,Level="1")
 
     def component(directory, key):
-        identity=uuid.uuid5(upgrade,key)
+        # Component identities follow the destination path, not the version.
+        identity=uuid.uuid5(upgrade,product+"/"+key)
         cid="C"+identity.hex
         node=elem(directory,"Component",Id=cid,Guid=str(identity))
         elem(node,"RegistryValue", Root="HKCU",Key=r"Software\CodeThread\Components",
@@ -66,13 +76,27 @@ def package(stage, temp):
         elem(cleanup,"RemoveFolder",Id="Clean"+directory.get("Id"),On="uninstall")
 
     files(install,stage)
-    short=component(menu,"shortcut")
-    elem(short,"Shortcut",Id="Start",Name="CodeThread Studio",Description="CodeThread",
-         Target="[#Program]",WorkingDirectory="INSTALLFOLDER",Icon="app.ico")
+    for folder, shortcut_id in [(menu, "Start"), (desktop, "Desktop")]:
+        short=component(folder,"shortcut/"+shortcut_id)
+        elem(short,"Shortcut",Id=shortcut_id,Name=product,Description=product,
+             Target="[#Program]",WorkingDirectory="INSTALLFOLDER",Icon="app.ico")
     source=temp/"app.wxs"
     ET.ElementTree(doc).write(source,encoding="utf-8",xml_declaration=True)
     target=out/(name+".msi")
     subprocess.run([args.wix,"build","-arch","x64","-pdbtype","none","-o",target,source],cwd=temp,check=True)
+    # Verify the compiled MSI, including where Windows will place each link.
+    check = temp/"verify.wxs"
+    subprocess.run([args.wix,"msi","decompile",target,"-o",check],cwd=temp,check=True)
+    tree = ET.parse(check)
+    for selector in ("Package", "Directory[@Id='INSTALLFOLDER']", "File[@Id='Program']"):
+        expected = product + (".exe" if selector.startswith("File") else "")
+        if tree.find(".//{*}"+selector).get("Name") != expected:
+            raise ValueError(f"Unexpected CodeThread installer name for {selector}")
+    links = tree.findall(".//{*}Shortcut")
+    if (len(links) != 2 or {link.get("Directory") for link in links} != {"ProgramMenuFolder", "DesktopFolder"}
+            or any(link.get("Name") != product or link.get("Target") != "[#Program]"
+                   or link.get("WorkingDirectory") != "INSTALLFOLDER" for link in links)):
+        raise ValueError("Expected one CodeThread shortcut in Start and one on the desktop")
     return target
 
 with tempfile.TemporaryDirectory() as td:

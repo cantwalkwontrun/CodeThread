@@ -10,9 +10,9 @@ CodeThread turns source code, prose, Git history and execution traces into anima
 
 ## Windows packages and updates
 
-For **v0.5.0**, choose one of the two local packages. For published builds, see [GitHub releases](https://github.com/cantwalkwontrun/CodeThread/releases).
+Download the MSI or portable ZIP from [GitHub releases](https://github.com/cantwalkwontrun/CodeThread/releases).
 
-- **Windows x64 MSI** installs for the current user in `%LOCALAPPDATA%\Programs\CodeThread Studio`. Launch **CodeThread Studio** from Start. Use Windows Settings → Apps → Installed apps to remove it. Settings, palettes and recovery files live in `%LOCALAPPDATA%\CodeThread`. This builds a separate installation alongside a manually extracted v0.4.0 folder. The two apps can share settings, so close one before using the other. Future installers with this upgrade code replace older MSI versions.
+- **Windows x64 MSI** installs CodeThread for your account in `%LOCALAPPDATA%\Programs\CodeThread` and creates a **CodeThread** shortcut in Start and on the desktop. Close CodeThread before upgrading. The revised v0.5.0 MSI replaces the original v0.5.0 MSI. If you have a manually extracted copy in the destination folder, move it elsewhere first. Settings, palettes and recovery files stay in `%LOCALAPPDATA%\CodeThread`. Uninstall through Windows Settings → Apps → Installed apps.
 - **Portable ZIP** works without registration. Extract the whole archive into a writable folder. Keep `portable.flag` beside **CodeThread.exe**. Preferences, palettes, editor profiles and optional recovery copies use the adjacent `Data` directory. For an update, extract the next version into a fresh folder and copy your Data directory. Back up scenes and exports before removing the folder. External programs such as Git and FFmpeg still use their own settings.
 - **Options → Check releases on GitHub** opens the public releases page when you request it. Installation is manual. The local packages are unsigned. The optional VS Code extension and Neovim plug-in are bundled and installed separately.
 
