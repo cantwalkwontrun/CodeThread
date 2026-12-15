@@ -245,7 +245,7 @@ fn git_history() {
     let folder = tempdir().unwrap();
     let d = folder.path();
     let git = |args: &[&str]| {
-        let status = std::process::Command::new("git")
+        let status = crate::child_job::fixture_command("git")
             .current_dir(d)
             .args([
                 "-c",

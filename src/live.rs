@@ -1090,7 +1090,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             assert!(
-                std::process::Command::new("git")
+                crate::child_job::fixture_command("git")
                     .current_dir(root.path())
                     .args([
                         "-c",

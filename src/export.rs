@@ -711,7 +711,7 @@ mod tests {
             return;
         }
         for block_write in [false, true] {
-            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            let mut cmd = crate::child_job::fixture_command(std::env::current_exe().unwrap());
             cmd.args(["--exact", "export::tests::cancel_blocked_encoder"])
                 .env(KEY, "1");
             let cancel = AtomicBool::new(false);

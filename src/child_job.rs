@@ -1,5 +1,21 @@
 //! Keep Git helpers and encoder launchers in a private job for cancellation.
 use std::process::Child;
+
+// The Windows test binary has no console. Without CREATE_NO_WINDOW each
+// fixture can ask Windows Terminal for a separate, empty window.
+#[cfg(test)]
+pub(crate) fn fixture_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let command = std::process::Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let mut hidden = command;
+        hidden.creation_flags(0x08000000);
+        hidden
+    };
+    command
+}
+
 pub struct Job {
     #[cfg(windows)]
     handle: Option<std::os::windows::io::OwnedHandle>,

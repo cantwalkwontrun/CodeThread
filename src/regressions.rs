@@ -4,10 +4,10 @@ use crate::{
     project::{self, Options},
     scene::Scene,
 };
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 use tempfile::tempdir;
 fn git(root: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = crate::child_job::fixture_command("git")
         .current_dir(root)
         .args([
             "-c",
