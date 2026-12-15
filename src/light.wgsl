@@ -4,6 +4,7 @@ struct Params {
     jitter:vec4f, // pixel offset, normalization, focus depth
     lens:vec4f, // aperture offset, family, auto framing
     winding:vec4f, frequency:vec4f, amplitude:vec4f, phase:vec4f, harmonic:vec4f,
+    monitor:vec4f, film:vec4f,
 }
 @group(0) @binding(0) var<uniform> p:Params;
 @group(0) @binding(1) var smp:sampler;
@@ -34,6 +35,37 @@ fn composite(v:V)->vec4f{
     let r=length((pixel/p.view.xy-0.5)*vec2f(1.35,1.6));
     let bg=p.palette[0].rgb*(1.-0.57*smoothstep(0.12,1.,r));
     var light=max(vec3f(0.),p.light.x*(base+p.light.y*min(halo,vec3f(65504.))));
+    // Offsets are in full-frame coordinates so crops and tiles share one raster.
+    if p.film.w>0. {
+        let amount=p.film.w;
+        let step=vec2f(p.view.z)/vec2f(textureDimensions(raw));
+        let sep=step*vec2f(7.*p.monitor.z,0.);
+        if p.monitor.z>0. {
+            let red=textureSampleLevel(raw,smp,uv+sep,0.).r;
+            let blue=textureSampleLevel(raw,smp,uv-sep,0.).b;
+            light=max(vec3f(0.),light+amount*p.light.x*(vec3f(red,base.g,blue)-base));
+        }
+        if p.monitor.w>0. {
+            var streak=vec3f(0.);
+            for(var i=1;i<=16;i++){
+                let delta=vec2f(f32(i)*step.x*4.,0.);
+                streak+=(textureSampleLevel(raw,smp,uv+delta,0.).rgb+textureSampleLevel(raw,smp,uv-delta,0.).rgb)*(1.-f32(i)/17.);
+            }
+            light+=streak*amount*p.light.x*p.monitor.w*vec3f(0.065,0.10,0.16);
+        }
+        light+=p.film.x*amount*vec3f(0.95,0.27,0.11)*dot(min(halo,vec3f(65504.)),vec3f(0.25,0.65,0.1))*p.light.x;
+        // Limit monitor frequency below Nyquist for compact previews.
+        let raster=pixel/max(p.view.z,0.75);
+        // Integrate the carrier across each pixel to suppress aliasing.
+        let halfPhase=0.78539816/max(p.view.z,0.75);
+        let carrier=0.5*sin(halfPhase)/halfPhase;
+        let scan=0.5+carrier*cos(raster.y*1.5707963);
+        let mask=vec3f(0.5)+carrier*cos(vec3f(raster.x*1.5707963)+vec3f(0.,2.0944,4.18879));
+        let grain=fract(52.982*fract(dot(floor(raster)+floor(p.view.w*120.),vec2f(0.06711056,0.00583715))))-0.5;
+        let screen=(1.-0.72*p.monitor.x*scan)*(1.-0.53*p.monitor.y*mask);
+        light*=mix(vec3f(1.),screen*(1.+grain*p.film.y*1.38)*(1.-p.film.z*smoothstep(0.2,1.,r)),amount);
+        light=clamp(light,vec3f(0.),vec3f(65504.));
+    }
     if p.optics.z==1. {light*=vec3f(1.17,0.96,0.74);}
     if p.optics.z==2. {light*=vec3f(0.76,1.04,1.23);}
     if p.optics.z==3. {light=vec3f(dot(light,vec3f(0.2126,0.7152,0.0722)));}

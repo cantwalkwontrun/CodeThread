@@ -5,6 +5,8 @@ use std::f32::consts::{PI, TAU};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Scene {
+    #[serde(skip_serializing_if = "crate::finish::Finish::is_default")]
+    pub finish: crate::finish::Finish,
     pub visual: crate::visual::Visual,
     pub animation: crate::animate::Animation,
     pub live: crate::live::Live,
@@ -58,6 +60,7 @@ pub struct Scene {
 impl Default for Scene {
     fn default() -> Self {
         Self {
+            finish: Default::default(),
             visual: Default::default(),
             animation: Default::default(),
             live: Default::default(),
@@ -132,6 +135,7 @@ impl Default for Scene {
 impl Scene {
     pub fn validate(&self) -> Result<(), String> {
         self.visual.validate()?;
+        self.finish.validate()?;
         self.animation.validate()?;
         self.camera.validate()?;
         if self.background == crate::Background::Picture && self.picture.is_none() {
@@ -426,7 +430,20 @@ pub fn samples(
     axes: &[bool; 12],
     events: &[crate::activity::Event],
 ) -> Vec<Sample> {
-    let spine = |u| spine(s, axes, u);
+    // Parametric families supply their own base curve. Transfer only the
+    // displacement of the editable/project spline relative to the master.
+    static MASTER: std::sync::LazyLock<Scene> = std::sync::LazyLock::new(Scene::default);
+    let parametric = s.visual.family != crate::visual::Family::Obsidian;
+    let spine = |u| {
+        let mut pt = spine(s, axes, u);
+        if parametric {
+            let base = spine(&MASTER, axes, u);
+            for (v, b) in pt.iter_mut().zip(base) {
+                *v -= b;
+            }
+        }
+        pt
+    };
     let time = phase * TAU;
     (0..s.steps())
         .map(|i| {

@@ -9,7 +9,7 @@ enum Stage {
     Review,
 }
 pub(super) struct Take {
-    original: Camera,
+    pub(super) original: Camera,
     time: f64,
     playing: bool,
     stage: Stage,
@@ -420,6 +420,20 @@ impl Studio {
         }
     }
     fn camera_panel(&mut self, ui: &mut Ui) {
+        ui.collapsing("Keyframes and easing", |ui| {
+            ui.horizontal(|ui| {
+                use crate::camera::Ease;
+                ui.label("Easing");
+                for (v, name) in [
+                    (Ease::Smooth, "Smooth"),
+                    (Ease::Linear, "Linear"),
+                    (Ease::InOut, "Ease in/out"),
+                ] {
+                    ui.selectable_value(&mut self.scene.camera.ease, v, name);
+                }
+            });
+            self.key_editor(ui);
+        });
         let phase = self.scene.phase(self.frame());
         let c = &mut self.scene.camera;
         ui.horizontal(|ui| {
@@ -536,20 +550,6 @@ impl Studio {
         if self.take.is_some() {
             return;
         }
-        ui.collapsing("Keyframes and easing", |ui| {
-            ui.horizontal(|ui| {
-                use crate::camera::Ease;
-                ui.label("Easing");
-                for (v, name) in [
-                    (Ease::Smooth, "Smooth"),
-                    (Ease::Linear, "Linear"),
-                    (Ease::InOut, "Ease in/out"),
-                ] {
-                    ui.selectable_value(&mut self.scene.camera.ease, v, name);
-                }
-            });
-            self.key_editor(ui);
-        });
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(self.camera_undo.is_some(), Button::new("Undo camera"))
@@ -561,9 +561,6 @@ impl Studio {
         });
     }
     pub(super) fn motion(&mut self, ui: &mut Ui) {
-        title(ui, "LOOP");
-        speed(ui, &mut self.scene);
-        ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.motion_tab, 0, "Geometry");
             reveal(
@@ -579,6 +576,9 @@ impl Studio {
             self.camera_panel(ui);
             return;
         }
+        title(ui, "LOOP");
+        speed(ui, &mut self.scene);
+        ui.separator();
         title(ui, "MOVEMENT PRESETS");
         ui.small("Changes plane motion, drift, spin and automation. Camera, source and timing stay unchanged.");
         let s = &mut self.scene;
@@ -727,4 +727,22 @@ fn accepted_take_is_one_undo_step() {
     assert_eq!(s.scene.camera, original);
     s.history(true);
     assert_eq!(s.scene.camera.path[0].view[0], 41.);
+}
+
+#[test]
+fn recovery_uses_committed_camera_throughout_a_take() {
+    let mut app = Studio::new().unwrap();
+    app.scene.seed = 752;
+    let committed = app.scene.clone();
+    app.begin_take(true);
+    for stage in [
+        Stage::Rehearse,
+        Stage::Counting,
+        Stage::Capture,
+        Stage::Review,
+    ] {
+        app.take.as_mut().unwrap().stage = stage;
+        app.scene.camera.view[0] = 51.;
+        assert_eq!(app.committed_scene(), committed);
+    }
 }

@@ -30,7 +30,7 @@ impl Family {
         Self::Hyperbolic,
         Self::Custom,
     ];
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         [
             "Obsidian Weave",
             "Hopf fibration",
@@ -49,6 +49,8 @@ impl Family {
 pub struct Visual {
     pub family: Family,
     pub auto_frame: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub framing_edited: bool,
     pub taper: f32,
     pub aperture: f32,
     pub focus: f32,
@@ -77,6 +79,7 @@ impl Default for Visual {
         Self {
             family: Family::Obsidian,
             auto_frame: false,
+            framing_edited: false,
             taper: 0.,
             aperture: 0.,
             focus: 0.,
@@ -221,6 +224,9 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
         let fit = ui
             .checkbox(&mut v.auto_frame, crate::studio::controls_index::FIT)
             .on_hover_text("Reduces magnification only where necessary. Can vary during playback.");
+        if fit.changed() {
+            v.framing_edited = true;
+        }
         crate::studio::reveal(&fit, crate::studio::controls_index::FIT);
     });
     ui.separator();
@@ -301,7 +307,7 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
             for name in crate::gpu::adapters(){ui.selectable_value(&mut v.gpu,name.clone(),name);}
         });
         crate::studio::value_reset(ui,crate::studio::controls_index::BUDGET,&mut v.budget,192..=4096,original.budget);
-        ui.small(format!("Up to {} px per tile. The budget covers render buffers only. Preview and export use separate allocations.",v.tile_limit()));
+        ui.small(format!("Tile area up to {0} × {0} pixels. Wide effects use shorter tiles. The budget covers render buffers only. Preview and export use separate allocations.",v.tile_limit()));
     });
 }
 

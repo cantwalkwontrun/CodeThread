@@ -259,22 +259,9 @@ fn parse_tail(
     rows.reverse();
     project::trace_rows(path, &rows, cancel)
 }
-fn stamp(source: &Source, cancel: &impl Fn() -> bool) -> Result<u64, String> {
+fn stream_stamp(path: &Path) -> Result<u64, String> {
     use std::hash::{Hash, Hasher};
-    let path = match source {
-        Source::History => return Ok(0),
-        Source::Folder(p) | Source::Stream(p) => p,
-    };
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if meta.is_symlink() {
-        return Err("Select a real file or folder.".into());
-    }
-    if matches!(source, Source::Folder(_)) {
-        if !meta.is_dir() {
-            return Err("Folder unavailable.".into());
-        }
-        return activity::folder_stamp(path, cancel);
-    }
     if !meta.is_file() {
         return Err("Trace file unavailable.".into());
     }
@@ -384,11 +371,16 @@ impl Monitor {
                             || w.profile.local.paths != s.workflow.profile.local.paths
                             || w.profile.local.symbols != s.workflow.profile.local.symbols
                             || w.profile.local.excluded != s.workflow.profile.local.excluded
+                            || w.profile.local.skip_reasons != s.workflow.profile.local.skip_reasons
                             || w.profile.local.trace != s.workflow.profile.local.trace
                             || w.profile.local.revisions != s.workflow.profile.local.revisions
                         {
                             feed.original = w.profile.clone();
+                            let prev = s.finish.labels.pins.len();
                             refresh(s, w);
+                            if prev > s.finish.labels.pins.len() {
+                                self.status = "Live · review unmatched points in Labels".into();
+                            }
                             self.seek_latest = true;
                             changed = true;
                         }
@@ -425,27 +417,27 @@ impl Monitor {
         std::thread::spawn(move || {
             let halted = || stop.load(Ordering::Relaxed);
             let read = || {
-                let mark = stamp(&source, &halted)?;
+                if let Source::Folder(path) = &source {
+                    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+                    if !meta.is_dir() || meta.is_symlink() {
+                        return Err("Select a real folder.".into());
+                    }
+                    return activity::changed_folder(path, old, &halted)
+                        .map(|r| r.map(|(mark, w)| (mark, Ok(w))));
+                }
+                let mark = if let Source::Stream(path) = &source {
+                    stream_stamp(path)?
+                } else {
+                    0
+                };
                 if old == Some(mark) {
                     return Ok(None);
                 }
-                let w = match source {
-                    Source::Stream(path) => {
-                        let (data, prefix) = tail_bytes(&path)?;
-                        return Ok(Some((mark, parse_tail(&path, &data, prefix, halted))));
-                    }
-                    Source::Folder(path) => activity::scan_options(
-                        &path,
-                        &project::Options {
-                            ignore: true,
-                            ..Default::default()
-                        },
-                        halted,
-                    )?,
-                    Source::History => {
-                        project::time_travel(history.ok_or("No repository")?, halted)?
-                    }
-                };
+                if let Source::Stream(path) = source {
+                    let (data, prefix) = tail_bytes(&path)?;
+                    return Ok(Some((mark, parse_tail(&path, &data, prefix, halted))));
+                }
+                let w = project::time_travel(history.ok_or("No repository")?, halted)?;
                 Ok(Some((mark, Ok(w))))
             };
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
@@ -742,20 +734,11 @@ impl Monitor {
 // Retain edits made while following a source. Unedited parameters
 // still track the analyser's updated defaults after each save.
 fn preserve_overrides(feed: &mut Feed, current: &Workflow, next: &mut Workflow) {
-    next.stream_labels.clone_from(&current.stream_labels);
-    next.stage_labels.clone_from(&current.stage_labels);
+    let mut edited = current.clone();
     if let Some((weights, lanes)) = feed.source_weights.replace((next.weights, next.lanes)) {
-        for (i, previous) in weights.iter().enumerate() {
-            if current.weights[i] != *previous {
-                next.weights[i] = current.weights[i];
-            }
-        }
-        for (i, previous) in lanes.iter().enumerate() {
-            if current.lanes[i] != *previous {
-                next.lanes[i] = current.lanes[i];
-            }
-        }
+        edited.remember_defaults(&weights, &lanes);
     }
+    next.copy_edits(&edited);
 }
 // Keep a spotlight only when its local symbol and module still match uniquely.
 // Never let insertion of an earlier function silently move a highlight.
@@ -781,14 +764,25 @@ fn refresh(s: &mut Scene, w: Workflow) {
 pub(crate) fn apply(s: &mut Scene, w: Workflow) {
     if w.profile.recorded == 0 && !w.profile.local.roots.is_empty() {
         s.live.dependencies = true;
-        if !s.fixed_weave {
+        if !s.fixed_weave && !s.visual.framing_edited {
             s.visual.auto_frame = true;
         }
+    }
+    if s.finish.labels.retained() > 0
+        && (s.finish.labels.source != w.fingerprint
+            || (!s.workflow.profile.local.paths.is_empty()
+                && s.workflow.profile.local.paths != w.profile.local.paths))
+    {
+        s.finish.labels.clear();
     }
     map_workflow(s, w);
 }
 // Refresh only the data, preserving manual framing and dependency controls.
-pub(crate) fn map_workflow(s: &mut Scene, w: Workflow) {
+pub(crate) fn map_workflow(s: &mut Scene, mut w: Workflow) {
+    if w.files > 0 {
+        w.copy_edits(&s.workflow);
+    }
+    s.finish.labels.refresh(&s.workflow, &w);
     s.mode = if w.profile.recorded > 0 {
         Mode::Execution
     } else if s.mode == Mode::Evolution && !w.profile.commits.is_empty() {
@@ -962,8 +956,16 @@ mod tests {
         let stamp = || activity::folder_stamp(dir.path(), &|| false).unwrap();
         let before = stamp();
         fs::create_dir(dir.path().join("skip")).unwrap();
+        assert_ne!(before, stamp());
+        let before = stamp();
         fs::write(dir.path().join("skip/x.rs"), "fn secret(){}").unwrap();
         assert_eq!(before, stamp());
+        fs::write(dir.path().join("notes.txt"), "notes").unwrap();
+        assert_ne!(before, stamp());
+        let before = stamp();
+        fs::write(dir.path().join(".gitignore"), "skip/\nnotes.txt\n").unwrap();
+        assert_ne!(before, stamp());
+        let before = stamp();
         fs::write(dir.path().join("main.rs"), "fn main(){}").unwrap();
         assert_ne!(before, stamp());
         let mut s = Scene::default();

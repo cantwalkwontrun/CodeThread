@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     time::Instant,
 };
 
@@ -10,9 +10,11 @@ const SCENE: &str = "scene.json";
 
 #[derive(Serialize, Deserialize)]
 struct Manifest {
+    nonce: Option<[u8; 16]>,
     version: String,
     plan: Plan,
     scene_digest: u64,
+    font_digest: Option<u64>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -59,64 +61,143 @@ fn regular(path: &Path) -> Result<File, String> {
     File::open(path).map_err(err)
 }
 
-// Detect accidental edits to the saved scene before mixing frames from
-// different configurations. A checkpoint is user data, not an executable.
-fn digest(path: &Path) -> Result<u64, String> {
-    let mut f = regular(path)?;
+// Detect accidental edits and substitutions, not deliberate forgery.
+const OFFSET: u64 = 0xcbf29ce484222325;
+fn extend(hash: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(hash, |v, b| (v ^ u64::from(*b)).wrapping_mul(0x100000001b3))
+}
+
+fn transfer(mut input: impl Read, mut out: impl Write, cancel: &AtomicBool) -> Result<u64, String> {
     let mut buf = [0; 65536];
-    let mut hash = 0xcbf29ce484222325u64;
+    let mut hash = OFFSET;
     loop {
-        let n = f.read(&mut buf).map_err(err)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Checkpoint verification cancelled.".into());
+        }
+        let n = input.read(&mut buf).map_err(err)?;
         if n == 0 {
             return Ok(hash);
         }
-        for b in &buf[..n] {
-            hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3);
-        }
+        hash = extend(hash, &buf[..n]);
+        out.write_all(&buf[..n]).map_err(err)?;
     }
 }
 
-fn prepare(job: &Job) -> Result<Job, String> {
-    let Some((scene, plan)) = &job.new else {
-        return Ok(job.clone());
-    };
+fn digest(path: &Path) -> Result<u64, String> {
+    transfer(regular(path)?, io::sink(), &AtomicBool::new(false))
+}
+
+fn font_digest(scene: &Scene) -> Option<u64> {
+    let l = &scene.finish.labels;
+    if !l.enabled || l.layout == 3 || l.pins.is_empty() {
+        return None;
+    }
+    // A single caption can use multiple fallback faces.
+    static DIGEST: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        (0..crate::finish::FONTS.len()).fold(0xcbf29ce484222325u64, |h, i| {
+            crate::finish::face(i)
+                .unwrap_or_default()
+                .iter()
+                .fold(h ^ i as u64, |v, b| {
+                    (v ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+                })
+        })
+    });
+    Some(*DIGEST ^ l.font as u64)
+}
+pub(super) fn prepare(folder: &Path, scene: &Scene, plan: Plan) -> Result<Job, String> {
     let staging = tempfile::Builder::new()
         .prefix("CodeThread-")
-        .tempdir_in(&job.path)
+        .tempdir_in(folder)
         .map_err(err)?;
     let path = staging.path();
     export::save(&path.join(SCENE), scene)?;
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(err)?;
     let manifest = Manifest {
+        nonce: Some(nonce),
         version: env!("CARGO_PKG_VERSION").into(),
-        plan: *plan,
+        plan,
+        font_digest: font_digest(scene),
         scene_digest: digest(&path.join(SCENE))?,
     };
+    let bytes = serde_json::to_vec(&manifest).map_err(err)?;
     export::write_new(&path.join(MANIFEST), |file| {
-        serde_json::to_writer(file, &manifest).map_err(err)
+        file.write_all(&bytes).map_err(err)
     })?;
     Ok(Job {
+        identity: extend(OFFSET, &bytes),
         path: staging.keep(),
-        label: job.label.clone(),
-        new: None,
+        label: plan.label(scene),
     })
 }
 
-fn restore(path: &Path) -> Result<(Scene, Plan), String> {
+// The scene loader rewinds after checking the header. Hash the actual
+// deserialisation pass on the same handle, without retaining the scene bytes.
+struct CheckedScene<'a> {
+    file: File,
+    hash: u64,
+    cancel: Option<&'a AtomicBool>,
+}
+impl Read for CheckedScene<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(io::Error::other("Scene verification cancelled."));
+        }
+        let n = self.file.read(buf)?;
+        self.hash = extend(self.hash, &buf[..n]);
+        Ok(n)
+    }
+}
+impl Seek for CheckedScene<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let offset = self.file.seek(pos)?;
+        if offset == 0 {
+            self.hash = OFFSET;
+        }
+        Ok(offset)
+    }
+}
+
+pub(super) fn restore(
+    path: &Path,
+    queued: Option<(&Job, &AtomicBool)>,
+) -> Result<(Scene, Plan, u64), String> {
     let file = regular(&path.join(MANIFEST))
         .map_err(|e| format!("Choose a CodeThread job folder containing job.json. {e}"))?;
     if file.metadata().map_err(err)?.len() > 4096 {
         return Err("Invalid job manifest.".into());
     }
-    let m: Manifest = serde_json::from_reader(file).map_err(err)?;
-    if m.version != env!("CARGO_PKG_VERSION") || digest(&path.join(SCENE))? != m.scene_digest {
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes).map_err(err)?;
+    let identity = extend(OFFSET, &bytes);
+    if bytes.len() > 4096 || queued.is_some_and(|(j, _)| j.identity != identity) {
+        return Err(
+            "Job manifest changed after queueing. Remove and recover the job again.".into(),
+        );
+    }
+    let m: Manifest = serde_json::from_slice(&bytes).map_err(err)?;
+    let mut reader = CheckedScene {
+        file: regular(&path.join(SCENE))?,
+        hash: OFFSET,
+        cancel: queued.map(|(_, c)| c),
+    };
+    let scene = export::load_reader(&mut reader)?;
+    if m.version != env!("CARGO_PKG_VERSION") || reader.hash != m.scene_digest {
         return Err(
             "Checkpoint version or scene changed. Queue a fresh render to avoid mixing frames."
                 .into(),
         );
     }
-    let scene = export::load(&path.join(SCENE))?;
     m.plan.validate(&scene)?;
-    Ok((scene, m.plan))
+    if m.font_digest != font_digest(&scene) {
+        return Err(
+            "Checkpoint typeface differs. Restore the original font or queue a new render.".into(),
+        );
+    }
+    Ok((scene, m.plan, identity))
 }
 
 fn frame_path(path: &Path, plan: Plan, i: u32) -> PathBuf {
@@ -127,6 +208,51 @@ fn frame_path(path: &Path, plan: Plan, i: u32) -> PathBuf {
     ))
 }
 
+pub(super) fn discover(folder: &Path) -> Result<Vec<SavedJob>, String> {
+    let mut jobs = vec![];
+    for entry in folder.read_dir().map_err(err)? {
+        let entry = entry.map_err(err)?;
+        if !entry.file_type().map_err(err)?.is_dir()
+            || !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("CodeThread-")
+        {
+            continue;
+        }
+        let path = entry.path();
+        if !path.join(MANIFEST).is_file() {
+            continue;
+        }
+        if jobs.len() >= 128 {
+            return Err("More than 128 job folders. Recover individual jobs instead.".into());
+        }
+        let mut resumable = false;
+        let label = match restore(&path, None) {
+            Err(msg) => format!("Unavailable · {msg}"),
+            Ok((scene, plan, _)) => {
+                resumable = plan.format != Format::Movie || !path.join(movie_name(&scene)).exists();
+                let status = if !resumable {
+                    "Movie present"
+                } else if frame_path(&path, plan, plan.checkpoint_count(&scene) - 1).exists() {
+                    "Last checkpoint present"
+                } else if frame_path(&path, plan, 0).exists() {
+                    "Interrupted"
+                } else {
+                    "Pending"
+                };
+                format!("{status} · {}", plan.label(&scene))
+            }
+        };
+        jobs.push(SavedJob {
+            path,
+            label,
+            resumable,
+        });
+    }
+    jobs.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(jobs)
+}
 fn movie_name(scene: &Scene) -> &'static str {
     if scene.background == crate::Background::Transparent {
         "movie.mov"
@@ -137,8 +263,19 @@ fn movie_name(scene: &Scene) -> &'static str {
 
 // Completed frames are published atomically by export::write_new. Check
 // dimensions and end markers as a guard against subsequent truncation.
-fn existing(path: &Path, s: &Scene, format: Format) -> Result<Option<u64>, String> {
+fn existing(
+    path: &Path,
+    s: &Scene,
+    format: Format,
+    key: FrameKey,
+    cancel: &AtomicBool,
+) -> Result<Option<(u64, u64)>, String> {
     if !path.try_exists().map_err(err)? {
+        if path.with_extension("digest").try_exists().map_err(err)? {
+            return Err(
+                "Frame missing. Enable Rebuild damaged checkpoints to regenerate it.".into(),
+            );
+        }
         return Ok(None);
     }
     let mut file = regular(path)?;
@@ -169,17 +306,112 @@ fn existing(path: &Path, s: &Scene, format: Format) -> Result<Option<u64>, Strin
             path.display()
         ));
     }
-    Ok(Some(len))
+    file.rewind().map_err(err)?;
+    let hash = key.verify(path, file, io::sink(), cancel)?;
+    Ok(Some((len, hash)))
 }
 
-fn process(path: &Path, state: &State, settings: Settings) -> Result<(), String> {
-    let (s, plan) = restore(path)?;
-    let n = plan.count(&s);
+// A legacy content-only checksum cannot establish which frame it belongs
+// to. Treat it as unverified and preserve it in the normal repair flow.
+#[derive(Clone, Copy)]
+struct FrameKey {
+    job: u64,
+    frame: u32,
+}
+impl FrameKey {
+    fn marker(self, hash: u64) -> [u8; 20] {
+        let mut data = [0; 20];
+        data[..8].copy_from_slice(&self.job.to_le_bytes());
+        data[8..12].copy_from_slice(&self.frame.to_le_bytes());
+        data[12..].copy_from_slice(&hash.to_le_bytes());
+        data
+    }
+    // Cancelling the checksum must leave no half-published frame. A crash
+    // between the two publications still requires explicit checkpoint repair.
+    fn publish(self, staged: &Path, path: &Path, cancel: &AtomicBool) -> Result<u64, String> {
+        let hash = transfer(regular(staged)?, io::sink(), cancel)?;
+        tempfile::TempPath::try_from_path(staged.to_owned())
+            .map_err(err)?
+            .persist_noclobber(path)
+            .map_err(err)?;
+        export::write_new(&path.with_extension("digest"), |out| {
+            out.write_all(&self.marker(hash)).map_err(err)
+        })?;
+        Ok(hash)
+    }
+    fn verify(
+        self,
+        path: &Path,
+        input: File,
+        out: impl Write,
+        cancel: &AtomicBool,
+    ) -> Result<u64, String> {
+        let mut actual = [0; 20];
+        if let Ok(mut file) = regular(&path.with_extension("digest"))
+            && file.metadata().map_err(err)?.len() == 20
+            && file.read_exact(&mut actual).is_ok()
+            && actual[..12] == self.marker(0)[..12]
+        {
+            let hash = transfer(input, out, cancel)?;
+            if actual == self.marker(hash) {
+                return Ok(hash);
+            }
+        }
+        Err(format!(
+            "Frame identity or checksum missing or changed. {}",
+            path.display()
+        ))
+    }
+}
+// Only move regular files with known frame names into a new, empty sibling
+// directory. Never replace existing backup files or follow reparse points.
+fn preserve_damaged(path: &Path, backup: &mut Option<PathBuf>) -> Result<(), String> {
+    let marker = path.with_extension("digest");
+    let mut inputs = vec![];
+    for file in [path, marker.as_path()] {
+        if file.try_exists().map_err(err)? {
+            regular(file)?;
+            inputs.push(file);
+        }
+    }
+    if backup.is_none() {
+        *backup = Some(
+            tempfile::Builder::new()
+                .prefix("damaged-")
+                .tempdir_in(path.parent().ok_or("Missing parent folder")?)
+                .map_err(err)?
+                .keep(),
+        );
+    }
+    let dest = backup.as_ref().unwrap();
+    for file in inputs {
+        let out = dest.join(file.file_name().ok_or("Missing filename")?);
+        if out.try_exists().map_err(err)? {
+            return Err("Backup already exists".into());
+        }
+        std::fs::rename(file, out).map_err(err)?;
+    }
+    Ok(())
+}
+fn process(
+    job: &Job,
+    state: &State,
+    settings: Settings,
+    renderer: &mut Option<Renderer>,
+) -> Result<(), String> {
+    let path = &job.path;
+    let (s, plan, identity) = restore(path, Some((job, &state.cancel)))?;
+    // Keep a constant-size fingerprint of the exact sequence checked here,
+    // even for many millions of frames or if both image and marker change.
+    let mut sequence = OFFSET;
+    let n = plan.checkpoint_count(&s);
     if plan.format == Format::Movie {
         export::destination(&path.join(movie_name(&s)))?;
     }
-    let mut renderer = None;
+
     let mut bytes = 0u64;
+    let mut backup = None;
+    let mut staging = None;
     let mut average = 0.;
     for i in 0..n {
         state.wait()?;
@@ -190,28 +422,53 @@ fn process(path: &Path, state: &State, settings: Settings) -> Result<(), String>
             && settings.codec != "libx264"
             && s.background != crate::Background::Transparent
         {
-            encode(path, &s, plan, state, settings, true)?;
+            encode(job, &s, plan, state, settings, true, sequence)?;
         }
         let frame = frame_path(path, plan, i);
-        if let Some(size) = existing(&frame, &s, plan.format)? {
+        let f = plan.frame.unwrap_or(i);
+        let key = FrameKey {
+            job: identity,
+            frame: f,
+        };
+        let reusable = match existing(&frame, &s, plan.format, key, &state.cancel) {
+            Ok(value) => value,
+            Err(msg) if state.cancel.load(Ordering::Acquire) => return Err(msg),
+            Err(_) if settings.repair => {
+                state.wait()?;
+                preserve_damaged(&frame, &mut backup)?;
+                None
+            }
+            Err(msg) => {
+                return Err(format!(
+                    "{msg} Enable Rebuild damaged checkpoints to keep the originals and try again."
+                ));
+            }
+        };
+        if let Some((size, hash)) = reusable {
+            sequence = extend(sequence, &hash.to_le_bytes());
             bytes = bytes.saturating_add(size);
             state.update("Reusing", i + 1, n, 0., bytes);
             continue;
         }
         if renderer.is_none() {
             state.update("Starting renderer", i, n, 0., bytes);
-            renderer = Some(Renderer::new()?);
+            *renderer = Some(Renderer::for_adapter(&s.visual.gpu)?);
         }
         let r = renderer.as_mut().unwrap();
         let started = Instant::now();
-        let f = plan.frame.unwrap_or(i);
+        if staging.is_none() {
+            staging = Some(tempfile::tempdir_in(path).map_err(err)?);
+        }
+        let staged = staging.as_ref().unwrap().path().join("frame");
         match plan.format {
-            Format::Png | Format::Movie => export::still(&frame, &s, r, f, &state.cancel),
+            Format::Png | Format::Movie => export::still(&staged, &s, r, f, &state.cancel),
             Format::Png16 | Format::Exr => {
-                precision::render(&frame, &s, r, f, &state.cancel, plan.format == Format::Exr)
+                precision::render(&staged, &s, r, f, &state.cancel, plan.format == Format::Exr)
             }
         }
         .map_err(|e| format!("Frame {f} failed. {e}"))?;
+        let hash = key.publish(&staged, &frame, &state.cancel)?;
+        sequence = extend(sequence, &hash.to_le_bytes());
         bytes = bytes.saturating_add(frame.metadata().map_err(err)?.len());
         let interval = started.elapsed().as_secs_f64() * (100. / settings.duty as f64);
         average = if average == 0. {
@@ -228,21 +485,24 @@ fn process(path: &Path, state: &State, settings: Settings) -> Result<(), String>
             }
         }
     }
-    drop(renderer);
+    // Release GPU memory during the potentially long encoding phase.
     if plan.format == Format::Movie {
-        encode(path, &s, plan, state, settings, false)?;
+        *renderer = None;
+        encode(job, &s, plan, state, settings, false, sequence)?;
     }
     Ok(())
 }
 
 fn encode(
-    path: &Path,
+    job: &Job,
     s: &Scene,
     plan: Plan,
     state: &State,
     settings: Settings,
     probe: bool,
+    expected: u64,
 ) -> Result<(), String> {
+    let path = &job.path;
     // Honour a pause/cancel received during the final frame before
     // starting another process or allocating an encoder.
     state.wait()?;
@@ -285,10 +545,24 @@ fn encode(
     state.update(stage, 0, n, 0., 0);
     export::run_encoder(cmd.arg(&tmp), &state.cancel, |pipe| {
         let mut elapsed = Duration::ZERO;
+        let mut sequence = OFFSET;
         for i in 0..n {
             state.wait()?;
             let start = Instant::now();
-            io::copy(&mut regular(&frame_path(path, plan, i))?, pipe).map_err(err)?;
+            let frame = i % s.count();
+            let file = frame_path(path, plan, frame);
+            let key = FrameKey {
+                job: job.identity,
+                frame,
+            };
+            let hash = key.verify(&file, regular(&file)?, &mut *pipe, &state.cancel)?;
+            sequence = extend(sequence, &hash.to_le_bytes());
+            if probe || frame + 1 == s.count() {
+                if sequence != expected {
+                    return Err("Checkpoints changed during encoding. Restart the queue.".into());
+                }
+                sequence = OFFSET;
+            }
             elapsed += start.elapsed();
             state.update(stage, i + 1, n, elapsed.as_secs_f64() / f64::from(i + 1), 0);
         }
@@ -301,16 +575,7 @@ fn encode(
 }
 
 pub(super) fn run(state: &State, settings: Settings) -> Result<(), String> {
-    // Stage all snapshots before rendering so a restart can recover pending
-    // jobs too. Do not hold the queue lock during disk access.
-    let count = state.queue.lock().unwrap().len();
-    for i in 0..count {
-        state.wait()?;
-        let job = state.queue.lock().unwrap()[i].clone();
-        state.update("Saving jobs", i as u32, count as u32, 0., 0);
-        let prepared = prepare(&job)?;
-        state.queue.lock().unwrap()[i] = prepared;
-    }
+    let mut renderer = None;
     loop {
         state.wait()?;
         let Some(job) = state.queue.lock().unwrap().front().cloned() else {
@@ -318,7 +583,7 @@ pub(super) fn run(state: &State, settings: Settings) -> Result<(), String> {
         };
         state.status.lock().unwrap().folder = job.path.clone();
         state.update("Checking scene", 0, 1, 0., 0);
-        process(&job.path, state, settings)?;
+        process(&job, state, settings, &mut renderer)?;
         state.queue.lock().unwrap().pop_front();
         state.status.lock().unwrap().completed += 1;
     }
@@ -362,16 +627,162 @@ mod tests {
         let mut s = sample();
         queue.enqueue(&s, tmp.path(), 0).unwrap();
         s.seed += 1;
-        let first = prepare(queue.state.queue.lock().unwrap().front().unwrap()).unwrap();
-        assert_ne!(restore(&first.path).unwrap().0.seed, s.seed);
+        let first = queue.state.queue.lock().unwrap().front().unwrap().clone();
+        assert_ne!(restore(&first.path, None).unwrap().0.seed, s.seed);
         let movie = first.path.join(movie_name(&s));
         std::fs::write(&movie, b"existing").unwrap();
-        assert!(process(&first.path, &queue.state, Settings::default()).is_err());
+        assert!(process(&first, &queue.state, Settings::default(), &mut None).is_err());
         assert_eq!(std::fs::read(&movie).unwrap(), b"existing");
         std::fs::write(first.path.join(SCENE), serde_json::to_vec(&s).unwrap()).unwrap();
-        assert!(restore(&first.path).is_err());
+        assert!(restore(&first.path, None).is_err());
     }
 
+    #[test]
+    fn recover_unstarted_job_and_detect_same_length_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = sample();
+        s.repeats = 5;
+        let mut first = Batch::default();
+        first.enqueue(&s, tmp.path(), 0).unwrap();
+        drop(first);
+        let path = tmp
+            .path()
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let saved = discover(tmp.path()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].label.starts_with("Pending"));
+        let recovered = Batch::default();
+        recovered.recover(path.clone()).unwrap();
+        assert!(recovered.recover(path.clone()).is_err());
+        let (_, plan, identity) = restore(&path, None).unwrap();
+        assert_eq!(plan.checkpoint_count(&s), 3);
+        assert_eq!(plan.count(&s), 15);
+        let file = frame_path(&path, plan, 0);
+        let key = FrameKey {
+            job: identity,
+            frame: 0,
+        };
+        let cancel = &recovered.state.cancel;
+        let verify = || key.verify(&file, regular(&file).unwrap(), io::sink(), cancel);
+        std::fs::write(&file, b"original").unwrap();
+        assert!(verify().is_err());
+        let staged = file.with_extension("stage");
+        std::fs::rename(&file, &staged).unwrap();
+        key.publish(&staged, &file, cancel).unwrap();
+        verify().unwrap();
+        std::fs::write(&file, b"replaced").unwrap();
+        assert!(verify().is_err());
+        let manifest = path.join(MANIFEST);
+        let mut m: Manifest = serde_json::from_reader(File::open(&manifest).unwrap()).unwrap();
+        m.font_digest = Some(123);
+        std::fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(restore(&path, None).is_err());
+    }
+    #[test]
+    fn reject_replaced_job_before_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = sample();
+        let plan = Plan {
+            format: Format::Movie,
+            frame: None,
+        };
+        let a = prepare(tmp.path(), &s, plan).unwrap();
+        let b = prepare(
+            tmp.path(),
+            &Scene {
+                seed: s.seed.wrapping_add(1),
+                ..s
+            },
+            plan,
+        )
+        .unwrap();
+        for file in [MANIFEST, SCENE] {
+            std::fs::copy(b.path.join(file), a.path.join(file)).unwrap();
+        }
+        let frame = frame_path(&a.path, plan, 0);
+        std::fs::write(&frame, b"preserve").unwrap();
+        let error = process(
+            &a,
+            &State::default(),
+            Settings {
+                repair: true,
+                ..Default::default()
+            },
+            &mut None,
+        )
+        .unwrap_err();
+        assert!(error.contains("manifest changed"));
+        assert_eq!(std::fs::read(frame).unwrap(), b"preserve");
+    }
+    #[test]
+    fn checkpoints_require_matching_job_frame_and_stream_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("frame.png");
+        let key = FrameKey { job: 7, frame: 2 };
+        let cancel = &AtomicBool::new(false);
+        std::fs::write(&file, b"original").unwrap();
+        let staged = file.with_extension("stage");
+        std::fs::rename(&file, &staged).unwrap();
+        key.publish(&staged, &file, cancel).unwrap();
+        let verify = |candidate: FrameKey, out: &mut Vec<u8>| {
+            candidate.verify(&file, regular(&file).unwrap(), out, cancel)
+        };
+        assert!(verify(FrameKey { job: 8, ..key }, &mut Vec::new()).is_err());
+        assert!(verify(FrameKey { frame: 3, ..key }, &mut Vec::new()).is_err());
+        verify(key, &mut Vec::new()).unwrap();
+        std::fs::write(&file, b"replaced").unwrap();
+        let mut pipe = Vec::new();
+        assert!(verify(key, &mut pipe).is_err());
+        assert_eq!(pipe, b"replaced");
+        std::fs::write(
+            file.with_extension("digest"),
+            digest(&file).unwrap().to_le_bytes(),
+        )
+        .unwrap();
+        assert!(verify(key, &mut Vec::new()).is_err());
+    }
+    #[test]
+    fn cancelled_checksum_does_not_publish_a_partial_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("stage");
+        let dest = dir.path().join("frame.png");
+        std::fs::write(&staged, b"pending").unwrap();
+        let key = FrameKey { job: 1, frame: 0 };
+        assert!(key.publish(&staged, &dest, &AtomicBool::new(true)).is_err());
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("digest").exists());
+        std::fs::write(&dest, b"existing").unwrap();
+        assert!(
+            key.publish(&staged, &dest, &AtomicBool::new(false))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(dest).unwrap(), b"existing");
+    }
+    #[test]
+    fn checksum_stops_between_chunks() {
+        let cancel = AtomicBool::new(false);
+        let mut reads = 0;
+        struct Source<'a>(&'a AtomicBool, &'a mut usize);
+        impl Read for Source<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                *self.1 += 1;
+                assert_eq!(*self.1, 1);
+                self.0.store(true, Ordering::Release);
+                Ok(buf.len())
+            }
+        }
+        assert!(
+            transfer(Source(&cancel, &mut reads), io::sink(), &cancel)
+                .unwrap_err()
+                .contains("cancelled")
+        );
+        assert_eq!(reads, 1);
+    }
     #[test]
     fn queued_variation_preserves_selected_still() {
         let mut queue = Batch::default();
@@ -379,8 +790,8 @@ mod tests {
         queue.format = Format::Png16;
         let tmp = tempfile::tempdir().unwrap();
         queue.enqueue(&sample(), tmp.path(), 2).unwrap();
-        let job = prepare(queue.state.queue.lock().unwrap().front().unwrap()).unwrap();
-        assert_eq!(restore(&job.path).unwrap().1.frame, Some(2));
+        let job = queue.state.queue.lock().unwrap().front().unwrap().clone();
+        assert_eq!(restore(&job.path, None).unwrap().1.frame, Some(2));
     }
     #[test]
     fn precision_exports_and_recovery() {
@@ -404,9 +815,14 @@ mod tests {
         assert_eq!(queue.state.status.lock().unwrap().completed, 2);
         for item in tmp.path().read_dir().unwrap() {
             let path = item.unwrap().path();
-            let (_, plan) = restore(&path).unwrap();
+            let (_, plan, identity) = restore(&path, None).unwrap();
             let f = frame_path(&path, plan, 0);
             let hash = digest(&f).unwrap();
+            let job = Job {
+                path: path.clone(),
+                identity,
+                label: plan.label(&s),
+            };
             if plan.format == Format::Png16 {
                 let pixels = image::open(&f).unwrap().into_rgba16();
                 assert_eq!(pixels.dimensions(), (128, 96));
@@ -420,9 +836,21 @@ mod tests {
                     height: 120,
                     ..sample()
                 };
-                assert!(existing(&f, &other, Format::Exr).is_err());
+                assert!(
+                    existing(
+                        &f,
+                        &other,
+                        Format::Exr,
+                        FrameKey {
+                            job: identity,
+                            frame: 1
+                        },
+                        &queue.state.cancel
+                    )
+                    .is_err()
+                );
             }
-            process(&path, &queue.state, Settings::default()).unwrap();
+            process(&job, &queue.state, Settings::default(), &mut None).unwrap();
             assert_eq!(digest(&f).unwrap(), hash);
             File::options()
                 .write(true)
@@ -430,7 +858,33 @@ mod tests {
                 .unwrap()
                 .set_len(64)
                 .unwrap();
-            assert!(process(&path, &queue.state, Settings::default()).is_err());
+            assert!(process(&job, &queue.state, Settings::default(), &mut None).is_err());
+            process(
+                &job,
+                &queue.state,
+                Settings {
+                    repair: true,
+                    ..Default::default()
+                },
+                &mut None,
+            )
+            .unwrap();
+            assert_eq!(digest(&f).unwrap(), hash);
+            let preserved = path
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with("damaged-"))
+                .unwrap();
+            assert_eq!(
+                preserved
+                    .path()
+                    .join(f.file_name().unwrap())
+                    .metadata()
+                    .unwrap()
+                    .len(),
+                64
+            );
         }
     }
 
@@ -451,6 +905,7 @@ mod tests {
         };
         for alpha in [false, true] {
             let mut s = sample();
+            s.repeats = 2;
             s.width = 640;
             s.height = 360;
             if alpha {
@@ -458,19 +913,27 @@ mod tests {
             }
             let mut queue = Batch::default();
             queue.enqueue(&s, tmp.path(), 0).unwrap();
-            let first = prepare(queue.state.queue.lock().unwrap().front().unwrap()).unwrap();
-            let (_, plan) = restore(&first.path).unwrap();
+            let first = queue.state.queue.lock().unwrap().front().unwrap().clone();
+            let (_, plan, identity) = restore(&first.path, None).unwrap();
             let f = frame_path(&first.path, plan, 0);
+            let staged = f.with_extension("stage");
             export::still(
-                &f,
+                &staged,
                 &s,
                 &mut Renderer::new().unwrap(),
                 0,
                 &queue.state.cancel,
             )
             .unwrap();
+            FrameKey {
+                job: identity,
+                frame: 0,
+            }
+            .publish(&staged, &f, &queue.state.cancel)
+            .unwrap();
             let timestamp = f.metadata().unwrap().modified().unwrap();
-            process(&first.path, &queue.state, settings).unwrap();
+            process(&first, &queue.state, settings, &mut None).unwrap();
+            assert!(!frame_path(&first.path, plan, s.count()).exists());
             assert_eq!(f.metadata().unwrap().modified().unwrap(), timestamp);
             let mut cmd = std::process::Command::new("ffprobe");
             #[cfg(windows)]
@@ -487,7 +950,7 @@ mod tests {
             let streams = info["streams"].as_array().unwrap();
             assert_eq!(streams.len(), 1);
             let video = &streams[0];
-            assert_eq!(video["nb_frames"], "3");
+            assert_eq!(video["nb_frames"], "6");
             assert_eq!(video["avg_frame_rate"], "3/1");
             assert_eq!(video["codec_name"], if alpha { "prores" } else { "h264" });
             for format in [Format::Png16, Format::Exr] {

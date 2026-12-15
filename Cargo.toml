@@ -1,6 +1,6 @@
 [package]
 name = "codethread"
-version = "0.6.1"
+version = "0.7.0"
 license = "MIT"
 repository = "https://github.com/cantwalkwontrun/CodeThread"
 edition = "2024"
@@ -10,6 +10,13 @@ name = "CodeThread"
 path = "src/main.rs"
 
 [dependencies]
+harfrust="0.15"
+unicode-bidi="0.3"
+unicode-normalization="0.1"
+unicode-segmentation="1"
+tiny-skia="0.12"
+epaint_default_fonts="0.38"
+skrifa="0.49"
 half="2"
 arboard={version="3.7",default-features=false}
 wgpu = { version = "30.0.2", default-features = false, features = ["std","wgsl","vulkan","dx12"] }
@@ -58,3 +65,6 @@ tray-icon = { version = "0.28.0", default-features = false }
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
 resvg = { version = "0.50.0", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc="0.2"

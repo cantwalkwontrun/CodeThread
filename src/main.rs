@@ -12,6 +12,7 @@ mod locks;
 mod visual;
 use background::{Background, Fit, Picture};
 mod export;
+mod finish;
 mod gpu;
 mod ides;
 mod mapping;
@@ -27,7 +28,7 @@ use std::path::{Path, PathBuf};
 const USAGE: &str = concat!(
     "CodeThread ",
     env!("CARGO_PKG_VERSION"),
-    "   •   Obsidian Weave\nRun without options for the editor.\n--scene FILE.json   --input PATH_OR_ZIP   --repo HTTPS_URL   --private   --trace JSON\n--open PATH   --project-file PATH (open parent folder in editor)   --editor-stdin FILENAME (source on stdin)\n--mode obsidian|architectural|execution|evolution   --manual-detail   --text STRING\n--list-palettes   --palette NAME\n--width N   --height N   --seconds N   --fps N   --seed N\n--filaments N   --sections N   --samples N   --cycles N   --crf N\n--save FILE.json   --png FILE.png   --png16 FILE.png   --exr FILE.exr   --family NAME   --pilot 0..1   --react 0..1   --ramp -0.95..0.95   --frame N   --mp4 FILE.mp4\n--background vignette|solid|#RRGGBB|transparent   --picture IMAGE   --fit cover|contain|stretch   --opacity 0..1\n--fps 1..1000 or 60000/1001   --speed 0.125..32   --auto-motion 0..4   --auto-cycles 1..16   --reverse\n--camera YAW,TILT,ZOOM   --camera-sweep DEGREES   --camera-tilt DEGREES   --camera-push 0..0.8   --camera-cycles N   --camera-turns N   --repeat 1..100\n--twist N   --drift N   --rotation XW,YZ,ZW   --spin N   --orbits XW,YZ,ZW   --swings XW,YZ,ZW   --straight 0..1   --square 0..1   --profile-square 0..1\n--fixed-weave   --branch NAME   --range TO|FROM..TO   --ignore   --refresh CODE --open PATH\n--sequence NEW_FOLDER   --mov ALPHA.mov   --preflight   --check-loop\nExisting output files are protected."
+    "   •   Obsidian Weave\nRun without options for the editor.\n--scene FILE.json   --input PATH_OR_ZIP   --repo HTTPS_URL   --private   --trace JSON\n--open PATH   --project-file PATH (open parent folder in editor)   --editor-stdin FILENAME (source on stdin)\n--mode obsidian|architectural|execution|evolution   --manual-detail   --text STRING\n--list-palettes   --palette NAME\n--width N   --height N   --seconds N   --fps N   --seed N\n--filaments N   --sections N   --samples N   --cycles N   --crf N\n--save FILE.json   --png FILE.png   --png16 FILE.png   --exr FILE.exr   --family NAME   --pilot 0..1   --react 0..1   --ramp -0.95..0.95   --frame N   --mp4 FILE.mp4\n--background vignette|solid|#RRGGBB|transparent   --picture IMAGE   --fit cover|contain|stretch   --opacity 0..1\n--fps 1..1000 or 60000/1001   --speed 0.125..32   --auto-motion 0..4   --auto-cycles 1..16   --reverse\n--camera YAW,TILT,ZOOM   --camera-sweep DEGREES   --camera-tilt DEGREES   --camera-push 0..0.8   --camera-cycles N   --camera-turns N   --repeat 1..100\n--twist N   --drift N   --rotation XW,YZ,ZW   --spin N   --orbits XW,YZ,ZW   --swings XW,YZ,ZW   --straight 0..1   --square 0..1   --profile-square 0..1\n--fixed-weave   --branch NAME   --range TO|FROM..TO   --ignore   --include-vendor   --refresh CODE --open PATH\n--sequence NEW_FOLDER   --mov ALPHA.mov   --preflight   --check-loop\nExisting output files are protected."
 );
 fn main() {
     let first = std::env::args_os().nth(1);
@@ -79,7 +80,9 @@ fn data_path(name: &str) -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("CodeThread").join(name))
 }
 fn cli() -> Result<(), String> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    run_cli(std::env::args().skip(1).collect())
+}
+fn run_cli(args: Vec<String>) -> Result<(), String> {
     if args.first().is_some_and(|arg| arg == "--refresh") {
         let [_, token, flag, path] = args.as_slice() else {
             return Err("Use --refresh CODE --open PATH or --editor-stdin NAME.".into());
@@ -101,7 +104,7 @@ fn cli() -> Result<(), String> {
             },
         );
     }
-    let mut s = Scene::default();
+    let mut scene_path = None;
     let mut frame = 0;
     let mut still = None;
     let mut png16 = None;
@@ -139,8 +142,14 @@ fn cli() -> Result<(), String> {
                 }
                 return Ok(());
             }
+            "--scene" => {
+                if scene_path.replace(Path::new(value()?)).is_some() {
+                    return Err("Specify only one base scene.".into());
+                }
+            }
             "--private" => auth = true,
             "--ignore" => opt.ignore = true,
+            "--include-vendor" => opt.include_vendor = true,
             "--branch" => opt.branch = value()?.clone(),
             "--range" => opt.range = value()?.clone(),
             "--manual-detail" => manual = true,
@@ -151,6 +160,11 @@ fn cli() -> Result<(), String> {
             _ => actions.push(Action::Set(arg, value()?)),
         }
     }
+    // Establish the base before applying every override, regardless of argument order.
+    let mut s = scene_path
+        .map(export::load)
+        .transpose()?
+        .unwrap_or_default();
     for action in actions {
         let (arg, v) = match action {
             Action::Fixed => {
@@ -165,13 +179,13 @@ fn cli() -> Result<(), String> {
         };
         let num = || v.parse::<u32>().map_err(|_| format!("Bad number {v}"));
         match arg.as_str() {
-            "--scene" => s = export::load(Path::new(v))?,
             "--input" if !v.starts_with("https://") => live::apply(
                 &mut s,
                 activity::scan_options(Path::new(v), &opt, || false)?,
             ),
             "--input" | "--repo" => live::apply(&mut s, project::remote(v, auth, &opt, || false)?),
             "--trace" => {
+                s.finish.labels.clear();
                 s.workflow = project::trace(Path::new(v), || false)?;
                 s.mode = mapping::Mode::Execution;
             }
@@ -184,7 +198,10 @@ fn cli() -> Result<(), String> {
                     _ => return Err("Unknown mode".into()),
                 })
             }
-            "--text" => s.workflow = activity::from_text(v)?,
+            "--text" => {
+                s.finish.labels.clear();
+                s.workflow = activity::from_text(v)?;
+            }
             "--palette" => {
                 s.palette = palettes::library()
                     .iter()
@@ -276,6 +293,9 @@ fn cli() -> Result<(), String> {
             "--ramp" => s.animation.ramp = v.parse().map_err(|_| "Invalid speed ramp")?,
             "--png" => still = Some(PathBuf::from(v)),
             "--mov" | "--mp4" => {
+                if movie.is_some() {
+                    return Err("Specify one movie output per render.".into());
+                }
                 mov = arg == "--mov";
                 movie = Some(PathBuf::from(v));
             }
@@ -397,6 +417,32 @@ fn cli() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn base_scene_precedes_overrides_in_any_order() {
+        let root = tempfile::tempdir().unwrap();
+        for reverse in [false, true] {
+            let target = root.path().join(format!("{reverse}.json"));
+            let mut args = vec!["--filaments", "107", "--scene", "Obsidian.json"];
+            if reverse {
+                args.rotate_left(2);
+            }
+            args.extend(["--save", target.to_str().unwrap()]);
+            run_cli(args.into_iter().map(String::from).collect()).unwrap();
+            let saved = export::load(&target).unwrap();
+            assert_eq!(saved.filaments, 107);
+            assert!(!saved.auto_detail);
+        }
+        for args in [
+            ["--scene", "a", "--scene", "b"],
+            ["--mp4", "a", "--mov", "b"],
+        ] {
+            assert!(
+                run_cli(args.into_iter().map(String::from).collect())
+                    .unwrap_err()
+                    .contains("one")
+            );
+        }
+    }
     #[test]
     fn reference_defaults() {
         let s = Scene::default();

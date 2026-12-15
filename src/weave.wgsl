@@ -113,7 +113,7 @@ fn weave(@builtin(global_invocation_id) gid:vec3u){
         let tangent=curve(u+0.002,a,b).xy-curve(u-0.002,a,b).xy;
         let normal=vec2f(-tangent.y,tangent.x)/max(length(tangent),0.00001);
         let width=select(0.75,0.27,p.lens.z<=2. || p.lens.z==5.);
-        v=curve(u,a,b)+width*vec4f(offset.x*normal,offset.y,0.56*r*sin(angle+u*2.+a*2.));
+        v=curve(u,a,b)+k.center+width*vec4f(offset.x*normal,offset.y,0.56*r*sin(angle+u*2.+a*2.));
     }
     // True orthogonal plane rotations, followed by two central projections.
     let xw=rot(v.xw,p.angles.x);v.x=xw.x;v.w=xw.y;

@@ -23,6 +23,9 @@ pub const LANES: [&str; 4] = ["Stream 1", "Stream 2", "Stream 3", "Stream 4"];
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Workflow {
+    // Bits 0..12 are hand-edited stage weights, 12..16 are stream weights.
+    #[serde(skip_serializing_if = "is_unedited")]
+    pub edited_weights: u16,
     pub stream_labels: Box<[String; 4]>,
     pub stage_labels: Box<[String; 12]>,
     pub profile: Arc<Profile>,
@@ -34,9 +37,13 @@ pub struct Workflow {
     pub skipped: u64,
     pub repeats: u64,
 }
+fn is_unedited(bits: &u16) -> bool {
+    *bits == 0
+}
 impl Default for Workflow {
     fn default() -> Self {
         Self {
+            edited_weights: 0,
             stream_labels: Default::default(),
             stage_labels: Default::default(),
             profile: Arc::default(),
@@ -73,6 +80,38 @@ struct Plan {
     times: [f32; 4],
 }
 impl Workflow {
+    pub fn remember_weights(&mut self, old: &Self) {
+        self.remember_defaults(&old.weights, &old.lanes);
+    }
+    pub(crate) fn remember_defaults(&mut self, weights: &[f32; 12], lanes: &[f32; 4]) {
+        for (i, (a, b)) in self
+            .weights
+            .iter()
+            .chain(&self.lanes)
+            .zip(weights.iter().chain(lanes))
+            .enumerate()
+        {
+            if a != b {
+                self.edited_weights |= 1 << i;
+            }
+        }
+    }
+    pub fn copy_edits(&mut self, old: &Self) {
+        self.stream_labels.clone_from(&old.stream_labels);
+        self.stage_labels.clone_from(&old.stage_labels);
+        self.edited_weights = old.edited_weights;
+        for (i, (a, b)) in self
+            .weights
+            .iter_mut()
+            .chain(&mut self.lanes)
+            .zip(old.weights.iter().chain(&old.lanes))
+            .enumerate()
+        {
+            if self.edited_weights & (1 << i) != 0 {
+                *a = *b;
+            }
+        }
+    }
     pub fn title(&self) -> &str {
         if !self.profile.local.source_title.is_empty() {
             &self.profile.local.source_title
@@ -379,6 +418,20 @@ pub fn from_buffer(text: &str, filename: &str) -> Result<Workflow, String> {
         ""
     };
     a.index.add(filename, source, text.len() as u64);
+    if let Some(line) = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|n| n.strip_prefix("selection-line-"))
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        for name in &mut a.index.profile.local.symbols {
+            if let Some((sym, n)) = name.rsplit_once(" · line ")
+                && let Ok(n) = n.parse::<u32>()
+            {
+                *name = format!("{sym} · line {}", line.saturating_sub(1).saturating_add(n));
+            }
+        }
+    }
     a.wf.files = 1;
     a.feed(text);
     a.finish("Pasted text".into())
@@ -456,12 +509,38 @@ fn accept(a: &mut Analyzer, path: &str, file: impl std::io::Read, cancel: &impl 
     }
 }
 // Project discovery is deliberately narrower than an explicit text or IDE buffer.
-fn code_path(path: &Path) -> bool {
+fn vendor_folder(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    ["vendor", "third_party", "third-party"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+fn skip_reason(key: &str, opt: &project::Options, rules: &Rules, dir: bool) -> &'static str {
+    let path = Path::new(key);
+    if path.iter().any(|n| omit(&n.to_string_lossy())) {
+        "Excluded by built-in project rules"
+    } else if !opt.include_vendor && path.iter().any(vendor_folder) {
+        "Vendored source · enable Include vendored source"
+    } else if excluded_as(path, rules, dir) {
+        "Excluded by .gitignore"
+    } else {
+        "Outside source scope · build, generated or non-code item"
+    }
+}
+fn code_path(path: &Path, vendor: bool) -> bool {
     let name = path
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
+    if !vendor && path.iter().any(vendor_folder) {
+        return false;
+    }
+    if path.parent().is_some_and(|d| d.iter().any(|c| c == "bin"))
+        && !(name.ends_with(".rs") && path.ancestors().any(|d| d.ends_with("src/bin")))
+    {
+        return false;
+    }
     if name.contains(".min.")
         || name.contains(".generated.")
         || name.contains(".bundle.")
@@ -472,14 +551,7 @@ fn code_path(path: &Path) -> bool {
             parent.iter().any(|part| {
                 matches!(
                     part.to_string_lossy().to_ascii_lowercase().as_str(),
-                    "generated"
-                        | "third_party"
-                        | "third-party"
-                        | "node_modules"
-                        | "vendor"
-                        | ".github"
-                        | "docs"
-                        | "documentation"
+                    "generated" | "node_modules" | ".github" | "docs" | "documentation"
                 )
             })
         })
@@ -578,10 +650,8 @@ fn omit(name: &str) -> bool {
             | ".idea"
             | ".vscode"
             | ".vs"
-            | "bin"
             | "obj"
             | ".gradle"
-            | "vendor"
             | "out"
             | ".next"
             | "coverage"
@@ -645,10 +715,14 @@ fn record(a: &mut Analyzer, name: &str, file: impl std::io::Read, cancel: &impl 
         details.included.push(name.into())
     }
 }
-pub fn archive(path: &Path, respect: bool, cancel: &impl Fn() -> bool) -> Result<Workflow, String> {
+pub fn archive(
+    path: &Path,
+    opt: &project::Options,
+    cancel: &impl Fn() -> bool,
+) -> Result<Workflow, String> {
     archives(
         &[(path.to_owned(), path.display().to_string())],
-        respect,
+        opt,
         cancel,
         path.file_name()
             .unwrap_or_default()
@@ -659,7 +733,7 @@ pub fn archive(path: &Path, respect: bool, cancel: &impl Fn() -> bool) -> Result
 
 pub(crate) fn archives(
     inputs: &[(std::path::PathBuf, String)],
-    respect: bool,
+    opt: &project::Options,
     cancel: &impl Fn() -> bool,
     title: String,
 ) -> Result<Workflow, String> {
@@ -699,18 +773,20 @@ pub(crate) fn archives(
             let key = path.to_string_lossy().replace('\\', "/");
             if file.size() > 128 * 1024 * 1024 {
                 a.wf.skipped += 1;
+                let name = format!("{prefix}{key}");
                 a.index
                     .profile
                     .local
-                    .excluded
-                    .push(format!("{prefix}{key}"));
+                    .skip_reasons
+                    .insert(name.clone(), "Archive member exceeds 128 MiB");
+                a.index.profile.local.excluded.push(name);
                 continue;
             }
             total += file.size();
             if total > 1024 * 1024 * 1024 {
                 return Err("ZIP exceeds 1 GiB uncompressed.".into());
             }
-            if respect && path.ends_with(".gitignore") {
+            if opt.ignore && path.ends_with(".gitignore") {
                 ignore_files.push((path.components().count(), path, i));
             }
             files.push((key, i));
@@ -736,12 +812,15 @@ pub(crate) fn archives(
             if cancel() {
                 return Err("Import cancelled".into());
             }
-            if !code_path(Path::new(&key)) || excluded(Path::new(&key), &rules) {
+            if !code_path(Path::new(&key), opt.include_vendor) || excluded(Path::new(&key), &rules)
+            {
+                let name = format!("{prefix}{key}");
                 a.index
                     .profile
                     .local
-                    .excluded
-                    .push(format!("{prefix}{key}"));
+                    .skip_reasons
+                    .insert(name.clone(), skip_reason(&key, opt, &rules, false));
+                a.index.profile.local.excluded.push(name);
                 continue;
             }
             let file = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -764,7 +843,7 @@ pub fn scan_with_cancel(root: &Path, cancel: impl Fn() -> bool) -> Result<Workfl
 fn collect_files(
     base: &Path,
     prefix: &str,
-    ignore: bool,
+    opt: &project::Options,
     cancel: &impl Fn() -> bool,
     a: &mut Analyzer,
 ) -> Result<Vec<(String, std::path::PathBuf)>, String> {
@@ -791,7 +870,10 @@ fn collect_files(
         if e.depth() != 0
             && (omit(&e.file_name().to_string_lossy())
                 || e.file_type().is_symlink()
-                || (e.file_type().is_dir() && excluded_as(path, &rules, true)))
+                || (e.file_type().is_dir()
+                    && ((!opt.include_vendor && vendor_folder(e.file_name()))
+                        || (e.file_name() == "bin" && !path.ends_with("src/bin"))
+                        || excluded_as(path, &rules, true))))
         {
             let suffix = if e.file_type().is_dir() {
                 it.skip_current_dir();
@@ -799,17 +881,22 @@ fn collect_files(
             } else {
                 ""
             };
-            a.index
-                .profile
-                .local
-                .excluded
-                .push(format!("{prefix}{key}{suffix}"));
+            let name = format!("{prefix}{key}{suffix}");
+            a.index.profile.local.skip_reasons.insert(
+                name.clone(),
+                if e.file_type().is_symlink() {
+                    "Symbolic link"
+                } else {
+                    skip_reason(&key, opt, &rules, e.file_type().is_dir())
+                },
+            );
+            a.index.profile.local.excluded.push(name);
             continue;
         }
         if !e.file_type().is_file() {
             continue;
         }
-        if ignore && e.file_name() == ".gitignore" {
+        if opt.ignore && e.file_name() == ".gitignore" {
             let content = std::fs::read_to_string(e.path()).map_err(|e| e.to_string())?;
             rule(&mut rules, path, &content)?;
         }
@@ -823,7 +910,15 @@ fn collect_files(
             return Err("Import cancelled".into());
         }
         let name = format!("{prefix}{key}");
-        if folder && (!code_path(Path::new(&key)) || excluded(Path::new(&key), &rules)) {
+        if folder
+            && (!code_path(Path::new(&key), opt.include_vendor)
+                || excluded(Path::new(&key), &rules))
+        {
+            a.index
+                .profile
+                .local
+                .skip_reasons
+                .insert(name.clone(), skip_reason(&key, opt, &rules, false));
             a.index.profile.local.excluded.push(name);
             continue;
         }
@@ -832,12 +927,23 @@ fn collect_files(
     }
     Ok(included)
 }
-pub(crate) fn folder_stamp(base: &Path, cancel: &impl Fn() -> bool) -> Result<u64, String> {
+struct FolderSnapshot {
+    analyzer: Analyzer,
+    root: std::path::PathBuf,
+    files: Vec<(String, std::path::PathBuf)>,
+    mark: u64,
+}
+fn folder_snapshot(base: &Path, cancel: &impl Fn() -> bool) -> Result<FolderSnapshot, String> {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     let mut a = Analyzer::new();
     let base = base.canonicalize().map_err(|e| e.to_string())?;
-    for (name, path) in collect_files(&base, "", true, cancel, &mut a)? {
+    let opt = project::Options {
+        ignore: true,
+        ..Default::default()
+    };
+    let files = collect_files(&base, "", &opt, cancel, &mut a)?;
+    for (name, path) in &files {
         if cancel() {
             return Err("Cancelled".into());
         }
@@ -847,11 +953,86 @@ pub(crate) fn folder_stamp(base: &Path, cancel: &impl Fn() -> bool) -> Result<u6
         meta.modified().ok().hash(&mut hash);
     }
     a.wf.skipped.hash(&mut hash);
+    let local = &a.index.profile.local;
+    for name in &local.excluded {
+        name.hash(&mut hash);
+        local.skip_reasons.get(name).hash(&mut hash);
+    }
     project::watched_revision(&base, cancel).hash(&mut hash);
     if cancel() {
         return Err("Cancelled".into());
     }
-    Ok(hash.finish())
+    Ok(FolderSnapshot {
+        analyzer: a,
+        root: base,
+        files,
+        mark: hash.finish(),
+    })
+}
+#[cfg(test)]
+pub(crate) fn folder_stamp(base: &Path, cancel: &impl Fn() -> bool) -> Result<u64, String> {
+    Ok(folder_snapshot(base, cancel)?.mark)
+}
+pub(crate) fn changed_folder(
+    base: &Path,
+    old: Option<u64>,
+    cancel: &impl Fn() -> bool,
+) -> Result<Option<(u64, Workflow)>, String> {
+    let FolderSnapshot {
+        mut analyzer,
+        root,
+        files,
+        mark,
+    } = folder_snapshot(base, cancel)?;
+    if old == Some(mark) {
+        return Ok(None);
+    }
+    analyzer
+        .index
+        .profile
+        .local
+        .roots
+        .push(root.display().to_string());
+    read_files(&mut analyzer, files, cancel)?;
+    let mut w = analyzer.finish(
+        root.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    )?;
+    project::histories(
+        &[root],
+        &mut w,
+        &project::Options {
+            ignore: true,
+            ..Default::default()
+        },
+        cancel,
+    )?;
+    Ok(Some((mark, w)))
+}
+fn read_files(
+    a: &mut Analyzer,
+    files: Vec<(String, std::path::PathBuf)>,
+    cancel: &impl Fn() -> bool,
+) -> Result<(), String> {
+    for (name, file) in files {
+        if cancel() {
+            return Err("Import cancelled".into());
+        }
+        if let Ok(f) = std::fs::File::open(file) {
+            record(a, &name, f, cancel);
+        } else {
+            a.wf.skipped += 1;
+            a.index
+                .profile
+                .local
+                .skip_reasons
+                .insert(name.clone(), "File unreadable");
+            a.index.profile.local.excluded.push(name);
+        }
+    }
+    Ok(())
 }
 pub fn scan_options(
     root: &Path,
@@ -865,7 +1046,7 @@ pub fn scan_options(
                 "A ZIP has no Git history. Clear the comparison or choose a repository.".into(),
             );
         }
-        return archive(&root, opt.ignore, &cancel);
+        return archive(&root, opt, &cancel);
     }
     if !opt.branch.trim().is_empty() || !opt.range.trim().is_empty() {
         if !root.is_dir() {
@@ -875,24 +1056,26 @@ pub fn scan_options(
     }
     let roots = project::roots(&root)?;
     let mut a = Analyzer::new();
+    // Workspace folders in a shared checkout can reference each other.
+    // Separate checkouts must not supply candidates for each other's calls.
+    let mut checkouts = std::collections::HashMap::new();
+    a.index.isolate_repositories = roots.len() > 1;
     for (index, base) in roots.iter().enumerate() {
         let prefix = prefix(index, roots.len());
+        if a.index.isolate_repositories {
+            let checkout = base.ancestors().find(|d| d.join(".git").exists());
+            let group = *checkouts.entry(checkout).or_insert(index);
+            a.index
+                .repository_groups
+                .insert(prefix.trim_end_matches('/').into(), group);
+        }
         a.index
             .profile
             .local
             .roots
             .push(format!("{prefix}{}", base.display()));
-        for (name, file) in collect_files(base, &prefix, opt.ignore, &cancel, &mut a)? {
-            if cancel() {
-                return Err("Import cancelled".into());
-            }
-            if let Ok(f) = std::fs::File::open(file) {
-                record(&mut a, &name, f, &cancel)
-            } else {
-                a.wf.skipped += 1;
-                a.index.profile.local.excluded.push(name);
-            }
-        }
+        let files = collect_files(base, &prefix, opt, &cancel, &mut a)?;
+        read_files(&mut a, files, &cancel)?;
     }
     if cancel() {
         return Err("Import cancelled".into());
@@ -909,6 +1092,42 @@ pub fn scan_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_and_zip_keep_rust_tools() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("tree");
+        let archive = dir.path().join("code.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        for name in ["src/bin/tool.rs", "vendor/lib.rs", "bin/debug/junk.rs"] {
+            let file = folder.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"fn main() {}").unwrap();
+            z.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"fn main() {}").unwrap();
+        }
+        z.finish().unwrap();
+        for include_vendor in [false, true] {
+            let options = project::Options {
+                include_vendor,
+                ..Default::default()
+            };
+            for path in [&archive, &folder] {
+                let w = scan_options(path, &options, || false).unwrap();
+                assert_eq!(w.files, if include_vendor { 2 } else { 1 });
+            }
+        }
+    }
+    #[test]
+    fn source_context_and_selection_lines() {
+        assert!(code_path(Path::new("repo/src/bin/debug/main.rs"), false));
+        assert!(!code_path(Path::new("bin/debug/main.cs"), true));
+        assert!(!code_path(Path::new("vendor/lib.go"), false));
+        assert!(code_path(Path::new("vendor/lib.go"), true));
+        let w = from_buffer("// é\nfn main(){}", "selection-line-150.rs").unwrap();
+        assert_eq!(w.profile.local.symbols, ["main · line 151"]);
+    }
     #[test]
     fn routes_by_group_without_serializing_project_names() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1003,5 +1222,61 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(malformed).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+}
+
+#[test]
+fn workspace_calls_respect_checkout_boundaries() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::create_dir(root.join("a")).unwrap();
+    fs::create_dir(root.join("b")).unwrap();
+    fs::write(root.join("a/main.rs"), "fn main(){run()}").unwrap();
+    fs::write(root.join("b/lib.rs"), "fn run(){}").unwrap();
+    let ws = root.join("test.code-workspace");
+    fs::write(&ws, r#"{"folders":[{"path":"a"},{"path":"b"}]}"#).unwrap();
+    assert_eq!(scan(&ws).unwrap().profile.links.len(), 1);
+    fs::create_dir(root.join("b/.git")).unwrap();
+    assert!(scan(&ws).unwrap().profile.links.is_empty());
+}
+
+#[test]
+fn exclusions_distinguish_builtin_and_ignore_rules() {
+    use std::{fs, io::Write};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("tree");
+    fs::create_dir_all(dir.join("target")).unwrap();
+    let archive = temp.path().join("test.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    for (name, text) in [
+        ("target/lib.rs", "fn lib(){}"),
+        ("skip.rs", "fn skip(){}"),
+        ("main.rs", "fn main(){}"),
+        (".gitignore", "skip.rs\n"),
+    ] {
+        fs::write(dir.join(name), text).unwrap();
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    for ignore in [false, true] {
+        let opt = project::Options {
+            ignore,
+            ..Default::default()
+        };
+        for path in [&dir, &archive] {
+            let w = scan_options(path, &opt, || false).unwrap();
+            let reasons = &w.profile.local.skip_reasons;
+            assert!(reasons.iter().any(
+                |(k, v)| k.starts_with("target/") && *v == "Excluded by built-in project rules"
+            ));
+            assert_eq!(
+                reasons.get("skip.rs").copied(),
+                ignore.then_some("Excluded by .gitignore")
+            );
+        }
     }
 }

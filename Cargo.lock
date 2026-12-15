@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "codethread"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "arboard",
  "base64",
@@ -641,11 +641,14 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "encoding_rs_io",
+ "epaint_default_fonts",
  "getrandom",
  "half",
+ "harfrust",
  "ignore",
  "image",
  "json5",
+ "libc",
  "petgraph",
  "png",
  "pollster 0.4.0",
@@ -654,7 +657,9 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "skrifa",
  "tempfile",
+ "tiny-skia",
  "tray-icon",
  "tree-sitter",
  "tree-sitter-c",
@@ -667,6 +672,9 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "unicode-bidi",
+ "unicode-normalization",
+ "unicode-segmentation",
  "walkdir",
  "wgpu",
  "windows-sys 0.61.2",
@@ -3466,6 +3474,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tokio"
 version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3728,6 +3742,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+
+[[package]]
 name = "unicode-general-category"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3738,6 +3758,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-properties"

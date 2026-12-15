@@ -61,6 +61,7 @@ impl Studio {
     }
     pub(super) fn git_controls(&mut self, ui: &mut Ui) {
         ui.checkbox(&mut self.opt.ignore, "Respect .gitignore files");
+        ui.checkbox(&mut self.opt.include_vendor, "Include vendored source");
         let live = !self.opt.branch.is_empty() || !self.opt.range.is_empty();
         let zip = self.source_tab == 0
             && self.pending.is_some()
@@ -96,28 +97,6 @@ impl Studio {
                 }
             });
         }
-        let included = if local.included.is_empty() {
-            w.files as usize
-        } else {
-            local.included.len()
-        };
-        if let Some(excluded) = p.excluded_entries {
-            ui.label(format!(
-                "{included} included · {excluded} excluded · {} parsed",
-                p.parsed
-            ));
-        } else {
-            ui.label(format!(
-                "{included} included · {} skipped · {} parsed",
-                w.skipped, p.parsed
-            ));
-            if p.recorded == 0 {
-                ui.small("Reimport to count exclusions in this older scene.");
-            }
-        }
-        for (lang, n) in &p.languages {
-            ui.label(format!("{lang}   {n}"));
-        }
         if !p.coverage.is_empty() {
             ui.label("Thread · retained / recorded");
             ScrollArea::vertical()
@@ -134,6 +113,32 @@ impl Studio {
                         ui.label(format!("{label}   {kept} / {total}"));
                     }
                 });
+        }
+        if p.recorded > 0 {
+            if local.trace.is_empty() {
+                ui.small("Reimport the trace to restore event names and thread IDs.");
+            }
+            return;
+        }
+        let included = if local.included.is_empty() {
+            w.files as usize
+        } else {
+            local.included.len()
+        };
+        if let Some(excluded) = p.excluded_entries {
+            ui.label(format!(
+                "{included} included · {excluded} excluded · {} parsed",
+                p.parsed
+            ));
+        } else {
+            ui.label(format!(
+                "{included} included · {} skipped · {} parsed",
+                w.skipped, p.parsed
+            ));
+            ui.small("Reimport to count exclusions in this older scene.");
+        }
+        for (lang, n) in &p.languages {
+            ui.label(format!("{lang}   {n}"));
         }
         if local.included.is_empty() && local.excluded.is_empty() {
             ui.small("Local lists are unavailable. Reimport the source to see file paths and original labels.");
@@ -156,8 +161,14 @@ impl Studio {
                     .id_salt(label)
                     .show_rows(ui, 20., list.len(), |ui, range| {
                         for i in range {
-                            ui.add(Label::new(list[i].as_str()).truncate())
-                                .on_hover_text(list[i]);
+                            let name = list[i];
+                            if let Some(reason) = local.skip_reasons.get(name) {
+                                let detail = format!("{reason} · {name}");
+                                ui.add(Label::new(&detail).truncate()).on_hover_text(detail);
+                            } else {
+                                ui.add(Label::new(name.as_str()).truncate())
+                                    .on_hover_text(name);
+                            }
                         }
                     });
             });
@@ -556,6 +567,25 @@ impl Studio {
         let source = self.render_scene();
         let s = &source;
         title(ui, "EXPORT PREFLIGHT");
+        if self.batch.active() {
+            ui.label("Finish or stop the render queue before starting another export.");
+            if ui.button("Show queue").clicked() {
+                self.page = Page::Queue;
+            }
+            return;
+        }
+        if !self.export_ready() {
+            ui.colored_label(AMBER, "Finish any pending operation, resolve keys and check the frame rate before exporting.");
+            return;
+        }
+        if let Some(frame) = self.displayed_frame(s) {
+            ui.label(format!(
+                "Displayed frame {frame} · {} × {}",
+                s.width, s.height
+            ));
+        }
+        self.sharing(ui, s);
+        self.proof_ui(ui, s);
         ui.label(export::estimate(s));
         ui.small("Excludes encoder and driver memory. Test large settings first. PNG sequences bypass video limits.");
         let ready = s.video_ready().is_ok() && self.rate_error.is_none();
@@ -623,12 +653,12 @@ impl Studio {
         if ends {
             let scene = s.preview(640);
             self.start(ui.ctx(), "Comparing ends", 2, move |p, c| {
-                let mut r = Renderer::new()?;
+                let mut r = Renderer::for_adapter(&scene.visual.gpu)?;
                 let mut image = |f| {
                     if c.load(Ordering::Relaxed) {
                         return Err("Cancelled".to_owned());
                     }
-                    let data = r.draw_preview(&scene, f)?;
+                    let data = r.draw_cancellable_preview(&scene, f, c)?;
                     p.fetch_add(1, Ordering::Relaxed);
                     Ok(ColorImage::from_rgba_unmultiplied(
                         [scene.width as usize, scene.height as usize],
@@ -655,7 +685,7 @@ impl Studio {
                     export::encode(
                         &path,
                         &s,
-                        &mut Renderer::new()?,
+                        &mut Renderer::for_adapter(&s.visual.gpu)?,
                         count,
                         |i| {
                             p.store(i, Ordering::Relaxed);
@@ -679,7 +709,7 @@ impl Studio {
                 self.start(
                     ui.ctx(),
                     "Testing encoder",
-                    s.total().min(3),
+                    s.total().min(export::PROBE_FRAMES),
                     move |p, c| {
                         Ok(ResultKind::Check(
                             0,
@@ -700,7 +730,7 @@ impl Studio {
                 self.start(ui.ctx(), "Checking loop", 0, move |_, c| {
                     Ok(ResultKind::Check(
                         1,
-                        export::check_loop(&s, &mut Renderer::new()?, c),
+                        export::check_loop(&s, &mut Renderer::for_adapter(&s.visual.gpu)?, c),
                         Box::new(s),
                     ))
                 });
@@ -717,7 +747,7 @@ impl Studio {
                     export::sequence(
                         &path,
                         &s,
-                        &mut Renderer::new()?,
+                        &mut Renderer::for_adapter(&s.visual.gpu)?,
                         |i| {
                             p.store(i, Ordering::Relaxed);
                             !c.load(Ordering::Relaxed)
@@ -728,5 +758,33 @@ impl Studio {
                 });
             }
         }
+    }
+}
+
+#[test]
+fn trace_details_offer_reimport_only_for_restored_scenes() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let mut w = project::trace_rows(
+        std::path::Path::new("events.json"),
+        &[serde_json::json!({"ts": 1, "pid": 1, "tid": 1, "name": "work"})],
+        || false,
+    )
+    .unwrap();
+    for restored in [false, true] {
+        if restored {
+            std::sync::Arc::make_mut(&mut w.profile).local = Default::default();
+        }
+        let mut h = Harness::builder().build_ui_state(
+            |ui, w: &mut Workflow| Studio::details(ui, w, &mut String::new()),
+            w.clone(),
+        );
+        h.run();
+        h.get_by_label("Thread · retained / recorded");
+        assert_eq!(
+            h.query_by_label("Reimport the trace to restore event names and thread IDs.")
+                .is_some(),
+            restored
+        );
+        assert!(h.query_by_label("Local lists are unavailable. Reimport the source to see file paths and original labels.").is_none());
     }
 }

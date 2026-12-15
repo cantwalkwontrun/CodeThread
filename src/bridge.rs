@@ -5,32 +5,80 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     time::{Duration, Instant},
 };
 const MAX: u64 = 16 * 1024 * 1024;
+#[cfg(unix)]
+use std::os::fd::AsRawFd as InputHandle;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle as InputHandle;
+
+#[cfg(windows)]
+fn ready(input: &impl InputHandle) -> std::io::Result<bool> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(handle: *mut c_void) -> u32;
+        fn PeekNamedPipe(
+            handle: *mut c_void,
+            data: *mut c_void,
+            len: u32,
+            read: *mut u32,
+            available: *mut u32,
+            remaining: *mut u32,
+        ) -> i32;
+    }
+    let h = input.as_raw_handle();
+    let mut available = 0;
+    // The editor owns the only writer. Never enter a blocking read on an empty pipe.
+    unsafe {
+        match GetFileType(h) {
+            1 => return Ok(true), // redirected regular file
+            3 => (),
+            _ => {
+                return Err(std::io::Error::other(
+                    "Expected an editor pipe or redirected file",
+                ));
+            }
+        }
+        if PeekNamedPipe(
+            h,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(true);
+            } // read reports EOF
+            return Err(e);
+        }
+    }
+    Ok(available != 0)
+}
+#[cfg(unix)]
+fn ready(input: &impl InputHandle) -> std::io::Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: input.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    match unsafe { libc::poll(&mut fd, 1, 0) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        n => Ok(n > 0),
+    }
+}
 pub fn read(
-    input: impl Read + Send + 'static,
+    mut input: impl Read + InputHandle,
     stop: &AtomicBool,
     limit: Duration,
 ) -> Result<String, String> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = vec![];
-        let result = input
-            .take(MAX + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())
-            .and_then(|n| {
-                if n as u64 > MAX {
-                    Err("Buffer exceeds 16 MiB".into())
-                } else {
-                    String::from_utf8(bytes).map_err(|e| e.to_string())
-                }
-            });
-        let _ = tx.send(result);
-    });
+    let mut bytes = Vec::new();
+    let mut block = vec![0; 65536];
     let start = Instant::now();
     loop {
         if stop.load(Ordering::Acquire) {
@@ -39,12 +87,19 @@ pub fn read(
         if start.elapsed() >= limit {
             return Err("IDE timed out. Close the input pipe after sending the buffer.".into());
         }
-        match rx.recv_timeout(Duration::from_millis(40)) {
-            Ok(v) => return v,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Reader stopped".into()),
-            _ => {}
+        if !ready(&input).map_err(|e| e.to_string())? {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        match input.read(&mut block) {
+            Ok(0) => break,
+            Ok(n) if bytes.len() + n > MAX as usize => return Err("Buffer exceeds 16 MiB".into()),
+            Ok(n) => bytes.extend_from_slice(&block[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+            Err(e) => return Err(e.to_string()),
         }
     }
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
@@ -170,7 +225,7 @@ fn reader_stops() {
         std::thread::sleep(Duration::from_millis(50));
         cancel.store(true, Ordering::Release);
         assert_eq!(t.join().unwrap().unwrap_err(), "Import cancelled");
-        drop(tx);
+        assert!(tx.write_all(b"reader closed").is_err());
     }
     let (rx, _tx) = std::io::pipe().unwrap();
     assert!(

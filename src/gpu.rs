@@ -33,6 +33,7 @@ impl Output {
     }
 }
 struct RouteKey {
+    values: Vec<[f32; 4]>,
     profile: std::sync::Arc<crate::structure::Profile>,
     filaments: u32,
     fixed: bool,
@@ -84,6 +85,7 @@ struct Bindings {
     lines_bg: BindGroup,
 }
 struct Geometry {
+    vertices: Buffer,
     capacity: u32,
     original: Bindings,
     cinema: Bindings,
@@ -93,7 +95,7 @@ pub(crate) fn vertex_capacity(points: u32) -> u32 {
 }
 struct Prepared {
     layout: Scene,
-    params: [[f32; 4]; 24],
+    params: [[f32; 4]; 26],
     spine: Vec<scene::Sample>,
 }
 pub struct Renderer {
@@ -112,7 +114,41 @@ pub struct Renderer {
     targets: Option<Targets>,
     routes: Option<RouteKey>,
 }
+const ANCHOR_FLOATS: usize = crate::finish::MAX * 2 + 1;
+// Streak taps reach 64 reference pixels in each direction at every budget.
+fn gutter(s: &Scene) -> u32 {
+    if !s.finish.fx.active() || s.finish.fx.levels[3] == 0. {
+        return 256;
+    }
+    let reach = (64. * s.scale_px()).ceil() as u32;
+    reach.next_multiple_of(64).max(256)
+}
+
+// Trade height for width when the horizontal kernel outgrows a square
+// tile. At 32768 px and 192 MiB the largest gutter is 1152 px, leaving
+// a 256 x 128 core in a 2560 x 640 tile (same area as 1280 x 1280).
+pub(crate) fn tile_shape(s: &Scene, bpp: u32) -> (u32, u32) {
+    let limit = s.visual.tile_limit();
+    if s.width <= limit && s.height <= limit {
+        return (s.width, s.height);
+    }
+    let width = limit.max(2 * gutter(s) + 256).min(s.width);
+    let rows = if s.width > 16384 || bpp == 8 {
+        1024
+    } else {
+        2048
+    };
+    let height = (limit * limit / width / 64 * 64).min(limit).min(rows + 512);
+    (width, height.min(s.height))
+}
+
+// Slide edge tiles flush against the canvas. The hardware clamp sampler
+// then sees exactly the same outermost strand pixels as a single pass.
+fn tile_origin(start: u32, extent: u32, tile: u32, pad: u32) -> u32 {
+    start.saturating_sub(pad).min(extent - tile)
+}
 struct Targets {
+    anchors: [f32; ANCHOR_FLOATS],
     output: Output,
     images: Vec<TextureView>,
     out: Texture,
@@ -190,7 +226,7 @@ impl Renderer {
     pub fn new() -> Result<Self, String> {
         Self::for_adapter("")
     }
-    fn for_adapter(name: &str) -> Result<Self, String> {
+    pub(crate) fn for_adapter(name: &str) -> Result<Self, String> {
         let instance = Instance::default();
         let list = || pollster::block_on(instance.enumerate_adapters(Backends::all()));
         ADAPTERS.get_or_init(|| list().iter().map(adapter_name).collect());
@@ -221,8 +257,12 @@ impl Renderer {
         let light = module(include_str!("light.wgsl"));
         let high = pipeline(d, &light, "full", "combine", Output::Hdr.format(), false);
         let png = pipeline(d, &light, "full", "png16", Output::Png16.format(), false);
-        let params = buffer(d, BufferUsages::UNIFORM | BufferUsages::COPY_DST, 24 * 16);
-        let bounds = buffer(d, BufferUsages::STORAGE | BufferUsages::COPY_DST, 4);
+        let params = buffer(d, BufferUsages::UNIFORM | BufferUsages::COPY_DST, 26 * 16);
+        let bounds = buffer(
+            d,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            4,
+        );
         let spine = buffer(
             d,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -301,7 +341,11 @@ impl Renderer {
         self.geometry = None;
         let capacity = vertex_capacity(points);
         let d = &self.device;
-        let vertices = buffer(d, BufferUsages::STORAGE, 32 * u64::from(capacity));
+        let vertices = buffer(
+            d,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            32 * u64::from(capacity),
+        );
         let bind = |shader: &Shading, extended: bool| {
             let Self {
                 params,
@@ -336,6 +380,7 @@ impl Renderer {
             capacity,
             original: bind(&self.original, false),
             cinema: bind(&self.cinema, true),
+            vertices,
         });
         Ok(())
     }
@@ -420,9 +465,10 @@ impl Renderer {
         let read = buffer(
             d,
             BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            (stride * h) as u64,
+            (stride * h) as u64 + (ANCHOR_FLOATS * 4) as u64,
         );
         Targets {
+            anchors: [0.; ANCHOR_FLOATS],
             output,
             images,
             out,
@@ -441,6 +487,7 @@ impl Renderer {
     }
     // Input is validated before downsampling. Only the internal viewport may be
     // narrower than the minimum export size.
+    #[cfg(test)]
     pub fn draw_preview(&mut self, s: &Scene, frame: u32) -> Result<Vec<u8>, String> {
         self.draw_cancellable_preview(s, frame, &AtomicBool::new(false))
     }
@@ -501,10 +548,13 @@ impl Renderer {
         if self.adapter != s.visual.gpu {
             *self = Self::for_adapter(&s.visual.gpu)?;
         }
-        let limit = s.visual.tile_limit();
+        // Sample the animated shutter once at the centre of the exposure.
+        let mid = s.phase(frame);
+        let (centre, centre_events) = crate::animate::evaluate_with_events(s, mid);
         let output = if output == Output::Standard
             && s.visual.family == crate::visual::Family::Obsidian
             && !s.visual.auto_frame
+            && !centre.finish.fx.active()
             && s.visual.grade == 0
             && s.visual.contrast == 1.
             && s.visual.aperture == 0.
@@ -527,9 +577,6 @@ impl Renderer {
             output
         };
         let bpp = output.bytes();
-        // Sample the animated shutter once at the centre of the exposure.
-        let mid = s.phase(frame);
-        let (centre, centre_events) = crate::animate::evaluate_with_events(s, mid);
         let optics = &centre.visual;
         let samples = optics.samples();
         let spatial = optics.spatial_samples();
@@ -549,6 +596,18 @@ impl Renderer {
             };
             prepared.push(value);
         }
+        // Only the final pass composites the post effects. Sample them at
+        // frame centre regardless of the final shutter sample's animation.
+        let params = &mut prepared
+            .last_mut()
+            .expect("at least one shutter sample")
+            .params;
+        let fx = &centre.finish.fx;
+        if fx.active() {
+            params[24].copy_from_slice(&fx.levels[..4]);
+            params[25][..3].copy_from_slice(&fx.levels[4..]);
+            params[25][3] = fx.mix;
+        }
         let composite = if optics.shutter > 0. {
             let middle = prepared.len() / 2;
             if prepared.len() % 2 == 1 {
@@ -563,7 +622,62 @@ impl Renderer {
         if samples == 1 {
             self.dispatch(&prepared[0], passes[0])?;
         }
-        let mut draw = |rect: [u32; 4]| -> Result<Vec<u8>, String> {
+        let (tw, th) = tile_shape(&centre, bpp);
+        let tiled = tw < s.width || th < s.height;
+        let labels = &s.finish.labels;
+        let mut pending = if labels.enabled
+            && !labels.pins.is_empty()
+            && !s.fixed_weave
+            && s.mode != crate::mapping::Mode::Obsidian
+            && labels.source == s.workflow.fingerprint
+            && !s.workflow.profile.modules.is_empty()
+        {
+            self.ensure_targets(tw, th, output);
+            let pass = Pass {
+                phase: mid,
+                lens: [0.; 2],
+                pixel: [0.; 2],
+                weight: 1.,
+                output,
+            };
+            let extra;
+            let sample = if samples == 1 {
+                &prepared[0]
+            } else {
+                let central = if prepared.len() % 2 == 1 {
+                    &prepared[prepared.len() / 2]
+                } else {
+                    extra = Self::prepare(&centre, centre_events.as_deref(), &pass);
+                    &extra
+                };
+                self.dispatch(central, pass)?;
+                central
+            };
+            self.queue_anchors(&sample.layout)?
+        } else {
+            None
+        };
+        let mut diagram = None;
+        let mut write = |mut pixels: Vec<u8>,
+                         y: u32,
+                         diagram: &Option<crate::finish::Diagram>|
+         -> Result<(), String> {
+            check()?;
+            if let Some(d) = diagram {
+                d.blend(
+                    &s.finish.labels,
+                    &mut pixels,
+                    y,
+                    bpp as usize,
+                    output == Output::Hdr,
+                )?;
+            }
+            check()?;
+            out.write_all(&pixels).map_err(|e| e.to_string())
+        };
+        let mut draw = |rect: [u32; 4],
+                        diagram: &mut Option<crate::finish::Diagram>|
+         -> Result<Vec<u8>, String> {
             for i in 0..samples {
                 check()?;
                 let sample = &prepared[(i / spatial) as usize];
@@ -576,6 +690,8 @@ impl Renderer {
                     // Exposure integrates over time. Grade and composite once at the
                     // requested frame, not the last shutter sample.
                     let light = [composite.exposure, composite.bloom];
+                    self.queue
+                        .write_buffer(&self.params, 12, bytemuck::bytes_of(&(mid as f32)));
                     self.queue
                         .write_buffer(&self.params, 3 * 16, bytemuck::cast_slice(&light));
                     self.queue.write_buffer(
@@ -590,37 +706,42 @@ impl Renderer {
                 }
                 let pixels = self.tile(layout, rect, output, i == 0, end, cancel)?;
                 if end {
+                    if let Some(anchors) = pending.take() {
+                        let target = self.targets.as_ref().ok_or("Missing target")?;
+                        *diagram = Self::diagram(s, mid as f32, &anchors, &target.anchors);
+                    }
                     return Ok(pixels);
                 }
             }
             Err("No samples selected".into())
         };
-        if s.width <= limit && s.height <= limit {
-            let pixels = draw([0, 0, s.width, s.height])?;
+        if !tiled {
+            let pixels = draw([0, 0, s.width, s.height], &mut diagram)?;
             check()?;
-            return out.write_all(&pixels).map_err(|e| e.to_string());
+            return write(pixels, 0, &diagram);
         }
-        let rows = (if s.width > 16384 || bpp == 8 {
-            1024
-        } else {
-            2048
-        })
-        .min(limit - 512);
-        let tw = s.width.min(limit);
-        let th = rows + 512;
+        let px = if tw == s.width { 0 } else { gutter(&centre) };
+        let rows = if th == s.height { th } else { th - 512 };
         let mut y = 0;
         while y < s.height {
             check()?;
+            let top = tile_origin(y, s.height, th, 256);
             let h = rows.min(s.height - y);
             let mut strip = vec![0u8; (s.width * h * bpp) as usize];
             let mut x = 0;
             while x < s.width {
                 check()?;
-                let px = if tw == s.width { 0 } else { 256u32 };
-                let w = (tw - 2 * px).min(s.width - x);
-                let tile = draw([x.wrapping_sub(px), y.wrapping_sub(256), tw, th])?;
+
+                let left = tile_origin(x, s.width, tw, px);
+                let right = if left + tw == s.width {
+                    s.width
+                } else {
+                    left + tw - px
+                };
+                let w = right - x;
+                let tile = draw([left, top, tw, th], &mut diagram)?;
                 for row in 0..h {
-                    let start = (((row + 256) * tw + px) * bpp) as usize;
+                    let start = (((row + y - top) * tw + x - left) * bpp) as usize;
                     let dst = ((row * s.width + x) * bpp) as usize;
                     let len = (w * bpp) as usize;
                     strip[dst..dst + len].copy_from_slice(&tile[start..start + len]);
@@ -628,10 +749,60 @@ impl Renderer {
                 x += w;
             }
             check()?;
-            out.write_all(&strip).map_err(|e| e.to_string())?;
+            write(strip, y, &diagram)?;
             y += h;
         }
         Ok(())
+    }
+    // Snapshot the centre projection before jittered samples overwrite
+    // geometry. The first colour readback maps this small tail too.
+    fn queue_anchors(&self, s: &Scene) -> Result<Option<Vec<(usize, u64)>>, String> {
+        let anchors = s.finish.labels.anchors(
+            s,
+            &self.routes.as_ref().ok_or("Missing source routes")?.values,
+        );
+        if anchors.is_empty() {
+            return Ok(None);
+        }
+        if anchors.len() > crate::finish::MAX {
+            return Err("Too many labels".into());
+        }
+        let target = self.targets.as_ref().ok_or("Missing diagram target")?;
+        let read = &target.read;
+        let start = u64::from(target.stride) * u64::from(target.out.height());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let geometry = self.geometry.as_ref().ok_or("Missing projected strands")?;
+        for (i, (_, offset)) in anchors.iter().enumerate() {
+            enc.copy_buffer_to_buffer(&geometry.vertices, *offset, read, start + i as u64 * 8, 8);
+        }
+        if s.visual.auto_frame {
+            enc.copy_buffer_to_buffer(&self.bounds, 0, read, start + anchors.len() as u64 * 8, 4);
+        }
+        self.queue.submit([enc.finish()]);
+        Ok(Some(anchors))
+    }
+    fn diagram(
+        s: &Scene,
+        phase: f32,
+        anchors: &[(usize, u64)],
+        floats: &[f32],
+    ) -> Option<crate::finish::Diagram> {
+        let scale = if s.visual.auto_frame {
+            floats[anchors.len() * 2].max(1.)
+        } else {
+            1.
+        };
+        let points = anchors
+            .iter()
+            .zip(floats.as_chunks::<2>().0.iter())
+            .filter_map(|(&(i, _), v)| {
+                let x = v[0] / scale + s.width as f32 * 0.5;
+                let y = v[1] / scale + s.height as f32 * 0.5;
+                ((0.0..s.width as f32).contains(&x) && (0.0..s.height as f32).contains(&y))
+                    .then_some((i, [x, y]))
+            })
+            .collect::<Vec<_>>();
+        (!points.is_empty()).then(|| crate::finish::Diagram::new(s, points, phase))
     }
     fn prepare(s: &Scene, events: Option<&[crate::activity::Event]>, pass: &Pass) -> Prepared {
         let phase = pass.phase;
@@ -642,7 +813,7 @@ impl Renderer {
         let mut layout = s.layout(phase);
         layout.motion = angles[3];
         let s = &layout;
-        let mut params = [[0f32; 4]; 24];
+        let mut params = [[0f32; 4]; 26];
         let v = &s.visual;
         params[14][2] = pass.output as u8 as f32;
         params[16] = [v.taper, v.contrast, v.grade as f32, v.aperture];
@@ -701,9 +872,11 @@ impl Renderer {
                 || k.fixed != fixed
                 || !std::sync::Arc::ptr_eq(&k.profile, &s.workflow.profile)
         }) {
+            let values = s.strands();
             self.queue
-                .write_buffer(&self.strands, 0, bytemuck::cast_slice(&s.strands()));
+                .write_buffer(&self.strands, 0, bytemuck::cast_slice(&values));
             self.routes = Some(RouteKey {
+                values,
                 profile: s.workflow.profile.clone(),
                 filaments: s.filaments,
                 fixed,
@@ -731,6 +904,16 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
         Ok(())
     }
+    fn ensure_targets(&mut self, w: u32, h: u32, output: Output) {
+        if self
+            .targets
+            .as_ref()
+            .is_none_or(|t| t.out.width() != w || t.out.height() != h || t.output != output)
+        {
+            self.targets = None;
+            self.targets = Some(self.setup(w, h, output));
+        }
+    }
     fn tile(
         &mut self,
         s: &Scene,
@@ -740,14 +923,7 @@ impl Renderer {
         last: bool,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>, String> {
-        if self
-            .targets
-            .as_ref()
-            .is_none_or(|t| t.out.width() != w || t.out.height() != h || t.output != output)
-        {
-            self.targets = None;
-            self.targets = Some(self.setup(w, h, output));
-        }
+        self.ensure_targets(w, h, output);
         let target = self.targets.as_ref().unwrap();
         let tile = [x as i32 as f32, y as i32 as f32, w as f32, h as f32];
         self.queue
@@ -828,11 +1004,15 @@ impl Renderer {
                 .read
                 .get_mapped_range(..)
                 .map_err(|e| e.to_string())?;
-            for row in bytes.chunks_exact(target.stride as usize) {
+            let (pixels, tail) = bytes.split_at((target.stride * h) as usize);
+            let anchors: [f32; ANCHOR_FLOATS] = bytemuck::pod_read_unaligned(tail);
+            for row in pixels.chunks_exact(target.stride as usize) {
                 data.extend_from_slice(&row[..(w * output.bytes()) as usize]);
             }
+            drop(bytes);
+            target.read.unmap();
+            self.targets.as_mut().unwrap().anchors = anchors;
         }
-        target.read.unmap();
         if s.background == crate::Background::Picture
             && let Some(pic) = &s.picture
         {
@@ -1173,3 +1353,7 @@ fn shutter_uses_centre_for_backdrop() {
     assert_eq!(frame[0], 10);
     assert_eq!(frame, r.draw(&s, s.count()).unwrap());
 }
+
+#[cfg(test)]
+#[path = "render_finish_tests.rs"]
+mod render_finish_tests;

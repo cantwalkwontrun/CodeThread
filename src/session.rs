@@ -2,6 +2,9 @@ use super::*;
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
+    // Snapshot this window actually observed. Kept out of both preference files.
+    #[serde(skip)]
+    observed: Option<serde_json::Value>,
     pub locks: crate::locks::Locks,
     pub lock_seconds: bool,
     pub paused: bool,
@@ -15,12 +18,14 @@ pub(super) struct Preferences {
     pub contrast: bool,
     pub reduced: bool,
     large: bool,
+    pub random_start: bool,
     pub restore: bool,
     pub last: Option<PathBuf>,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            observed: None,
             locks: Default::default(),
             lock_seconds: false,
             paused: true,
@@ -34,6 +39,7 @@ impl Default for Preferences {
             contrast: false,
             reduced: false,
             large: false,
+            random_start: true,
             restore: false,
             last: None,
         }
@@ -56,6 +62,11 @@ impl Preferences {
         Self::load_at(&path)
     }
     fn load_at(path: &std::path::Path) -> (Self, Option<String>) {
+        let (mut prefs, note) = Self::read_file(path);
+        prefs.observed = serde_json::to_value(&prefs).ok();
+        (prefs, note)
+    }
+    fn read_file(path: &std::path::Path) -> (Self, Option<String>) {
         let error = match std::fs::read(path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(value) => return (value, None),
@@ -72,7 +83,7 @@ impl Preferences {
             (
                 value,
                 Some(format!(
-                    "Previous preferences recovered. Current file could not be read ({error})."
+                    "Previous preferences recovered. The damaged copy may contain old paths ({error})."
                 )),
             )
         } else {
@@ -84,12 +95,61 @@ impl Preferences {
             )
         }
     }
-    pub(super) fn write(&self) -> Result<(), String> {
+    pub(super) fn write(&mut self) -> Result<(), String> {
         let path = Self::path().ok_or("Preferences directory unavailable")?;
         self.save_at(&path)
             .map_err(|e| format!("Could not save preferences. {e}"))
     }
-    fn save_at(&self, path: &std::path::Path) -> std::io::Result<()> {
+    fn save_at(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("No preferences directory"))?;
+        std::fs::create_dir_all(parent)?;
+        // Lock a stable sibling: the JSON file itself is replaced atomically.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut data = serde_json::to_value(&*self)?;
+        if let Some(base) = &self.observed {
+            let latest = Self::read_file(path).0;
+            let current = serde_json::to_value(&latest)?;
+            for (name, value) in data.as_object_mut().unwrap() {
+                if base.get(name) == Some(value) {
+                    *value = current[name].clone();
+                } else if name == "favourites" || name == "recent" {
+                    // Retain other windows' additions, without resurrecting removals.
+                    let prior = base[name].as_array().unwrap();
+                    let remote = current[name].as_array().unwrap();
+                    let list = value.as_array_mut().unwrap();
+                    list.retain(|item| !prior.contains(item) || remote.contains(item));
+                    for item in remote {
+                        if !prior.contains(item) && !list.contains(item) {
+                            list.push(item.clone());
+                        }
+                    }
+                    if name == "recent" {
+                        list.truncate(10);
+                    }
+                }
+            }
+        }
+        let mut merged: Self = serde_json::from_value(data)?;
+        if !merged.history {
+            merged.recent.clear();
+        }
+        if !merged.restore {
+            merged.last = None;
+        }
+        merged.persist(path)?;
+        merged.observed = Some(serde_json::to_value(&merged)?);
+        *self = merged;
+        Ok(())
+    }
+    fn persist(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
         let parent = path.parent().unwrap();
         std::fs::create_dir_all(parent)?;
@@ -107,12 +167,15 @@ impl Preferences {
             Ok(previous) => {
                 if let Ok(mut backup) = serde_json::from_slice::<Self>(&previous) {
                     // Recovery must respect a later decision to stop storing scene paths.
+                    backup.autosave &= self.autosave;
+                    backup.favourites.retain(|p| self.favourites.contains(p));
+                    backup.recent.retain(|p| self.recent.contains(p));
                     if !self.history {
                         backup.history = false;
                         backup.recent.clear();
                     }
-                    if !self.restore {
-                        backup.restore = false;
+                    if !self.restore || self.last.is_none() {
+                        backup.restore = self.restore;
                         backup.last = None;
                     }
                     replace(
@@ -120,10 +183,18 @@ impl Preferences {
                         &serde_json::to_vec(&backup)?,
                     )?;
                 } else {
+                    // A malformed primary cannot be the next recovery point. Refresh
+                    // the fallback too, so an older opt-in cannot return on a second failure.
+                    replace(&path.with_extension("previous.json"), &data)?;
                     replace(&path.with_extension("invalid.json"), &previous)?;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let backup = path.with_extension("previous.json");
+                if backup.try_exists()? {
+                    replace(&backup, &data)?;
+                }
+            }
             Err(e) => return Err(e),
         }
         replace(path, &data)
@@ -160,6 +231,7 @@ impl Studio {
             0 | 1 => self.opt.clone(),
             4 => project::Options {
                 ignore: self.opt.ignore,
+                include_vendor: self.opt.include_vendor,
                 ..Default::default()
             },
             _ => Default::default(),
@@ -213,6 +285,7 @@ impl Studio {
         ui.menu_button("Options",|ui|{
             let mut change=ui.checkbox(&mut self.prefs.paused,"Start paused").on_hover_text("Open on frame zero. Turn off to play on launch. Reduced motion always starts paused.").changed();
             change|=ui.checkbox(&mut self.prefs.large,"Larger interface text").changed();
+            change|=ui.checkbox(&mut self.prefs.random_start,"Random shape on startup").on_hover_text("Uses unlocked shape controls. Reopening a saved scene takes priority.").changed();
             change|=ui.checkbox(&mut self.prefs.restore,"Reopen last saved scene").changed();
             ui.set_max_width(270.);
  change|=ui.checkbox(&mut self.prefs.history,"Remember recent scenes").changed();
@@ -222,7 +295,7 @@ impl Studio {
  change|=ui.checkbox(&mut self.prefs.contrast,"High contrast controls and text").changed();
  if ui.checkbox(&mut self.prefs.reduced,"Reduced motion").changed(){change=true;if self.prefs.reduced{self.playing=false;}}
  if ui.button("Check releases on GitHub").clicked()&&let Err(e)=std::process::Command::new("explorer.exe").arg("https://github.com/cantwalkwontrun/CodeThread/releases/latest").spawn(){self.note(Err(e.to_string()));}
- if ui.button("Keyboard shortcuts…").clicked(){self.page=9;ui.close();}
+ if ui.button("Keyboard shortcuts…").clicked(){self.page=Page::Shortcuts;ui.close();}
             ui.small("Reopening stores the scene path on this PC. Scenes may contain project data and images.");
             change|=ui.checkbox(&mut self.prefs.lock_seconds,"Keep elapsed time when retiming").changed();
             if change{
@@ -283,6 +356,17 @@ impl Studio {
             self.remember(p);
         }
     }
+    pub(super) fn forget_missing_last(&mut self, path: &std::path::Path) -> bool {
+        if self.prefs.last.as_deref() != Some(path) || !matches!(path.try_exists(), Ok(false)) {
+            return false;
+        }
+        let old = self.prefs.last.take();
+        if self.prefs.write().is_err() {
+            self.prefs.last = old;
+            return false;
+        }
+        true
+    }
     pub(super) fn open(&mut self, ctx: &Context, path: PathBuf) {
         self.loading = Some(path.clone());
         self.trace_offer = None;
@@ -299,7 +383,7 @@ impl Studio {
     fn save_choice(&mut self, ctx: &Context, action: Option<Action>, preview: bool) {
         if self.rate_error.is_some() {
             self.confirm = action;
-            self.page = 3;
+            self.page = Page::Output;
             return;
         }
         if let Some(path) = save_dialog("json", "Weave.json") {
@@ -427,7 +511,7 @@ impl Studio {
                 ui.label("Review this trace in Activity? Your scene will stay open.");
                 if ui.button("Import trace").clicked() {
                     self.trace_offer = None;
-                    self.page = 2;
+                    self.page = Page::Activity;
                     self.source_tab = 3;
                     self.import(ctx, move |_, c| {
                         project::trace(&path, || c.load(Ordering::Relaxed)).map(ResultKind::Preview)
@@ -463,16 +547,30 @@ impl Studio {
     }
     pub(super) fn reset_panel(&mut self, ui: &mut Ui) {
         let tip = match self.page {
-            0 => "Reset shape and geometry",
-            1 => "Reset light and colours, keeping the background type and picture",
-            2 => "Reset activity to simulation and stop following the current source",
-            3 => "Reset output size, frame rate, timing and compression",
-            4 if self.motion_tab == 1 => "Reset camera settings and recorded path",
-            4 => "Reset movement and automation, keeping the camera",
+            Page::Effects => "Reset effects and turn them off",
+            Page::Labels => "Restore label styles, keeping selected points",
+            Page::Shape => "Reset shape and geometry",
+            Page::Light => "Reset light and colours, keeping the background type and picture",
+            Page::Activity => "Reset activity to simulation and stop following the current source",
+            Page::Output => "Reset output size, frame rate, timing and compression",
+            Page::Motion if self.motion_tab == 1 => "Reset camera settings and recorded path",
+            Page::Motion => "Reset movement and automation, keeping the camera",
             _ => "Select Shape, Motion, Light, Activity or Output to reset a section",
         };
         if !ui
-            .add_enabled(self.page <= 4, Button::new("Reset"))
+            .add_enabled(
+                matches!(
+                    self.page,
+                    Page::Shape
+                        | Page::Light
+                        | Page::Activity
+                        | Page::Output
+                        | Page::Motion
+                        | Page::Effects
+                        | Page::Labels
+                ),
+                Button::new("Reset"),
+            )
             .on_hover_text(tip)
             .on_disabled_hover_text(tip)
             .clicked()
@@ -483,7 +581,20 @@ impl Studio {
         let page = self.page;
         let s = &mut self.scene;
         macro_rules! copy{($($f:ident),*)=>{$(s.$f=src.$f;)*}}
-        if page == 0 {
+        if page == Page::Effects {
+            s.finish.fx = Default::default();
+        } else if page == Page::Labels {
+            let l = &mut s.finish.labels;
+            *l = crate::finish::Labels {
+                pins: std::mem::take(&mut l.pins),
+                unresolved: std::mem::take(&mut l.unresolved),
+                enabled: l.enabled,
+                source: l.source,
+                ..Default::default()
+            };
+        } else if page == Page::Shape {
+            s.visual.auto_frame = s.mode != Mode::Obsidian && !s.fixed_weave;
+            s.visual.framing_edited = false;
             s.visual.family = src.visual.family;
             s.visual.winding = src.visual.winding;
             s.visual.frequency = src.visual.frequency;
@@ -507,21 +618,21 @@ impl Studio {
                 radii,
                 auto_detail
             );
-        } else if page == 2 {
+        } else if page == Page::Activity {
             self.live_ui = Default::default();
             self.refresh = false;
             self.apply_workflow(Workflow::default());
             self.time = 0.;
             self.scene.cycles = src.cycles;
             self.note(Ok("Simulation restored".into()));
-        } else if page == 3 {
+        } else if page == Page::Output {
             copy!(width, height, fps, fps_den, seconds, repeats, crf);
             self.rate = s.rate_name();
             self.rate_error = None;
-        } else if page == 4 && self.motion_tab == 1 {
+        } else if page == Page::Motion && self.motion_tab == 1 {
             self.camera_undo = Some(std::mem::take(&mut s.camera));
             self.key_index = 0;
-        } else if page == 4 {
+        } else if page == Page::Motion {
             copy!(
                 rotation,
                 orbits,
@@ -601,7 +712,7 @@ impl Stamp {
 fn recover_interrupted_preferences() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("preferences.json");
-    let first = Preferences {
+    let mut first = Preferences {
         lock_seconds: true,
         ..Default::default()
     };
@@ -609,7 +720,7 @@ fn recover_interrupted_preferences() {
     assert!(Preferences::load_at(&path).0.lock_seconds);
     Preferences::default().save_at(&path).unwrap();
     std::fs::write(&path, "{").unwrap();
-    let (recovered, warning) = Preferences::load_at(&path);
+    let (mut recovered, warning) = Preferences::load_at(&path);
     assert!(warning.is_some() && recovered.lock_seconds);
     recovered.save_at(&path).unwrap();
     assert_eq!(
@@ -617,6 +728,31 @@ fn recover_interrupted_preferences() {
         "{"
     );
     assert!(Preferences::load_at(&path).1.is_none());
+}
+
+#[test]
+fn recovery_preserves_opt_out_across_repeated_damage() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("preferences.json");
+    let private = PathBuf::from("personal.json");
+    let mut prefs = Preferences {
+        history: true,
+        restore: true,
+        recent: vec![private.clone()],
+        last: Some(private),
+        ..Default::default()
+    };
+    prefs.save_at(&path).unwrap();
+    prefs.lock_seconds = true;
+    prefs.save_at(&path).unwrap();
+    std::fs::write(&path, "{").unwrap();
+    assert!(Preferences::load_at(&path).0.history);
+    Preferences::default().save_at(&path).unwrap();
+    std::fs::write(&path, "{").unwrap();
+    let (recovered, warning) = Preferences::load_at(&path);
+    assert!(warning.is_some());
+    assert!(!recovered.history && recovered.recent.is_empty());
+    assert!(!recovered.restore && recovered.last.is_none());
 }
 
 #[test]
@@ -698,4 +834,40 @@ fn accessible_layout_matrix() {
             }
         }
     }
+}
+
+#[test]
+fn independent_windows_preserve_privacy_and_unrelated_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preferences.json");
+    let mut first = Preferences {
+        history: true,
+        restore: true,
+        autosave: true,
+        recent: vec!["one.json".into()],
+        last: Some("one.json".into()),
+        favourites: vec!["old.json".into()],
+        ..Default::default()
+    };
+    first.save_at(&path).unwrap();
+    let mut other = Preferences::load_at(&path).0;
+    first.history = false;
+    first.restore = false;
+    first.autosave = false;
+    first.favourites.clear();
+    first.save_at(&path).unwrap();
+    let fallback = Preferences::load_at(&path.with_extension("previous.json")).0;
+    assert!(!fallback.autosave && fallback.favourites.is_empty());
+    other.lock_seconds = true;
+    other.last = Some("two.json".into());
+    other.recent.push("two.json".into());
+    other.favourites.push("new.json".into());
+    other.save_at(&path).unwrap();
+    let p = Preferences::load_at(&path).0;
+    assert!(!p.history && !p.restore && !p.autosave && p.lock_seconds);
+    assert!(p.last.is_none() && p.recent.is_empty());
+    assert_eq!(p.favourites, vec![PathBuf::from("new.json")]);
+    std::fs::write(&path, "{").unwrap();
+    let p = Preferences::load_at(&path).0;
+    assert!(!p.autosave && p.favourites.is_empty());
 }

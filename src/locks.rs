@@ -1,5 +1,6 @@
 //! Editor-only exclusions for Shape → Randomise all.
 use crate::scene::Scene;
+use crate::studio::Page;
 use eframe::egui::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -128,19 +129,19 @@ impl Locks {
             ..self.clone()
         }
     }
-    pub fn section_button(&mut self, ui: &mut Ui, page: usize) {
+    pub fn section_button(&mut self, ui: &mut Ui, page: Page) {
         let (section, label, hint) = match page {
-            0 => (
+            Page::Shape => (
                 Section::Shape,
                 "Randomise shape",
                 "Geometry, strand count, control points and seed",
             ),
-            1 => (
+            Page::Light => (
                 Section::Light,
                 "Randomise light",
                 "Thread colours, material, grade and pulse energy",
             ),
-            4 => (
+            Page::Motion => (
                 Section::Motion,
                 "Randomise motion",
                 "Geometry movement and automation. Keeps the camera and playback speed.",
@@ -225,6 +226,7 @@ impl Locks {
         }
         keep!(Family, visual.family);
         keep!(Fit, visual.auto_frame);
+        keep!(Fit, visual.framing_edited);
         for i in 0..2 {
             keep!(Winding(i), visual.winding[i]);
         }

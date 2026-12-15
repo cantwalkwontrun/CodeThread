@@ -1,5 +1,5 @@
 use super::*;
-const ACTIONS: [(&str, &str); 16] = [
+const ACTIONS: [(&str, &str); 17] = [
     ("Play or pause", "Space"),
     ("Stop", "Home"),
     ("Previous frame", "Left"),
@@ -16,6 +16,7 @@ const ACTIONS: [(&str, &str); 16] = [
     ("Library", "Ctrl+L"),
     ("Queue", "Ctrl+Q"),
     ("Shortcuts", "F1"),
+    ("Toggle effects", "Ctrl+E"),
 ];
 // IDs are persisted independently of labels and command order.
 const IDS: [&str; ACTIONS.len()] = [
@@ -35,6 +36,7 @@ const IDS: [&str; ACTIONS.len()] = [
     "library",
     "queue",
     "shortcuts",
+    "effects",
 ];
 #[derive(Clone)]
 pub(super) struct Keys([String; ACTIONS.len()]);
@@ -128,6 +130,44 @@ impl Keys {
         self.0.iter().position(|c| *c == ch)
     }
 }
+// A focused slider, combo or button owns its navigation keys. Global
+// shortcuts remain available while tabbing between these controls.
+fn local_key(key: Key, modifiers: Modifiers) -> bool {
+    matches!(
+        key,
+        Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::ArrowUp
+            | Key::ArrowDown
+            | Key::Space
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Enter
+            | Key::Escape
+            | Key::Tab
+            | Key::Backspace
+            | Key::Delete
+    ) || !(modifiers.command
+        || modifiers.ctrl
+        || modifiers.alt
+        || matches!(
+            key,
+            Key::F1
+                | Key::F2
+                | Key::F3
+                | Key::F4
+                | Key::F5
+                | Key::F6
+                | Key::F7
+                | Key::F8
+                | Key::F9
+                | Key::F10
+                | Key::F11
+                | Key::F12
+        ))
+}
 impl Studio {
     pub(super) fn shortcuts(&mut self, ui: &mut Ui) {
         title(ui, "Keyboard shortcuts");
@@ -167,11 +207,11 @@ impl Studio {
         }
     }
     fn save_keys(&mut self) {
-        self.note(
-            self.prefs
-                .write()
-                .map(|_| "Keyboard shortcuts saved".into()),
-        );
+        let result = self
+            .prefs
+            .write()
+            .map(|_| "Keyboard shortcuts saved".into());
+        self.note(result);
     }
     pub(super) fn key_event(&mut self, ctx: &Context) {
         if let Some(i) = self.capture {
@@ -213,7 +253,8 @@ impl Studio {
             }
             return;
         }
-        if ctx.egui_wants_keyboard_input() && !self.cinema {
+        let focused = !self.cinema && ctx.egui_wants_keyboard_input();
+        if !self.cinema && (ctx.text_edit_focused() || Popup::is_any_open(ctx)) {
             return;
         }
         let which = ctx.input(|i| {
@@ -226,6 +267,9 @@ impl Studio {
                     ..
                 } = e
                 {
+                    if focused && local_key(*key, *modifiers) {
+                        return None;
+                    }
                     self.prefs
                         .keys
                         .action(*key, *modifiers)
@@ -257,7 +301,7 @@ impl Studio {
             3 => self.seek_frame(self.frame() + 1),
             4 => self.toggle(ctx),
             5 | 6 => self.history(action == 6),
-            7 => self.page = 8,
+            7 => self.open_find(),
             8 => self.desk.focus = !self.desk.focus,
             9 => {
                 if let Some(p) = rfd::FileDialog::new()
@@ -268,11 +312,24 @@ impl Studio {
                 }
             }
             10 => self.save_scene(ctx, None),
-            11 => self.page = 2,
-            12 => self.page = 5,
-            13 => self.page = 6,
-            14 => self.page = 7,
-            15 => self.page = 9,
+            11 => self.page = Page::Activity,
+            12 => self.page = Page::Animate,
+            13 => self.page = Page::Library,
+            14 => self.page = Page::Queue,
+            15 => self.page = Page::Shortcuts,
+            16 => {
+                if self.require_review() {
+                    return;
+                }
+                self.edit_import();
+                self.scene.finish.fx.enabled = !self.scene.finish.fx.enabled;
+                self.note(Ok(if self.scene.finish.fx.enabled {
+                    "Effects enabled"
+                } else {
+                    "Effects bypassed"
+                }
+                .into()));
+            }
             _ => {}
         }
     }
@@ -280,6 +337,15 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn focused_controls_keep_navigation_and_allow_global_chords() {
+        for key in [Key::Home, Key::ArrowRight, Key::Space, Key::Delete, Key::A] {
+            assert!(local_key(key, Modifiers::NONE));
+        }
+        assert!(local_key(Key::ArrowLeft, Modifiers::CTRL));
+        assert!(!local_key(Key::F, Modifiers::CTRL));
+        assert!(!local_key(Key::F1, Modifiers::NONE));
+    }
     #[test]
     fn stable_commands_accept_legacy_and_missing_bindings() {
         let old: Keys = serde_json::from_str(r#"["Home","Ctrl+J",""]"#).unwrap();

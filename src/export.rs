@@ -58,7 +58,11 @@ pub fn save(path: &Path, s: &Scene) -> Result<(), String> {
             &mut buf,
             &Document {
                 format: "CodeThread",
-                version: 1,
+                version: if s.finish.is_default() && s.workflow.edited_weights == 0 {
+                    1
+                } else {
+                    2
+                },
                 scene: s,
             },
         )
@@ -67,6 +71,9 @@ pub fn save(path: &Path, s: &Scene) -> Result<(), String> {
     })
 }
 pub fn load(path: &Path) -> Result<Scene, String> {
+    load_reader(File::open(path).map_err(|e| e.to_string())?)
+}
+pub(crate) fn load_reader(input: impl Read + Seek) -> Result<Scene, String> {
     use serde::Deserializer as _;
     use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
     const TRACE: &str = "This looks like an execution trace. Use Import → Trace.";
@@ -112,7 +119,7 @@ pub fn load(path: &Path) -> Result<Scene, String> {
             }
             if !matches!(
                 (format.as_deref(), version),
-                (None, None) | (Some("CodeThread"), Some(1))
+                (None, None) | (Some("CodeThread"), Some(1 | 2))
             ) {
                 return Err(A::Error::custom("Unrecognised scene format or version."));
             }
@@ -124,7 +131,7 @@ pub fn load(path: &Path) -> Result<Scene, String> {
             Ok(())
         }
     }
-    let mut input = std::io::BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    let mut input = std::io::BufReader::new(input);
     serde_json::Deserializer::from_reader(&mut input)
         .deserialize_any(Header)
         .map_err(|e| e.to_string())?;
@@ -387,11 +394,21 @@ pub(crate) fn commit_film(
 pub fn estimate(s: &Scene) -> String {
     let (sections, strands) = s.counts();
     let points = sections as u64 * strands as u64 * s.samples as u64;
-    let limit = s.visual.tile_limit();
-    let tiled = s.width > limit || s.height > limit;
-    let w = u64::from(s.width.min(limit));
-    let rows = (if s.width > 16384 { 1024 } else { 2048 }).min(limit - 512);
-    let h = u64::from(if tiled { rows + 512 } else { s.height });
+    // Use the same tile dimensions as the renderer. A horizontal-only
+    // split may retain the full tile height in the output strip.
+    let (tw, th) = if s.width == 0 || s.height == 0 {
+        (0, 0)
+    } else {
+        crate::gpu::tile_shape(s, 4)
+    };
+    let tiled = (tw, th) != (s.width, s.height);
+    let w = u64::from(tw);
+    let h = u64::from(th);
+    let rows = if th == s.height {
+        th
+    } else {
+        th.saturating_sub(512)
+    };
     let vertices = u64::from(crate::gpu::vertex_capacity(points.min(4_000_000) as u32)) * 32;
     let gpu = (22 * 1048576 + vertices + 19 * w * h).div_ceil(1048576);
     let strip = if tiled {
@@ -406,20 +423,98 @@ pub fn estimate(s: &Scene) -> String {
         s.width as f64 * s.height as f64 / 262144.
     )
 }
+pub const PROBE_FRAMES: u32 = 5;
+fn projection(elapsed: f64, remaining: u32, intervals: &[f64]) -> String {
+    if remaining == 0 || intervals.is_empty() {
+        return format!("Entire clip tested in {elapsed:.2} s.");
+    }
+    let (min, max) = intervals
+        .iter()
+        .fold((f64::INFINITY, 0.0_f64), |(lo, hi), &t| {
+            (lo.min(t), hi.max(t))
+        });
+    let low = elapsed + min * f64::from(remaining);
+    let high = elapsed + max * f64::from(remaining);
+    let span = if low < 60. {
+        format!("{low:.1}–{high:.1} s")
+    } else {
+        format!("{:.1}–{:.1} min", low / 60., high / 60.)
+    };
+    format!(
+        "Test {elapsed:.2} s · rough full render {span}. Startup counted once. Compression and encoder buffering vary."
+    )
+}
+#[test]
+fn preflight_counts_startup_only_once() {
+    assert!(projection(1., 100, &[0.02, 0.03, 0.01]).contains("2.0–4.0 s"));
+    assert!(projection(1., 0, &[]).contains("Entire clip"));
+}
+#[test]
+#[ignore = "manual FFmpeg timing comparison"]
+fn timing_benchmark() {
+    let _lock = crate::gpu::test_adapter();
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    for seconds in [1, 10] {
+        let scene = Scene {
+            width: 480,
+            height: 270,
+            seconds,
+            fps: 12,
+            ..Default::default()
+        };
+        let estimate = preflight(&scene, |_| true, &cancel).unwrap();
+        let start = std::time::Instant::now();
+        movie(
+            &dir.path().join(format!("test-{seconds}.mp4")),
+            &scene,
+            &mut Renderer::for_adapter(&scene.visual.gpu).unwrap(),
+            |_| true,
+            &cancel,
+        )
+        .unwrap();
+        println!(
+            "{estimate} Actual {} frames in {:.2} s",
+            scene.total(),
+            start.elapsed().as_secs_f64()
+        );
+    }
+}
 pub fn preflight(
     s: &Scene,
-    progress: impl FnMut(u32) -> bool,
+    mut progress: impl FnMut(u32) -> bool,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
-    s.validate()?;
+    s.video_ready()?;
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let file = temp.path().join("test.mp4");
-    let mut r = Renderer::new()?;
-    let count = s.total().min(3);
     let started = std::time::Instant::now();
-    encode(&file, s, &mut r, count, progress, cancel)?;
-    let scale = s.total() as f64 / count as f64;
-    let projected = started.elapsed().as_secs_f64() * scale;
+    let mut r = Renderer::for_adapter(&s.visual.gpu)?;
+    let count = s.total().min(PROBE_FRAMES);
+    let mut warm = None;
+    let mut intervals = Vec::new();
+    encode(
+        &file,
+        s,
+        &mut r,
+        count,
+        |i| {
+            if i > 0 && i < count {
+                let now = std::time::Instant::now();
+                if let Some(prev) = warm.replace(now) {
+                    intervals.push(now.duration_since(prev).as_secs_f64());
+                }
+            }
+            progress(i)
+        },
+        cancel,
+    )?;
+    // Exclude the cold first frame and final encoder flush from the rate.
+    let projected = projection(
+        started.elapsed().as_secs_f64(),
+        s.total() - count,
+        &intervals,
+    );
     let bytes = file.metadata().map_err(|e| e.to_string())?.len();
     if bytes < 64 {
         return Err("Empty test encode".into());
@@ -430,12 +525,10 @@ pub fn preflight(
         "H.264"
     };
     Ok(format!(
-        "{codec} passed · {} × {} · {} fps · {count} frames · {bytes} bytes\nRough projection including startup · {:.1} min · {:.1} MiB",
+        "{codec} passed · {} × {} · {} fps · {count} frames · {bytes} bytes\n{projected}",
         s.width,
         s.height,
         s.rate_name(),
-        projected / 60.,
-        bytes as f64 * scale / 1048576.
     ))
 }
 pub fn sequence(
@@ -495,12 +588,12 @@ pub fn check_loop(s: &Scene, r: &mut Renderer, cancel: &AtomicBool) -> Result<St
     }
     let span = 5.min(n / 2 - 1);
     check(cancel)?;
-    let mut last = r.draw_preview(&t, n - span - 1)?;
+    let mut last = r.draw_cancellable_preview(&t, n - span - 1, cancel)?;
     let mut deltas = vec![];
     for i in (n - span)..=n + span {
         check(cancel)?;
-        let next = r.draw_preview(&t, i % n)?;
-        if i == n && next != r.draw_preview(&t, n)? {
+        let next = r.draw_cancellable_preview(&t, i % n, cancel)?;
+        if i == n && next != r.draw_cancellable_preview(&t, n, cancel)? {
             return Err("Frame repeat failed".into());
         }
         let diff = last

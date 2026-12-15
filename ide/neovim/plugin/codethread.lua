@@ -4,7 +4,12 @@ local script = debug.getinfo(1, 'S').source:sub(2)
 local packaged = vim.fn.fnamemodify(script, ':p:h:h:h:h') .. '/CodeThread.exe'
 local api = vim.api
 local target, automatic, generation = nil, false, 0
+local busy, queued = false, nil
 local function run(args, input)
+  if target and busy then
+    queued = {args = args, input = input}
+    return
+  end
   local exe = vim.g.codethread_exe or packaged
   if vim.fn.executable(exe) ~= 1 then
     error('Set vim.g.codethread_exe to the full path of CodeThread.exe')
@@ -15,18 +20,30 @@ local function run(args, input)
   end
   table.insert(args, 1, exe)
   local session = generation
-  vim.system(args, { stdin = input, stdout = false, detach = true }, function(res)
-    if res.code ~= 0 then
-      vim.schedule(function()
-        if session ~= generation then return end
+  local connected = target ~= nil
+  local ok, err = pcall(vim.system, args, { stdin = input, stdout = false, detach = true }, function(res)
+    vim.schedule(function()
+      if session ~= generation then return end
+      if connected then
+        busy = false
+        local pending = queued
+        queued = nil
+        if pending then
+          run(pending.args, pending.input)
+          return
+        end
+      end
+      if res.code ~= 0 then
         automatic = false
         vim.notify('CodeThread failed to open. ' .. (res.stderr or ''), vim.log.levels.ERROR)
-      end)
-    end
+      end
+    end)
   end)
+  if not ok then error(err) end
+  busy = connected
 end
 
-local function send(lines, newline)
+local function send(lines, newline, first_line)
   local text = table.concat(lines, '\n')
   if not text:find('%S') then error('Choose a non-empty buffer or selection') end
   local name = vim.fn.expand('%:t')
@@ -35,6 +52,7 @@ local function send(lines, newline)
                   typescriptreact='tsx', javascriptreact='jsx', cs='cs'})[vim.bo.filetype]
     name = 'buffer.' .. (ext or vim.bo.filetype)
   end
+  if first_line then name = 'selection-line-' .. first_line .. '.' .. vim.fn.fnamemodify(name, ':e') end
   run({'--editor-stdin', name}, text .. (newline and '\n' or ''))
 end
 
@@ -47,9 +65,9 @@ api.nvim_create_user_command('CodeThreadSelection', function(opts)
   if first[2] > 0 and opts.range == 0 then
     send(vim.fn.getregion(first, last, {
       type = vim.fn.visualmode(), exclusive = vim.o.selection == 'exclusive'
-    }), false)
+    }), false, first[2])
   elseif opts.range > 0 then
-    send(api.nvim_buf_get_lines(0, opts.line1 - 1, opts.line2, false), false)
+    send(api.nvim_buf_get_lines(0, opts.line1 - 1, opts.line2, false), false, opts.line1)
   else
     error('Make a visual selection or supply a line range')
   end
@@ -69,15 +87,16 @@ end, {nargs = '?', complete = 'dir', desc = 'Visualise the saved project or a ch
 
 
 api.nvim_create_user_command('CodeThreadLines', function(opts)
-  send(api.nvim_buf_get_lines(0, opts.line1 - 1, opts.line2, false), false)
+  send(api.nvim_buf_get_lines(0, opts.line1 - 1, opts.line2, false), false, opts.line1)
 end, {range = true, desc = 'Visualise complete lines'})
 api.nvim_create_user_command('CodeThreadConnect', function()
   local code = vim.fn.inputsecret('Paste CodeThread window code: ')
   if not code:match('^%d+%-%x+$') or #code:match('%x+$') ~= 32 then error('Invalid window code') end
+  busy, queued = false, nil
   generation = generation + 1
   target, automatic = code, false
 end, {})
-api.nvim_create_user_command('CodeThreadDisconnect', function() generation = generation + 1; target, automatic = nil, false end, {})
+api.nvim_create_user_command('CodeThreadDisconnect', function() busy, queued = false, nil; generation = generation + 1; target, automatic = nil, false end, {})
 api.nvim_create_user_command('CodeThreadAuto', function()
   if not target then error('Connect to a CodeThread window first') end
   automatic = not automatic

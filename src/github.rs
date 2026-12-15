@@ -741,7 +741,7 @@ mod tests {
         use egui_kittest::{Harness, kittest::Queryable};
         let mut app = Studio::new().unwrap();
         app.source_tab = 1;
-        app.page = 2;
+        app.page = Page::Activity;
         app.url = "https://github.com/demo".into();
         app.github_result(Discovery::List(
             "demo".into(),

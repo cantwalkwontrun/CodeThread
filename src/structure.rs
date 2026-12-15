@@ -88,10 +88,12 @@ pub struct Local {
     pub roots: Vec<String>,
     pub included: Vec<String>,
     pub excluded: Vec<String>,
+    pub skip_reasons: std::collections::HashMap<String, &'static str>,
     pub paths: Vec<String>,
     pub scopes: Vec<String>,
     pub revisions: Vec<String>,
     pub respects_ignore: bool,
+    pub includes_vendor: bool,
     pub symbols: Vec<String>,
     pub trace: Vec<String>,
     pub thread_names: Vec<String>,
@@ -129,6 +131,7 @@ pub fn language(path: &Path) -> Option<(&'static str, Language)> {
 #[derive(Default)]
 pub struct Index {
     pub(crate) isolate_repositories: bool,
+    pub(crate) repository_groups: HashMap<String, usize>,
     pub profile: Profile,
     langs: Vec<&'static str>,
     defs: HashMap<String, Vec<usize>>,
@@ -388,7 +391,13 @@ impl Index {
             .map(|(i, p)| (p.as_str(), i))
             .collect();
         // Independently cloned projects can define the same symbol. Resolve within each repository.
-        let root = |i: usize| self.profile.local.paths[i].split('/').next();
+        let root = |i: usize| {
+            let prefix = self.profile.local.paths[i]
+                .split('/')
+                .next()
+                .unwrap_or_default();
+            self.repository_groups.get(prefix).copied().ok_or(prefix)
+        };
         let related = |a, b| !self.isolate_repositories || root(a) == root(b);
         for (from, s) in self.imports {
             let spec = s
@@ -456,7 +465,13 @@ impl Index {
             let path = head.rsplit('/').next().unwrap_or(head);
             let key = if head.contains("::") {
                 head.rsplit("::")
-                    .find(|x| self.modules.contains_key(*x))
+                    .find(|x| {
+                        self.modules.get(*x).is_some_and(|ids| {
+                            ids.iter().any(|&i| {
+                                i != from && related(from, i) && self.langs[i] == self.langs[from]
+                            })
+                        })
+                    })
                     .unwrap_or("")
             } else if matches!(self.langs[from], "C" | "JS") {
                 path.split('.').next().unwrap_or("")
@@ -627,4 +642,21 @@ impl Profile {
         }
         Ok(())
     }
+}
+
+#[test]
+fn foreign_module_cannot_shadow_local_import() {
+    let mut index = Index {
+        isolate_repositories: true,
+        ..Index::default()
+    };
+    index.add("root-1/main.rs", "use crate::foo::Bar;", 20);
+    index.add("root-1/foo.rs", "pub struct Bar;", 15);
+    index.add("root-2/Bar.rs", "pub struct Other;", 17);
+    let p = index.finish();
+    assert!(
+        p.edges
+            .iter()
+            .any(|e| (e.from, e.to, e.imports) == (0, 1, 1))
+    );
 }

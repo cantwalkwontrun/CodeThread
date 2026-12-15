@@ -23,14 +23,15 @@ function activate(context) {
     vscode.commands.registerCommand('codethread.' + key, () => f().catch(error))
   );
   let target, automatic = false, generation = 0;
+  let busy = false, queued;
   register('connect', async () => {
     const code = await vscode.window.showInputBox({prompt:'Paste the code copied by Activity → IDEs → Enable IDE refresh', password:true});
     if (!code) return;
     if (!/^\d{1,5}-[a-f0-9]{32}$/.test(code.trim())) throw Error('Invalid window code');
-    generation++; target = code.trim(); automatic = false;
+    generation++; busy = false; queued = undefined; target = code.trim(); automatic = false;
     vscode.window.showInformationMessage('CodeThread window selected. Send a buffer, selection or project.');
   });
-  register('disconnect', async () => { generation++; target = undefined; automatic = false; });
+  register('disconnect', async () => { generation++; busy = false; queued = undefined; target = undefined; automatic = false; });
   register('auto', async () => {
     if (!target) throw Error('Connect to a CodeThread window first.');
     automatic = !automatic;
@@ -39,25 +40,52 @@ function activate(context) {
   async function open(args, source, requested = generation) {
     if (requested !== generation) return;
     const destination = target;
-    const saved = context.globalState.get('exe');
-    const exe = saved && fs.existsSync(saved) ? saved : await pick();
-    if (!exe) return;
-    if (requested !== generation) return;
-    if (destination) args = ['--refresh',destination,...args];
-    const child = spawn(exe, args, { cwd: path.dirname(exe), shell: false,
-      windowsHide: false, stdio: [source === undefined ? 'ignore' : 'pipe', 'ignore', 'ignore'] });
-    child.on('error', error);
-    if (destination) child.on('exit', code => {
-      if (code && requested === generation && target === destination) {
-        automatic = false;
-        error(Error('Refresh failed. Check the buffer size and reconnect if the window closed.'));
-      }
-    });
-    if (source !== undefined) {
-      child.stdin.on('error', error);
-      child.stdin.end(source, 'utf8');
+    // One helper at a time per connection. A newer snapshot replaces any
+    // unsent one, including during the first executable picker.
+    if (destination && busy) {
+      queued = { args, source };
+      return;
     }
-    child.unref();
+    busy = !!destination;
+    let launched = false, finished = false;
+    const complete = failure => {
+      if (finished || requested !== generation) return;
+      finished = true;
+      busy = false;
+      const next = queued;
+      queued = undefined;
+      if (next) {
+        open(next.args, next.source, requested).catch(error);
+      } else if (failure) {
+        automatic = false;
+        error(failure);
+      }
+    };
+    try {
+      const saved = context.globalState.get('exe');
+      const exe = saved && fs.existsSync(saved) ? saved : await pick();
+      if (requested !== generation) return;
+      if (!exe) { queued = undefined; return; }
+      if (destination && queued) return;
+      if (destination) args = ['--refresh', destination, ...args];
+      const child = spawn(exe, args, { cwd: path.dirname(exe), shell: false,
+        windowsHide: false, stdio: [source === undefined ? 'ignore' : 'pipe', 'ignore', 'ignore'] });
+      child.once('error', destination ? complete : error);
+      if (destination) {
+        launched = true;
+        child.once('exit', code => complete(code === 0 ? undefined :
+          Error('Refresh failed. Check the buffer size and reconnect if the window closed.')));
+      }
+      if (source !== undefined) {
+        child.stdin.on('error', e => {
+          if (requested === generation && !queued && !finished) error(e);
+        });
+        child.stdin.end(source, 'utf8');
+      }
+      child.unref();
+    } finally {
+      if (destination && !launched) complete();
+    }
   }
   function bufferName(doc) {
     const ext = { rust: 'rs', javascript: 'js', javascriptreact: 'jsx',
@@ -73,13 +101,18 @@ function activate(context) {
       const doc = editor.document;
       const text = doc.getText(id === 'selection' ? editor.selection : undefined);
       if (!text.trim()) throw new Error('Select some text first.');
-      await open(['--editor-stdin', bufferName(doc)], text);
+      const name = bufferName(doc);
+      const source = id === 'selection'
+        ? 'selection-line-' + (editor.selection.start.line + 1) + path.extname(name)
+        : name;
+      await open(['--editor-stdin', source], text);
     });
   }
   if (vscode.workspace.onDidSaveTextDocument) context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument(doc => {
-      if (automatic && target && doc === vscode.window.activeTextEditor?.document && doc.getText().trim())
-        open(['--editor-stdin', bufferName(doc)], doc.getText()).catch(error);
+      if (!automatic || !target || doc !== vscode.window.activeTextEditor?.document) return;
+      const source = doc.getText();
+      if (source.trim()) open(['--editor-stdin', bufferName(doc)], source).catch(error);
     })
   );
   register('project', async () => {

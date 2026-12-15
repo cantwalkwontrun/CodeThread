@@ -10,8 +10,8 @@ import subprocess
 import tempfile
 import tomllib
 import uuid
-import json
 import zipfile
+from release_checks import verify_executable, verified_notices, verify_payload, verify_portable, verify_vsix, file_id
 
 root = Path(__file__).resolve().parents[1]
 manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf8"))
@@ -36,10 +36,8 @@ def package(stage, temp):
     elem = ET.SubElement
     app = elem(doc,"Package", Name=product, Manufacturer=product, Version=version,
                UpgradeCode=str(upgrade), Scope="perUser", Language="1033", InstallerVersion="500")
-    # The first 0.5.0 MSI used another install path. Remove it within the
-    # transaction, retaining rollback if this replacement fails.
     elem(app,"MajorUpgrade", Schedule="afterInstallInitialize",
-         AllowSameVersionUpgrades="yes" if version == "0.5.0" else "no",
+         AllowSameVersionUpgrades="no",
          DowngradeErrorMessage="A more recent version of CodeThread is installed.")
     elem(app,"MediaTemplate", EmbedCab="yes", CompressionLevel="high")
     elem(app,"Icon",Id="app.ico",SourceFile=str(stage/"assets/CodeThread.ico"))
@@ -70,7 +68,7 @@ def package(stage, temp):
                 files(sub,file)
             else:
                 comp=component(directory,rel)
-                ident="Program" if rel=="CodeThread.exe" else "F"+uuid.uuid5(upgrade,rel).hex
+                ident=file_id(upgrade,rel)
                 elem(comp,"File",Id=ident,Source=str(file),Name=file.name)
         cleanup=component(directory,"cleanup/"+str(path.relative_to(stage)))
         elem(cleanup,"RemoveFolder",Id="Clean"+directory.get("Id"),On="uninstall")
@@ -86,12 +84,16 @@ def package(stage, temp):
     subprocess.run([args.wix,"build","-arch","x64","-pdbtype","none","-o",target,source],cwd=temp,check=True)
     # Verify the compiled MSI, including where Windows will place each link.
     check = temp/"verify.wxs"
-    subprocess.run([args.wix,"msi","decompile",target,"-o",check],cwd=temp,check=True)
+    extracted=temp/"payload"
+    subprocess.run([args.wix,"msi","decompile",target,"-o",check,"-x",extracted],cwd=temp,check=True)
     tree = ET.parse(check)
+    verify_payload(stage,extracted,tree,upgrade)
     for selector in ("Package", "Directory[@Id='INSTALLFOLDER']", "File[@Id='Program']"):
         expected = product + (".exe" if selector.startswith("File") else "")
         if tree.find(".//{*}"+selector).get("Name") != expected:
             raise ValueError(f"Unexpected CodeThread installer name for {selector}")
+    if tree.find(".//{*}Package").get("Version") != version:
+        raise ValueError("MSI version mismatch")
     links = tree.findall(".//{*}Shortcut")
     if (len(links) != 2 or {link.get("Directory") for link in links} != {"ProgramMenuFolder", "DesktopFolder"}
             or any(link.get("Name") != product or link.get("Target") != "[#Program]"
@@ -104,8 +106,7 @@ with tempfile.TemporaryDirectory() as td:
     stage=temp/"CodeThread"
     stage.mkdir()
     with zipfile.ZipFile(args.vsix) as z:
-        if json.loads(z.read("extension/package.json"))["version"] != version or z.testzip():
-            raise ValueError("Invalid extension or version mismatch")
+        verify_vsix(z,root/"ide/vscode",version)
     if args.vsix.resolve().parent != out:
         shutil.copyfile(args.vsix,out/args.vsix.name)
     items = ["README.md","LICENSE","Obsidian.json",
@@ -124,7 +125,8 @@ with tempfile.TemporaryDirectory() as td:
         shutil.copyfile(source,stage/item)
     shutil.copyfile(args.exe,stage/"CodeThread.exe")
     shutil.copyfile(args.vsix,stage/f"CodeThread-VSCode-{version}.vsix")
-    shutil.copyfile(args.notices,stage/"THIRD-PARTY-NOTICES.txt")
+    verify_executable(stage/"CodeThread.exe",product,version)
+    (stage/"THIRD-PARTY-NOTICES.txt").write_text(verified_notices(root,args.notices), encoding="utf8")
     installer=package(stage,temp)
     (stage/"portable.flag").write_text("Keep this file to store settings in Data next to CodeThread.exe.\n")
     archive=out/(name+"-Portable.zip")
@@ -133,7 +135,7 @@ with tempfile.TemporaryDirectory() as td:
             if f.is_file():
                 z.write(f,f.relative_to(temp).as_posix())
     with zipfile.ZipFile(archive) as z:
-        assert z.testzip() is None
+        verify_portable(stage,z)
     sums=out/f"CodeThread-{version}-SHA256SUMS.txt"
     sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
                             for p in [installer,archive,args.vsix]),encoding="utf8")
