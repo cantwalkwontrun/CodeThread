@@ -618,3 +618,84 @@ fn recover_interrupted_preferences() {
     );
     assert!(Preferences::load_at(&path).1.is_none());
 }
+
+#[test]
+fn accessible_layout_matrix() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let _adapter = crate::gpu::test_adapter();
+    for scale in [1., 1.5, 2.] {
+        let mut app = Studio::new().unwrap();
+        app.prefs.large = true;
+        app.prefs.contrast = true;
+        app.preview_rate = 0.25;
+        app.prefs.keys =
+            serde_json::from_str(r#"{"cinema":"Ctrl+Alt+Shift+PrintScreen"}"#).unwrap();
+        let mut h = Harness::builder()
+            .with_size(vec2(920., 595.))
+            .with_pixels_per_point(scale)
+            .with_context_setup(|ctx| {
+                theme(ctx);
+                Preferences {
+                    large: true,
+                    contrast: true,
+                    ..Default::default()
+                }
+                .apply(ctx);
+            })
+            .with_accessibility_check(true)
+            .build_ui_state(|ui, app: &mut Studio| app.paint(ui), app);
+        for (width, height) in [(920., 595.), (1320., 810.), (1920., 1080.)] {
+            h.set_size(vec2(width, height));
+            h.run();
+            let rect = |name: &str| h.get_by_label(name).rect();
+            let cinema = if width == 920. {
+                "Cinema"
+            } else {
+                "Cinema   Ctrl+Alt+Shift+PrintScreen"
+            };
+            let buttons = [
+                "Open scene",
+                "Import",
+                "Save as",
+                "Options",
+                cinema,
+                "Save PNG",
+                "Export MP4",
+            ];
+            for pair in buttons.windows(2) {
+                let (a, b) = (rect(pair[0]), rect(pair[1]));
+                assert!(
+                    !a.intersects(b) && b.right() <= width,
+                    "{width} {scale} {pair:?} {a:?} {b:?}"
+                );
+            }
+            let controls = [
+                "Restart",
+                "Previous frame",
+                "Play",
+                "Next frame",
+                "Stop",
+                "Preview speed · recording and export stay at normal speed",
+                "Loop",
+            ];
+            for pair in controls.windows(2) {
+                let (a, b) = (rect(pair[0]), rect(pair[1]));
+                assert!(
+                    !a.intersects(b) && b.right() <= rect("Shape").left() && b.bottom() <= height,
+                    "{width} {scale} {pair:?} {a:?} {b:?}"
+                );
+            }
+            if scale == 1. && width == 920. {
+                for order in [&buttons, &controls] {
+                    h.get_by_label(order[0]).focus();
+                    h.run();
+                    for name in &order[1..] {
+                        h.key_press(Key::Tab);
+                        h.run();
+                        assert!(h.get_by_label(name).is_focused(), "Tab should focus {name}");
+                    }
+                }
+            }
+        }
+    }
+}

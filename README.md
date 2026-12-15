@@ -12,7 +12,7 @@ CodeThread turns source code, prose, Git history and execution traces into anima
 
 Download the MSI or portable ZIP from [GitHub releases](https://github.com/cantwalkwontrun/CodeThread/releases).
 
-- **Windows x64 MSI** installs CodeThread for your account in `%LOCALAPPDATA%\Programs\CodeThread` and creates a **CodeThread** shortcut in Start and on the desktop. Close CodeThread before upgrading. The v0.6.0 MSI upgrades v0.5.x in place. If you have a manually extracted copy in the destination folder, move it elsewhere first. Settings, palettes and recovery files stay in `%LOCALAPPDATA%\CodeThread`. Uninstall through Windows Settings → Apps → Installed apps.
+- **Windows x64 MSI** installs CodeThread for your account in `%LOCALAPPDATA%\Programs\CodeThread` and creates a **CodeThread** shortcut in Start and on the desktop. Close CodeThread before upgrading. The v0.6.1 MSI upgrades v0.5.x and v0.6.0 in place. If you have a manually extracted copy in the destination folder, move it elsewhere first. Settings, palettes and recovery files stay in `%LOCALAPPDATA%\CodeThread`. Uninstall through Windows Settings → Apps → Installed apps.
 - **Portable ZIP** works without registration. Extract the whole archive into a writable folder. Keep `portable.flag` beside **CodeThread.exe**. Preferences, palettes, editor profiles and optional recovery copies use the adjacent `Data` directory. For an update, extract the next version into a fresh folder and copy your Data directory. Back up scenes and exports before removing the folder. External programs such as Git and FFmpeg still use their own settings.
 - **Options → Check releases on GitHub** opens the public releases page when you request it. Installation is manual. The local packages are unsigned. The optional VS Code extension and Neovim plug-in are bundled and installed separately.
 
@@ -200,7 +200,7 @@ In **Activity → IDEs**, choose the editor or use **Add IDE**. Keep the extract
 - `:CodeThreadSelection` sends the last visual selection. You can also supply a range such as `:10,30CodeThreadSelection`.
 - `:CodeThreadProject` finds a project marker near the current file and falls back to the working directory. Supply a local directory to override it.
 
-**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-0.6.0.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
+**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-0.6.1.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
 
 **Visual Studio and JetBrains** — Choose the preset, then use **Copy program** and **Copy arguments** to configure an external tool in your IDE. They pass the saved solution or project folder.
 

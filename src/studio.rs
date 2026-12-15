@@ -852,42 +852,59 @@ impl Studio {
                 }
                 self.preferences(ui);
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(self.job.is_none() && !self.stale_import(), |ui| {
-                    let source = self.render_scene();
-                    if ui
-                        .add_enabled(
-                            source.video_ready().is_ok() && self.rate_error.is_none(),
-                            Button::new(
-                                RichText::new(
-                                    if self.scene.background == crate::Background::Transparent {
-                                        "Export MOV"
-                                    } else {
-                                        "Export MP4"
-                                    },
-                                )
-                                .strong()
-                                .color(INK),
-                            )
-                            .fill(MINT),
-                        )
-                        .clicked()
-                    {
-                        self.render(ui.ctx(), true);
-                    }
-                    if ui
-                        .add_enabled(source.validate().is_ok(), Button::new("Save PNG"))
-                        .clicked()
-                    {
-                        self.render(ui.ctx(), false);
-                    }
-                });
+            // Place the trailing actions in visual order for Tab and screen readers.
+            let source = self.render_scene();
+            let export = if source.background == crate::Background::Transparent {
+                "Export MOV"
+            } else {
+                "Export MP4"
+            };
+            let button_width = |label: &str| {
+                let text = ui.painter().layout_no_wrap(
+                    label.to_owned(),
+                    TextStyle::Button.resolve(ui.style()),
+                    MUTED,
+                );
+                (text.size().x + 2. * ui.spacing().button_padding.x)
+                    .ceil()
+                    .max(ui.spacing().interact_size.x)
+            };
+            let actions = button_width("Save PNG")
+                + button_width(export)
+                + 2. * ui.spacing().item_spacing.x
+                + 2.;
+            let key = self.prefs.keys.name(4);
+            let full = format!("Cinema   {key}");
+            let label = if !key.is_empty() && actions + button_width(&full) <= ui.available_width()
+            {
+                full.as_str()
+            } else {
+                "Cinema"
+            };
+            let tip = if key.is_empty() {
+                "Esc to return to the editor".to_owned()
+            } else {
+                format!("Cinema · {key}\nEsc to return to the editor")
+            };
+            ui.add_space((ui.available_width() - actions - button_width(label)).max(0.));
+            if ui.button(label).on_hover_text(tip).clicked() {
+                self.toggle(ui.ctx());
+            }
+            ui.add_enabled_ui(self.job.is_none() && !self.stale_import(), |ui| {
                 if ui
-                    .button(format!("Cinema   {}", self.prefs.keys.name(4)))
-                    .on_hover_text("Esc to return to the editor")
+                    .add_enabled(source.validate().is_ok(), Button::new("Save PNG"))
                     .clicked()
                 {
-                    self.toggle(ui.ctx());
+                    self.render(ui.ctx(), false);
+                }
+                if ui
+                    .add_enabled(
+                        source.video_ready().is_ok() && self.rate_error.is_none(),
+                        Button::new(RichText::new(export).strong().color(INK)).fill(MINT),
+                    )
+                    .clicked()
+                {
+                    self.render(ui.ctx(), true);
                 }
             });
         });

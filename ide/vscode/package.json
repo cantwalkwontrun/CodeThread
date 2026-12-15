@@ -2,7 +2,7 @@
   "name": "codethread-local",
   "displayName": "CodeThread",
   "description": "Visualise the active buffer, selected text or local project in the CodeThread desktop editor.",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/cantwalkwontrun/CodeThread.git", "directory": "ide/vscode" },
   "publisher": "codethread-local",

@@ -225,10 +225,25 @@ impl Studio {
             if Transport::Stop.clicked(ui, self.prefs.keys.name(1)) {
                 self.seek_frame(0);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.checkbox(&mut self.looping, "Loop");
+            ui.horizontal(|ui| {
+                let label = ui.painter().layout_no_wrap(
+                    "Loop".into(),
+                    TextStyle::Button.resolve(ui.style()),
+                    MUTED,
+                );
+                let space = ui.available_width()
+                    - label.size().x
+                    - ui.spacing().icon_width
+                    - ui.spacing().icon_spacing
+                    - ui.spacing().item_spacing.x;
+                let speed_width = if ui.text_style_height(&TextStyle::Button) > 16. {
+                    131.
+                } else {
+                    109.
+                };
+                ui.add_space((space - speed_width - 1.).max(0.));
                 ComboBox::from_id_salt("preview_rate")
-                    .width(109.)
+                    .width(speed_width.min(space).max(72.))
                     .selected_text(format!("Preview {}×", self.preview_rate))
                     .show_ui(ui, |ui| {
                         ui.label("Preview speed");
@@ -238,6 +253,7 @@ impl Studio {
                     })
                     .response
                     .on_hover_text("Preview speed · recording and export stay at normal speed");
+                ui.checkbox(&mut self.looping, "Loop");
             });
         });
         if let Some(j) = &self.job {
