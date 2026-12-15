@@ -137,6 +137,13 @@ impl Studio {
         self.playing = !self.playing;
         self.last = None;
     }
+    pub(super) fn status_issues(&self) -> [(&'static str, Option<String>); 3] {
+        [
+            ("Output", self.scene.video_ready().err()),
+            ("Frame rate", self.rate_error.clone()),
+            ("Preview", self.preview_error.clone()),
+        ]
+    }
     pub(super) fn transport(&mut self, ui: &mut Ui) {
         if self.take.is_some() {
             self.take_transport(ui);
@@ -248,12 +255,12 @@ impl Studio {
                     .show_ui(ui, |ui| {
                         ui.label("Preview speed");
                         for speed in [0.25, 0.5, 1., 1.5, 2.] {
-                            ui.selectable_value(&mut self.preview_rate, speed, format!("{speed}×"));
+                            ui.selectable_value(&mut self.preview_rate, speed, format!("{speed}×")).on_hover_text("Set the preview playback rate without changing the exported movie.");
                         }
                     })
                     .response
                     .on_hover_text("Preview speed · recording and export stay at normal speed");
-                ui.checkbox(&mut self.looping, "Loop");
+                ui.checkbox(&mut self.looping, "Loop").on_hover_text("Restart playback at the beginning when the preview reaches the end.");
             });
         });
         if let Some(j) = &self.job {
@@ -270,17 +277,23 @@ impl Studio {
                 } else {
                     ui.spinner();
                 }
-                if j.cancellable && !stopping && ui.button("Cancel").clicked() {
+                if j.cancellable
+                    && !stopping
+                    && ui
+                        .button("Cancel")
+                        .on_hover_text("Request cancellation of the current operation.")
+                        .clicked()
+                {
                     j.cancel.store(true, Ordering::Relaxed);
                 }
             });
         } else {
             ui.horizontal(|ui| {
-                if ui.button("Details").clicked() {
+                if ui.button("Status").on_hover_text("Read the full status message, preview and output warnings, and last saved location.").clicked() {
                     self.details_open = true;
                 }
                 if let Some(p) = &self.saved
-                    && ui.button("Open folder").clicked()
+                    && ui.button("Open folder").on_hover_text("Show the most recently saved file’s folder in Windows Explorer.").clicked()
                 {
                     let dir = if p.is_dir() {
                         Some(p.as_path())
@@ -291,12 +304,7 @@ impl Studio {
                         let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
                     }
                 }
-                let issue = self
-                    .scene
-                    .video_ready()
-                    .err()
-                    .or_else(|| self.rate_error.clone())
-                    .or_else(|| self.preview_error.clone());
+                let issue = self.status_issues().into_iter().find_map(|(_,w)|w);
                 let col = if issue.is_some() || self.error {
                     AMBER
                 } else {

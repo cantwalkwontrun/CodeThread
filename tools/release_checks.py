@@ -146,6 +146,9 @@ def verify_vsix(archive, source, version):
             or identity.get("Id") != meta["name"] or identity.get("Publisher") != meta["publisher"]
             or identity.get("Version") != version):
         raise ValueError("Wrong VSIX identity, version or entry point")
+    for key in ("contributes", "activationEvents", "capabilities", "engines"):
+        if meta.get(key) != expected.get(key):
+            raise ValueError(f"VSIX {key} differs from staged source")
     if archive.read("extension/extension.js") != (source / "extension.js").read_bytes():
         raise ValueError("VSIX extension.js differs from staged source")
 

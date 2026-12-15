@@ -1,5 +1,79 @@
 use super::*;
+#[derive(Clone)]
+struct RepositorySelection(std::sync::Weak<crate::structure::Profile>, usize);
+#[derive(Clone)]
+struct ImportFilter {
+    profile: std::sync::Weak<crate::structure::Profile>,
+    query: String,
+    matches: [Vec<usize>; 3],
+}
+impl ImportFilter {
+    fn new(w: &Workflow, q: &str) -> Self {
+        let p = &w.profile;
+        let local = &p.local;
+        let matching = |v: &str| v.to_lowercase().contains(q);
+        let files = |paths: &[String]| {
+            paths
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| matching(v).then_some(i))
+                .collect()
+        };
+        let links = p
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                (matching(local.paths.get(e.from)?) || matching(local.paths.get(e.to)?))
+                    .then_some(i)
+            })
+            .take(201)
+            .collect();
+        Self {
+            profile: Arc::downgrade(p),
+            query: q.into(),
+            matches: [files(&local.included), files(&local.excluded), links],
+        }
+    }
+}
 impl Studio {
+    pub(super) fn repository_highlight(ctx: &Context, w: &Workflow) -> Option<usize> {
+        ctx.data(|d| d.get_temp::<RepositorySelection>(Id::unique("preview repository")))
+            .filter(|v| v.0.ptr_eq(&Arc::downgrade(&w.profile)))
+            .map(|v| v.1)
+    }
+    fn repository_rows(ui: &mut Ui, w: &Workflow) {
+        let local = &w.profile.local;
+        if local.repositories.is_empty() {
+            return;
+        }
+        let id = Id::unique("preview repository");
+        let selected = Self::repository_highlight(ui.ctx(), w);
+        if selected.is_some()
+            && ui
+                .button("Clear repository highlight")
+                .on_hover_text("Restore normal strand intensity in the preview.")
+                .clicked()
+        {
+            ui.data_mut(|d| d.remove::<RepositorySelection>(id));
+        }
+        ui.collapsing("Repository breakdown",|ui|{
+            ui.small("Select a source to highlight its sampled strands in project modes. Exports stay unchanged.");
+            ScrollArea::vertical().id_salt("repo-stats").max_height(196.).show(ui,|ui|{
+                for (i,r) in local.repositories.iter().enumerate(){
+                    let revision=if r.revision.is_empty(){"No recorded revision"}else{&r.revision};
+                    let text=format!("{} · {revision}",r.name);
+                    if ui.add_enabled(r.modules>0, Button::selectable(selected==Some(i),text.as_str()).truncate())
+                        .on_hover_text(format!("{text}\nToggle preview highlight for strands originating here."))
+                        .on_disabled_hover_text("No non-empty source modules to highlight.").clicked(){
+                            ui.data_mut(|d|{if selected==Some(i){d.remove::<RepositorySelection>(id);}else{d.insert_temp(id,RepositorySelection(Arc::downgrade(&w.profile),i));}});
+                    }
+                    ui.small(format!("{} / {} files parsed · {} functions · {} links",r.parsed,r.included,r.functions,r.links));
+                }
+            });
+        }).header_response.on_hover_text("See files parsed, functions, inferred links and latest recorded changes for each source.");
+    }
+
     pub(super) fn background_controls(
         ui: &mut Ui,
         s: &mut Scene,
@@ -15,7 +89,16 @@ impl Studio {
                 (Picture, "Picture"),
                 (Transparent, "Transparent"),
             ] {
-                if ui.selectable_label(s.background == kind, name).clicked() {
+                if ui
+                    .selectable_label(s.background == kind, name)
+                    .on_hover_text(match kind {
+                        Vignette => "Shade the background towards the edges of the frame.",
+                        Solid => "Fill the background with one flat colour.",
+                        Picture => "Place an image behind the weave. Scene files embed a copy.",
+                        Transparent => "Remove the background for PNG or ProRes 4444 output.",
+                    })
+                    .clicked()
+                {
                     if kind == Picture && s.picture.is_none() {
                         pick = true;
                     } else {
@@ -37,7 +120,11 @@ impl Studio {
         }
         if s.background == Picture {
             ui.horizontal(|ui| {
-                if ui.button("Change image").clicked() {
+                if ui
+                    .button("Change image")
+                    .on_hover_text("Choose a replacement picture for the background.")
+                    .clicked()
+                {
                     pick = true;
                 }
                 for (kind, label) in [
@@ -45,7 +132,14 @@ impl Studio {
                     (Fit::Contain, "Fit"),
                     (Fit::Stretch, "Stretch"),
                 ] {
-                    ui.selectable_value(&mut s.fit, kind, label);
+                    ui.selectable_value(&mut s.fit, kind, label)
+                        .on_hover_text(match kind {
+                            Fit::Cover => "Fill the frame and crop any excess at the edges.",
+                            Fit::Contain => {
+                                "Show the entire picture without changing its proportions."
+                            }
+                            Fit::Stretch => "Stretch the picture to match the output dimensions.",
+                        });
                 }
             });
             value_reset(
@@ -60,8 +154,10 @@ impl Studio {
         pick
     }
     pub(super) fn git_controls(&mut self, ui: &mut Ui) {
-        ui.checkbox(&mut self.opt.ignore, "Respect .gitignore files");
-        ui.checkbox(&mut self.opt.include_vendor, "Include vendored source");
+        ui.checkbox(&mut self.opt.ignore, "Respect .gitignore files")
+            .on_hover_text("Skip files matched by project ignore rules on the next import.");
+        ui.checkbox(&mut self.opt.include_vendor, "Include vendored source")
+            .on_hover_text("Include third-party source folders normally skipped during analysis.");
         let live = !self.opt.branch.is_empty() || !self.opt.range.is_empty();
         let zip = self.source_tab == 0
             && self.pending.is_some()
@@ -79,12 +175,12 @@ impl Studio {
         CollapsingHeader::new(if live{"Git comparison · active"}else{"Git comparison"}).id_salt("git-compare").show(ui,|ui|{
         ui.small("Choose a Git folder or remote. Leave blank for working files or the remote default branch.");
         let l=ui.label("Branch");
-        ui.add(TextEdit::singleline(&mut self.opt.branch).hint_text("e.g. main")).labelled_by(l.id);
+        ui.add(TextEdit::singleline(&mut self.opt.branch).hint_text("e.g. main")).on_hover_text("Choose the Git branch to analyse. Leave blank for the default.").labelled_by(l.id);
         let l=ui.label("Commit range");
-        ui.add(TextEdit::singleline(&mut self.opt.range).hint_text("TO or FROM..TO, e.g. HEAD~10..HEAD")).labelled_by(l.id);
+        ui.add(TextEdit::singleline(&mut self.opt.range).hint_text("TO or FROM..TO, e.g. HEAD~10..HEAD")).on_hover_text("Enter an ending revision or two revisions separated by two dots to limit history.").labelled_by(l.id);
         ui.small("HEAD follows the selected branch. TO alone includes its full available history. FROM is excluded. Remote refs must be in the branch's recent history.");
-        if ui.button("Clear comparison").clicked(){self.opt.branch.clear();self.opt.range.clear();}
-    });
+        if ui.button("Clear comparison").on_hover_text("Remove the branch and revision filters for the next analysis.").clicked(){self.opt.branch.clear();self.opt.range.clear();}
+    }).header_response.on_hover_text("Limit the Git history used to calculate activity.");
     }
     pub(super) fn details(ui: &mut Ui, w: &Workflow, filter: &mut String) {
         let p = &w.profile;
@@ -95,7 +191,9 @@ impl Studio {
                 for scope in &local.scopes {
                     ui.small(scope);
                 }
-            });
+            })
+            .header_response
+            .on_hover_text("Inspect the revisions and history used to calculate activity.");
         }
         if !p.coverage.is_empty() {
             ui.label("Thread · retained / recorded");
@@ -120,6 +218,7 @@ impl Studio {
             }
             return;
         }
+        Self::repository_rows(ui, w);
         let included = if local.included.is_empty() {
             w.files as usize
         } else {
@@ -147,22 +246,36 @@ impl Studio {
         ui.add(TextEdit::singleline(filter).hint_text("Find files or links"))
             .on_hover_text("Filter imported files and links");
         let q = filter.trim().to_lowercase();
-        for (label, paths) in [
+        let filtered = (!q.is_empty()).then(|| {
+            let id = ui.scope_id().with("analysis results");
+            let cached = ui.data(|d| d.get_temp::<Arc<ImportFilter>>(id));
+            cached
+                .filter(|c| c.query == q && c.profile.ptr_eq(&Arc::downgrade(p)))
+                .unwrap_or_else(|| {
+                    let cache = Arc::new(ImportFilter::new(w, &q));
+                    ui.data_mut(|d| d.insert_temp(id, cache.clone()));
+                    cache
+                })
+        });
+        for (slot, (label, paths)) in [
             ("Included files", &local.included),
             ("Excluded files and folders", &local.excluded),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             ui.collapsing(label, |ui| {
-                let list = paths
-                    .iter()
-                    .filter(|v| q.is_empty() || v.to_lowercase().contains(&q))
-                    .collect::<Vec<_>>();
+                let list = filtered.as_ref().map(|v| &v.matches[slot]);
                 ScrollArea::vertical()
                     .max_height(138.)
                     .id_salt(label)
-                    .show_rows(ui, 20., list.len(), |ui, range| {
+                    .show_rows(ui, 20., list.map_or(paths.len(), Vec::len), |ui, range| {
                         for i in range {
-                            let name = list[i];
-                            if let Some(reason) = local.skip_reasons.get(name) {
+                            let name = &paths[list.map_or(i, |v| v[i])];
+                            if slot == 0 && local.empty_sources.contains(name) {
+                                let detail = format!("Empty source · {name}");
+                                ui.add(Label::new(&detail).truncate()).on_hover_text(detail);
+                            } else if let Some(reason) = local.skip_reasons.get(name) {
                                 let detail = format!("{reason} · {name}");
                                 ui.add(Label::new(&detail).truncate()).on_hover_text(detail);
                             } else {
@@ -171,22 +284,27 @@ impl Studio {
                             }
                         }
                     });
-            });
+            })
+            .header_response
+            .on_hover_text("Review file paths and the reasons files were included or skipped.");
         }
         ui.collapsing(format!("Inferred links · {}",p.edges.len()),|ui|{
         ui.small("Direct import paths and calls in the same file have stronger evidence. Other calls are estimates.");
         ScrollArea::vertical().max_height(170.).id_salt("edges").show(ui,|ui|{
-            let mut shown=0;
-            for e in &p.edges{
+
+            let indices=filtered.as_ref().map(|v|&v.matches[2]);
+            for i in 0..indices.map_or(p.edges.len(),Vec::len){
+                if i==200{ui.small("Showing 200 matches. Filter to narrow the list.");break}
+                let e=&p.edges[indices.map_or(i,|v|v[i])];
                 if let(Some(a),Some(b))=(local.paths.get(e.from),local.paths.get(e.to)){
-                    if !q.is_empty()&&!a.to_lowercase().contains(&q)&&!b.to_lowercase().contains(&q){continue}
+
                     let kind=if local.direct_imports.contains(&(e.from,e.to)){"Relative import"}else if e.imports>0{"Inferred import"}else if e.from==e.to{"Same file"}else{"Inferred"};
                     ui.label(format!("{kind} · {} calls\n{a} → {b}",e.calls));
-                    shown+=1;if shown>=200{ui.small("Showing 200 matches. Filter to narrow the list.");break}
+
                 }
             }
         });
-    });
+    }).header_response.on_hover_text("Inspect connections inferred from imports and calls in the source.");
     }
     pub(super) fn import_panel(&mut self, ui: &mut Ui) {
         if let Some(w) = &self.pending {
@@ -236,7 +354,7 @@ impl Studio {
                 ui.collapsing("Compare revisions",|ui|{
                     ComboBox::from_id_salt("branches").width(250.).selected_text(if self.opt.branch.is_empty(){"Current / default"}else{&self.opt.branch}).show_ui(ui,|ui|{
                         for b in std::iter::once(&String::new()).chain(&local.branches){
-                            if ui.selectable_value(&mut self.opt.branch,b.clone(),if b.is_empty(){"Current / default"}else{b}).changed(){self.opt.range.clear();}
+                            if ui.selectable_value(&mut self.opt.branch,b.clone(),if b.is_empty(){"Current / default"}else{b}).on_hover_text("Choose the branch used when reloading this comparison.").changed(){self.opt.range.clear();}
                         }
                     }).response.on_hover_text("Comparison branch");
                     let range=self.opt.range.trim();
@@ -245,8 +363,8 @@ impl Studio {
                     ui.horizontal(|ui|{
                         for (i,label) in ["From (excluded)","To (included)"].iter().enumerate(){
                             ComboBox::from_id_salt(("commit",i)).width(136.).selected_text(if pair[i].is_empty(){*label}else{&pair[i]}).show_ui(ui,|ui|{
-                                if i==0{ui.selectable_value(&mut pair[i],String::new(),"Full history");}
-                                else{ui.selectable_value(&mut pair[i],"HEAD".into(),"HEAD");}
+                                if i==0{ui.selectable_value(&mut pair[i],String::new(),"Full history").on_hover_text("Remove the revision range filter.");}
+                                else{ui.selectable_value(&mut pair[i],"HEAD".into(),"HEAD").on_hover_text("Use the current Git revision as the end of the range.");}
                                 for item in local.commits.iter().rev(){
                                     let id=item.split_whitespace().next().unwrap_or("");
                                     ui.selectable_value(&mut pair[i],id.to_owned(),id).on_hover_text(item);
@@ -260,8 +378,8 @@ impl Studio {
                             else{pair[1].clone()};
                     }
                     ui.small("Reload after choosing a branch to see its commits. Leave From empty for all available history through To.");
-                    rerun=ui.button("Reload comparison").clicked();
-                });
+                    rerun=ui.button("Reload comparison").on_hover_text("Analyse the selected revisions again and update the preview.").clicked();
+                }).header_response.on_hover_text("Compare activity between Git revisions before applying this import.");
             }
             let fresh = self.stamp.as_ref() == Some(&self.stamp());
             if !fresh {
@@ -272,17 +390,39 @@ impl Studio {
             }
             let (accept, discard) = ui
                 .horizontal_wrapped(|ui| {
-                    let accept = ui.add_enabled(fresh, Button::new("Use project")).clicked();
-                    if same_origin && ui.button("Reload").clicked() {
+                    let accept = ui
+                        .add_enabled(fresh, Button::new("Use project"))
+                        .on_hover_text(
+                            "Keep this import and its current edits as the active scene.",
+                        )
+                        .on_disabled_hover_text(
+                            "Keep this import and its current edits as the active scene.",
+                        )
+                        .clicked();
+                    if same_origin
+                        && ui
+                            .button("Reload")
+                            .on_hover_text("Read the source again and refresh this preview.")
+                            .clicked()
+                    {
                         rerun = true;
                     }
-                    (accept, ui.button("Discard").clicked())
+                    (
+                        accept,
+                        ui.button("Discard")
+                            .on_hover_text("Cancel this import and return to the previous scene.")
+                            .clicked(),
+                    )
                 })
                 .inner;
             if project {
                 ui.collapsing("Source files and analysis", |ui| {
                     Self::details(ui, w, &mut self.filter)
-                });
+                })
+                .header_response
+                .on_hover_text(
+                    "Inspect source files, exclusions and inferred connections for the preview.",
+                );
             } else {
                 Self::details(ui, w, &mut self.filter);
             }
@@ -336,15 +476,28 @@ impl Studio {
     pub(super) fn connect_ui(&mut self, ui: &mut Ui) {
         if self.receiver.is_some() {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Copy window code").clicked() {
+                if ui
+                    .button("Copy window code")
+                    .on_hover_text(
+                        "Copy the private code used to connect an editor to this window.",
+                    )
+                    .clicked()
+                {
                     self.copy_code();
                 }
-                if ui.button("Disconnect").clicked() {
+                if ui
+                    .button("Disconnect")
+                    .on_hover_text("Stop accepting updates from editors connected to this window.")
+                    .clicked()
+                {
                     self.receiver = None;
                     self.reveal = false;
                 }
             });
-            ui.checkbox(&mut self.reveal, "Reveal window code");
+            ui.checkbox(&mut self.reveal, "Reveal window code")
+                .on_hover_text(
+                    "Show the private connection code on screen. Keep it out of recordings.",
+                );
             if self.reveal
                 && let Some(r) = &self.receiver
             {
@@ -355,7 +508,11 @@ impl Studio {
                 );
             }
             ui.small("Keep this code private. Use CodeThreadConnect in Neovim or Connect to window in VS Code.");
-        } else if ui.button("Enable IDE refresh").clicked() {
+        } else if ui
+            .button("Enable IDE refresh")
+            .on_hover_text("Create a private window code for live updates from a local editor.")
+            .clicked()
+        {
             match crate::bridge::Receiver::enable(ui.ctx().clone()) {
                 Ok(r) => {
                     self.receiver = Some(r);
@@ -367,8 +524,8 @@ impl Studio {
     }
     pub(super) fn inspector(&mut self, ctx: &Context) {
         let mut open = true;
-        Window::new("Event inspector").open(&mut open).default_pos(pos2((ctx.content_rect().right()-434.).max(8.),84.)).default_height(350.).default_width(397.).vscroll(true).max_height(500.).show(ctx,|ui|{
-        if ui.button(if self.playing{"Freeze"}else{"Resume"}).clicked(){self.toggle_playback();}
+        Window::new("Event inspector").frame(Frame::window(&ctx.global_style()).inner_margin(18)).open(&mut open).default_pos(pos2((ctx.content_rect().right()-434.).max(8.),84.)).default_height(350.).default_width(397.).vscroll(true).max_height(500.).show(ctx,|ui|{dialogue_spacing(ui);
+        if ui.button(if self.playing{"Freeze"}else{"Resume"}).on_hover_text("Pause or resume playback while inspecting events.").clicked(){self.toggle_playback();}
         let s=&self.render_scene();
         let p=&s.workflow.profile;
 
@@ -382,19 +539,19 @@ impl Studio {
             ui.strong("Selected event");let last=pulses.len()-1;self.selected_event=self.selected_event.min(last);
             let mut seek=false;
             ui.horizontal(|ui|{
-                if ui.button("Previous").clicked(){self.selected_event=self.selected_event.saturating_sub(1);seek=true;}
+                if ui.button("Previous").on_hover_text("Select the preceding recorded event.").clicked(){self.selected_event=self.selected_event.saturating_sub(1);seek=true;}
                 let mut index=self.selected_event+1;
-                if ui.add(DragValue::new(&mut index).range(1..=last+1)).on_hover_text("Selected event number").changed(){self.selected_event=index-1;seek=true;}
+                if ui.add(DragValue::new(&mut index).range(1..=last+1)).on_hover_text("Enter the event number to pause and jump to its recorded time.").changed(){self.selected_event=index-1;seek=true;}
                 ui.label(format!("/ {}",last+1));
-                if ui.button("Next").clicked(){self.selected_event=(self.selected_event+1).min(last);seek=true;}
-                if ui.button("Locate").clicked(){seek=true;}
+                if ui.button("Next").on_hover_text("Select the next recorded event.").clicked(){self.selected_event=(self.selected_event+1).min(last);seek=true;}
+                if ui.button("Locate").on_hover_text("Jump to the selected event on the timeline.").clicked(){seek=true;}
             });
             let x=&pulses[self.selected_event];
             if seek{self.time=crate::mapping::locate(x,s) as f64/s.rate();self.last=None;self.playing=false;}
             if let Some(name)=names.get(self.selected_event){
                 if s.mode==Mode::Execution && let Some((label,meta))=name.rsplit_once("   ·   PID:TID ") {
                     ui.label(label);
-                    ui.collapsing("Recorded timing and identifiers",|ui|{ui.label(format!("PID:TID {meta}"));});
+                    ui.collapsing("Recorded timing and identifiers",|ui|{ui.label(format!("PID:TID {meta}"));}).header_response.on_hover_text("Show the original timestamps and execution identifiers.");
                 } else {ui.label(name);}
             }
             ui.label(format!("Lane {} · Mapped start {:.3} s · mapped duration {:.3} s",x.lane+1,x.start as f64*period,x.duration as f64*period));
@@ -413,7 +570,7 @@ impl Studio {
                 _=>names.get(e.source).cloned().unwrap_or_else(||format!("Event {} · module {}",e.source+1,e.target+1)),
             };
             let desc=desc.rsplit_once("   ·   PID:TID ").map_or(desc.as_str(),|(label,_)|label);
-            if ui.selectable_label(false,desc).clicked(){self.playing=false;self.selected_event=e.source;}
+            if ui.selectable_label(false,desc).on_hover_text("Pause playback and select this event for inspection.").clicked(){self.playing=false;self.selected_event=e.source;}
             let lane=if (s.mode==Mode::Obsidian&&(7.0..=9.).contains(&e.position)) || (s.mode==Mode::Architectural && !p.source_lanes.is_empty()){s.workflow.stream(e.lane).to_owned()}else{format!("Lane {}",e.lane+1)};
             ui.small(format!("{lane} · {} · mapped start {:.3} s · visible {:.3} s",if e.reverse!=s.reverse{"return"}else{"forward"},e.start as f64*period,e.duration as f64*period));
         }
@@ -439,6 +596,7 @@ impl Studio {
             ] {
                 if ui
                     .selectable_label(s.width == w && s.height == h, label)
+                    .on_hover_text("Set the output dimensions to this resolution.")
                     .clicked()
                 {
                     s.width = w;
@@ -450,22 +608,32 @@ impl Studio {
             let l = ui.label(crate::studio::controls_index::WIDTH);
             reveal(
                 &ui.add(DragValue::new(&mut s.width).range(64..=32768).speed(2.))
+                    .on_hover_text("Set the exported image width in pixels.")
                     .labelled_by(l.id),
                 crate::studio::controls_index::WIDTH,
             );
             let l = ui.label(crate::studio::controls_index::HEIGHT);
             reveal(
                 &ui.add(DragValue::new(&mut s.height).range(64..=32768).speed(2.))
+                    .on_hover_text("Set the exported image height in pixels.")
                     .labelled_by(l.id),
                 crate::studio::controls_index::HEIGHT,
             );
-            if ui.button("Swap").clicked() {
+            if ui
+                .button("Swap")
+                .on_hover_text("Exchange width and height to switch orientation.")
+                .clicked()
+            {
                 std::mem::swap(&mut s.width, &mut s.height);
             }
         });
         if !s.width.is_multiple_of(2) || !s.height.is_multiple_of(2) {
             ui.colored_label(AMBER, "Width and height must be even.");
-            if ui.button("Round up to even").clicked() {
+            if ui
+                .button("Round up to even")
+                .on_hover_text("Increase odd dimensions by one pixel for video encoding.")
+                .clicked()
+            {
                 s.width += s.width % 2;
                 s.height += s.height % 2;
             }
@@ -476,6 +644,9 @@ impl Studio {
             ui.spacing_mut().item_spacing.x = 3.;
             let edit = ui
                 .add(TextEdit::singleline(&mut self.rate).desired_width(116.))
+                .on_hover_text(
+                    "Enter frames per second as a number or fraction, then choose Apply.",
+                )
                 .labelled_by(l.id)
                 .on_hover_text("Enter a rate or fraction such as 30000/1001");
             reveal(&edit, crate::studio::controls_index::FPS);
@@ -507,7 +678,11 @@ impl Studio {
                         "60000/1001",
                         "120000/1001",
                     ] {
-                        if ui.selectable_label(s.rate_name() == r, r).clicked() {
+                        if ui
+                            .selectable_label(s.rate_name() == r, r)
+                            .on_hover_text("Set the output frame rate to this preset.")
+                            .clicked()
+                        {
                             s.set_rate(r).unwrap();
                             self.rate = r.into();
                             self.rate_error = None;
@@ -515,12 +690,18 @@ impl Studio {
                     }
                 })
                 .response
-                .labelled_by(l.id);
+                .labelled_by(l.id)
+                .on_hover_text("Choose a standard or fractional frame rate.");
 
             if edit.changed() {
                 self.rate_error = Some("Apply the new frame rate.".into());
             }
-            if ui.button("Apply").clicked() || edit.lost_focus() {
+            if ui
+                .button("Apply")
+                .on_hover_text("Apply the typed frame rate to the scene timeline.")
+                .clicked()
+                || edit.lost_focus()
+            {
                 self.rate_error = s.set_rate(&self.rate).err();
             }
         });
@@ -531,12 +712,14 @@ impl Studio {
             let l = ui.label(crate::studio::controls_index::SECONDS);
             reveal(
                 &ui.add(DragValue::new(&mut s.seconds).range(1..=3600))
+                    .on_hover_text("Set the duration of one animation cycle in seconds.")
                     .labelled_by(l.id),
                 crate::studio::controls_index::SECONDS,
             );
             let l = ui.label(crate::studio::controls_index::LOOPS);
             reveal(
                 &ui.add(DragValue::new(&mut s.repeats).range(1..=100))
+                    .on_hover_text("Repeat the same cycle this many times in the exported movie.")
                     .labelled_by(l.id),
                 crate::studio::controls_index::LOOPS,
             );
@@ -560,7 +743,13 @@ impl Studio {
             ui.small("CodeThread.mp4 · H.264 · lower CRF gives higher quality");
         } else {
             ui.small("CodeThread.mov · ProRes 4444 preserves transparency.");
-            if ui.button("Use solid background for MP4").clicked() {
+            if ui
+                .button("Use solid background for MP4")
+                .on_hover_text(
+                    "Replace transparency with the background colour so the movie can be encoded.",
+                )
+                .clicked()
+            {
                 s.background = crate::Background::Solid;
             }
         }
@@ -569,7 +758,11 @@ impl Studio {
         title(ui, "EXPORT PREFLIGHT");
         if self.batch.active() {
             ui.label("Finish or stop the render queue before starting another export.");
-            if ui.button("Show queue").clicked() {
+            if ui
+                .button("Show queue")
+                .on_hover_text("Open the render queue to manage jobs and resume interrupted work.")
+                .clicked()
+            {
                 self.page = Page::Queue;
             }
             return;
@@ -598,19 +791,37 @@ impl Studio {
         let mut ends = false;
         let mut sample = false;
         ui.horizontal_wrapped(|ui| {
-            test = ui.add_enabled(ready, Button::new("Test encode")).clicked();
+            test = ui
+                .add_enabled(ready, Button::new("Test encode"))
+                .on_hover_text("Encode a short sample to check FFmpeg and estimate export time.")
+                .on_disabled_hover_text(
+                    "Encode a short sample to check FFmpeg and estimate export time.",
+                )
+                .clicked();
             check = ui
                 .add_enabled(ready && s.count() >= 4, Button::new("Check loop"))
+                .on_hover_text("Check the motion at the end and beginning of the loop.")
+                .on_disabled_hover_text("Check the motion at the end and beginning of the loop.")
                 .clicked();
             sequence = ui
                 .add_enabled(
                     s.validate().is_ok() && self.rate_error.is_none(),
                     Button::new("PNG sequence"),
                 )
+                .on_hover_text("Save each frame as a separate PNG image.")
+                .on_disabled_hover_text("Save each frame as a separate PNG image.")
                 .clicked();
-            ends = ui.add_enabled(ready, Button::new("Compare ends")).clicked();
+            ends = ui
+                .add_enabled(ready, Button::new("Compare ends"))
+                .on_hover_text("Render the beginning and end of the loop for visual comparison.")
+                .on_disabled_hover_text(
+                    "Render the beginning and end of the loop for visual comparison.",
+                )
+                .clicked();
             sample = ui
                 .add_enabled(ready, Button::new("Render up to 2 s"))
+                .on_hover_text("Render a short sample using the current output settings.")
+                .on_disabled_hover_text("Render a short sample using the current output settings.")
                 .clicked();
         });
         for (i, result) in self.checks.iter().enumerate() {

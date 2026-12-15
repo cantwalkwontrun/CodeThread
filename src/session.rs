@@ -120,7 +120,35 @@ impl Preferences {
             for (name, value) in data.as_object_mut().unwrap() {
                 if base.get(name) == Some(value) {
                     *value = current[name].clone();
-                } else if name == "favourites" || name == "recent" {
+                } else if name == "locks" {
+                    let mut locks = self.locks.clone();
+                    locks
+                        .merge_changes(&serde_json::from_value(base[name].clone())?, &latest.locks);
+                    *value = serde_json::to_value(locks)?;
+                } else if name == "keys" {
+                    let bindings = value.as_object_mut().unwrap();
+                    for (action, key) in bindings.iter_mut() {
+                        if key == &base[name][action] {
+                            *key = current[name][action].clone();
+                        }
+                    }
+                    let mut used = std::collections::HashSet::new();
+                    for key in bindings
+                        .values()
+                        .filter_map(|k| k.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !used.insert(key) {
+                            self.keys = latest.keys.clone();
+                            if let Some(observed) = self.observed.as_mut() {
+                                observed["keys"] = current["keys"].clone();
+                            }
+                            return Err(std::io::Error::other(format!(
+                                "Shortcut {key} is already assigned in another window. Choose a different binding."
+                            )));
+                        }
+                    }
+                } else if matches!(name.as_str(), "favourites" | "recent" | "channels") {
                     // Retain other windows' additions, without resurrecting removals.
                     let prior = base[name].as_array().unwrap();
                     let remote = current[name].as_array().unwrap();
@@ -283,21 +311,24 @@ impl Studio {
     }
     pub(super) fn preferences(&mut self, ui: &mut Ui) {
         ui.menu_button("Options",|ui|{
+            ui.set_width(300.);
+            ScrollArea::vertical().max_height((ui.ctx().content_rect().height()-96.).max(100.)).show(ui,|ui|{
+            ui.spacing_mut().item_spacing.y=10.;
             let mut change=ui.checkbox(&mut self.prefs.paused,"Start paused").on_hover_text("Open on frame zero. Turn off to play on launch. Reduced motion always starts paused.").changed();
-            change|=ui.checkbox(&mut self.prefs.large,"Larger interface text").changed();
+            change|=ui.checkbox(&mut self.prefs.large,"Larger interface text").on_hover_text("Increase the editor’s text size without changing the exported labels.").changed();
             change|=ui.checkbox(&mut self.prefs.random_start,"Random shape on startup").on_hover_text("Uses unlocked shape controls. Reopening a saved scene takes priority.").changed();
-            change|=ui.checkbox(&mut self.prefs.restore,"Reopen last saved scene").changed();
-            ui.set_max_width(270.);
- change|=ui.checkbox(&mut self.prefs.history,"Remember recent scenes").changed();
+            change|=ui.checkbox(&mut self.prefs.restore,"Reopen last saved scene").on_hover_text("Load the last saved scene on startup when available.").changed();
+
+ change|=ui.checkbox(&mut self.prefs.history,"Remember recent scenes").on_hover_text("Keep a local list of recently opened scenes.").changed();
  if !self.prefs.history{self.prefs.recent.clear();}
- change|=ui.checkbox(&mut self.prefs.autosave,"Auto-recover every 45 seconds").changed();
- ui.small("Keeps eight recent local snapshots with project and picture data in Library.");
- change|=ui.checkbox(&mut self.prefs.contrast,"High contrast controls and text").changed();
- if ui.checkbox(&mut self.prefs.reduced,"Reduced motion").changed(){change=true;if self.prefs.reduced{self.playing=false;}}
- if ui.button("Check releases on GitHub").clicked()&&let Err(e)=std::process::Command::new("explorer.exe").arg("https://github.com/cantwalkwontrun/CodeThread/releases/latest").spawn(){self.note(Err(e.to_string()));}
- if ui.button("Keyboard shortcuts…").clicked(){self.page=Page::Shortcuts;ui.close();}
+ change|=ui.checkbox(&mut self.prefs.autosave,"Auto-recover every 45 seconds").on_hover_text("Save a local recovery copy every 45 seconds when the scene changes.").changed();
+ ui.small("Keeps the eight newest snapshots plus the latest for each session, including project and picture data.");
+ change|=ui.checkbox(&mut self.prefs.contrast,"High contrast controls and text").on_hover_text("Increase contrast for editor text and controls without affecting the render.").changed();
+ if ui.checkbox(&mut self.prefs.reduced,"Reduced motion").on_hover_text("Reduce motion in the editor interface.").changed(){change=true;if self.prefs.reduced{self.playing=false;}}
+ if ui.button("Check releases on GitHub").on_hover_text("Open the public GitHub releases page to check for updates.").clicked()&&let Err(e)=std::process::Command::new("explorer.exe").arg("https://github.com/cantwalkwontrun/CodeThread/releases/latest").spawn(){self.note(Err(e.to_string()));}
+ if ui.button("Keyboard shortcuts…").on_hover_text("Review, change or clear keyboard shortcuts.").clicked(){self.page=Page::Shortcuts;ui.close();}
             ui.small("Reopening stores the scene path on this PC. Scenes may contain project data and images.");
-            change|=ui.checkbox(&mut self.prefs.lock_seconds,"Keep elapsed time when retiming").changed();
+            change|=ui.checkbox(&mut self.prefs.lock_seconds,"Keep elapsed time when retiming").on_hover_text("Preserve elapsed time when changing timeline timing.").changed();
             if change{
                 self.prefs.apply(ui.ctx());
                 self.prefs.last=if self.prefs.restore {self.current_path.clone()}else{None};
@@ -306,7 +337,8 @@ impl Studio {
             ui.separator();
 
             ui.small("Use Tab and Shift+Tab to navigate. Right-click a parameter slider or focus it and press Alt+Backspace to reset.");
-        });
+            });
+        }).response.on_hover_text("Change startup, accessibility, recovery and shortcut preferences.");
     }
     pub(super) fn remember(&mut self, p: PathBuf) {
         self.current_path = Some(p.clone());
@@ -434,8 +466,7 @@ impl Studio {
     }
     pub(super) fn dialogs(&mut self, ctx: &Context) {
         if self.confirm.is_some() {
-            let m = Modal::new(Id::unique("unsaved")).show(ctx, |ui| {
-                ui.set_max_width(510.);
+            let m = dialogue(ctx, Id::unique("unsaved"), 510., |ui| {
                 ui.heading("Unsaved changes");
                 let pending = self.pending.is_some();
                 if let Some(w) = &self.pending {
@@ -465,11 +496,14 @@ impl Studio {
                 } else if !pending {
                     ui.label("Save your scene before continuing?");
                 }
+                ui.add_space(5.);
                 ui.horizontal_wrapped(|ui| {
                     if pending
                         && self.take.is_none()
                         && ui
                             .add_enabled(self.rate_error.is_none(), Button::new("Save current…"))
+                            .on_hover_text("Save the current scene before continuing.")
+                            .on_disabled_hover_text("Save the current scene before continuing.")
                             .clicked()
                     {
                         let a = self.confirm.take();
@@ -485,17 +519,28 @@ impl Studio {
                                     "Save as…"
                                 }),
                             )
+                            .on_hover_text("Save the current preview or scene to a chosen file.")
+                            .on_disabled_hover_text(
+                                "Save the current preview or scene to a chosen file.",
+                            )
                             .clicked()
                     {
                         let a = self.confirm.take();
                         self.save_scene(ctx, a);
                     }
-                    if ui.button("Discard changes").clicked()
+                    if ui
+                        .button("Discard changes")
+                        .on_hover_text("Continue without saving the edits in this window.")
+                        .clicked()
                         && let Some(a) = self.confirm.take()
                     {
                         self.proceed(ctx, a);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .button("Cancel")
+                        .on_hover_text("Return to editing without discarding your work.")
+                        .clicked()
+                    {
                         self.confirm = None;
                     }
                 });
@@ -506,10 +551,14 @@ impl Studio {
             self.last = None;
         }
         if let Some(path) = self.trace_offer.clone() {
-            let m = Modal::new(Id::unique("trace-offer")).show(ctx, |ui| {
+            let m = dialogue(ctx, Id::unique("trace-offer"), 420., |ui| {
                 ui.heading("Execution trace detected");
                 ui.label("Review this trace in Activity? Your scene will stay open.");
-                if ui.button("Import trace").clicked() {
+                if ui
+                    .button("Import trace")
+                    .on_hover_text("Read the suggested execution trace into the scene.")
+                    .clicked()
+                {
                     self.trace_offer = None;
                     self.page = Page::Activity;
                     self.source_tab = 3;
@@ -517,7 +566,11 @@ impl Studio {
                         project::trace(&path, || c.load(Ordering::Relaxed)).map(ResultKind::Preview)
                     });
                 }
-                if ui.button("Cancel").clicked() {
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Dismiss the trace suggestion.")
+                    .clicked()
+                {
                     self.trace_offer = None;
                 }
             });
@@ -526,20 +579,24 @@ impl Studio {
             }
         }
         if self.details_open && !self.cinema {
-            let source = self.render_scene();
+            let issues = self.status_issues();
             Window::new("Status details")
+                .frame(Frame::window(&ctx.global_style()).inner_margin(18))
                 .open(&mut self.details_open)
                 .default_width(420.)
                 .vscroll(true)
                 .show(ctx, |ui| {
+                    dialogue_spacing(ui);
+                    for (category, warning) in
+                        issues.into_iter().filter_map(|(c, w)| w.map(|w| (c, w)))
+                    {
+                        ui.strong(category);
+                        ui.colored_label(AMBER, warning);
+                    }
+                    ui.strong("Latest message");
                     ui.label(&self.note);
-                    if let Err(e) = source.video_ready() {
-                        ui.colored_label(AMBER, e);
-                    }
-                    if let Some(e) = &self.preview_error {
-                        ui.colored_label(AMBER, e);
-                    }
                     if let Some(p) = &self.saved {
+                        ui.strong("Last saved location");
                         ui.label(p.display().to_string());
                     }
                 });
@@ -595,12 +652,13 @@ impl Studio {
         } else if page == Page::Shape {
             s.visual.auto_frame = s.mode != Mode::Obsidian && !s.fixed_weave;
             s.visual.framing_edited = false;
-            s.visual.family = src.visual.family;
-            s.visual.winding = src.visual.winding;
-            s.visual.frequency = src.visual.frequency;
-            s.visual.offset = src.visual.offset;
-            s.visual.harmonic = src.visual.harmonic;
-            s.visual.amplitude = src.visual.amplitude;
+            let gpu = std::mem::take(&mut s.visual.gpu);
+            let budget = s.visual.budget;
+            let auto_frame = s.visual.auto_frame;
+            s.visual = src.visual.clone();
+            s.visual.gpu = gpu;
+            s.visual.budget = budget;
+            s.visual.auto_frame = auto_frame;
             copy!(
                 filaments,
                 samples,
@@ -646,9 +704,6 @@ impl Studio {
                 reverse
             );
         } else {
-            s.visual.taper = src.visual.taper;
-            s.visual.grade = src.visual.grade;
-            s.visual.contrast = src.visual.contrast;
             copy!(palette, thread, exposure, bloom, energy);
             self.palettes.loaded(&s.palette);
         }
@@ -870,4 +925,98 @@ fn independent_windows_preserve_privacy_and_unrelated_changes() {
     std::fs::write(&path, "{").unwrap();
     let p = Preferences::load_at(&path).0;
     assert!(!p.autosave && p.favourites.is_empty());
+}
+
+#[test]
+fn merge_collection_edits_and_reject_shortcut_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prefs.json");
+    let mut a = Preferences::load_at(&path).0;
+    let mut b = Preferences::load_at(&path).0;
+    a.channels.push(3);
+    b.channels.push(9);
+    a.locks.set(Field::Seed, true);
+    b.locks.set(Field::Scale, true);
+    a.keys = serde_json::from_str(r#"{"play":"F6"}"#).unwrap();
+    b.keys = serde_json::from_str(r#"{"stop":"F7"}"#).unwrap();
+    a.save_at(&path).unwrap();
+    b.save_at(&path).unwrap();
+    assert!(b.channels.contains(&3) && b.channels.contains(&9));
+    assert!(b.locks.locked(Field::Seed) && b.locks.locked(Field::Scale));
+    assert_eq!((b.keys.name(0), b.keys.name(1)), ("F6", "F7"));
+    a.keys = serde_json::from_str(r#"{"play":"F7"}"#).unwrap();
+    assert!(a.save_at(&path).is_err());
+    assert_eq!(a.keys.name(0), "F6");
+    a.autosave = true;
+    a.save_at(&path).unwrap();
+    assert!(Preferences::load_at(&path).0.autosave);
+    assert_eq!(Preferences::load_at(&path).0.keys.name(0), "F6");
+}
+
+#[test]
+fn close_dialogue_spacing_and_status() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let _adapter = crate::gpu::test_adapter();
+    let mut studio = Studio::new().unwrap();
+    studio.confirm = Some(Action::Exit);
+    let mut h = Harness::builder()
+        .with_size(vec2(640., 360.))
+        .with_context_setup(|ctx| {
+            theme(ctx);
+            Preferences {
+                large: true,
+                ..Default::default()
+            }
+            .apply(ctx);
+        })
+        .with_accessibility_check(true)
+        .wgpu()
+        .build_ui_state(
+            |ui, a: &mut Studio| {
+                a.transport(ui);
+                a.dialogs(ui.ctx());
+            },
+            studio,
+        );
+    h.run();
+    let discard = h.get_by_label("Discard changes").rect();
+    let cancel = h.get_by_label("Cancel").rect();
+    assert!(cancel.right() <= 640. && cancel.bottom() <= 360.);
+    assert!(cancel.left() - discard.right() >= 10. || cancel.top() - discard.bottom() >= 10.);
+    if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
+        let mut png = png::Encoder::new(
+            std::fs::File::create(PathBuf::from(dir).join("close-dialogue.png")).unwrap(),
+            640,
+            360,
+        );
+        png.set_color(png::ColorType::Rgba);
+        png.write_header()
+            .unwrap()
+            .write_image_data(&h.render().unwrap())
+            .unwrap();
+    }
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(h.state().confirm.is_none());
+    h.state_mut().rate_error = Some("Review pending rate".into());
+    h.state_mut().preview_error = Some("Preview unavailable".into());
+    h.get_by_label("Status").hover();
+    h.run_steps(40);
+    if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
+        let mut png = png::Encoder::new(
+            std::fs::File::create(PathBuf::from(dir).join("hover-status.png")).unwrap(),
+            640,
+            360,
+        );
+        png.set_color(png::ColorType::Rgba);
+        png.write_header()
+            .unwrap()
+            .write_image_data(&h.render().unwrap())
+            .unwrap();
+    }
+    h.get_by_label("Status").click();
+    h.run();
+    assert!(h.state().details_open);
+    assert!(h.query_all_by_label("Frame rate").next().is_some());
+    assert!(h.query_all_by_label("Preview unavailable").next().is_some());
 }

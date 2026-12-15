@@ -310,11 +310,12 @@ impl PalettePanel {
                 .selected_text(GROUPS[self.group])
                 .show_ui(ui, |ui| {
                     for (i, name) in GROUPS.iter().enumerate() {
-                        ui.selectable_value(&mut self.group, i, *name);
+                        ui.selectable_value(&mut self.group, i, *name)
+                            .on_hover_text("Choose a palette category to browse.");
                     }
                 })
                 .response
-                .on_hover_text("Colour collection");
+                .on_hover_text("Choose which collection of colour sets to browse.");
             if old != self.group {
                 self.remove = None;
                 if self.group == 6 {
@@ -375,20 +376,31 @@ impl PalettePanel {
         if self.group == 6
             && let Some(s) = visible.iter().find(|s| s.colours == *p)
             && self.remove.is_none()
-            && ui.small_button("Remove saved set").clicked()
+            && ui
+                .small_button("Remove saved set")
+                .on_hover_text("Request deletion of this saved colour set.")
+                .clicked()
         {
             self.remove = Some(s.name.clone());
         }
         if let Some(name) = self.remove.clone() {
             ui.label(format!("Remove {name} from Saved?"));
             ui.horizontal(|ui| {
-                if ui.button("Remove").clicked() {
+                if ui
+                    .button("Remove")
+                    .on_hover_text("Delete this saved palette from the local library.")
+                    .clicked()
+                {
                     if let Err(e) = self.delete(&name) {
                         self.error = e;
                     }
                     self.remove = None;
                 }
-                if ui.button("Keep").clicked() {
+                if ui
+                    .button("Keep")
+                    .on_hover_text("Cancel deletion and keep the saved palette.")
+                    .clicked()
+                {
                     self.remove = None;
                 }
             });
@@ -398,7 +410,7 @@ impl PalettePanel {
         let mut rgb = p[i];
         if ui
             .color_edit_button_srgb(&mut rgb)
-            .on_hover_text(ROLES[i])
+            .on_hover_text(format!("Open the colour picker for {}.", ROLES[i]))
             .changed()
         {
             let mut next = *p;
@@ -445,7 +457,13 @@ impl PalettePanel {
                         },
                     )
                     .inner;
-                let response = field.response.response.labelled_by(role_label.inner.id);
+                let response = field
+                    .response
+                    .response
+                    .labelled_by(role_label.inner.id)
+                    .on_hover_text(format!(
+                        "Enter a six-digit hex colour for {role} and press Enter."
+                    ));
                 if response.gained_focus() {
                     use eframe::egui::text::{CCursor, CCursorRange};
                     field.state.cursor.set_char_range(Some(CCursorRange::two(
@@ -483,7 +501,11 @@ impl PalettePanel {
             {
                 ui.ctx().copy_text(share(p));
             }
-            if ui.button("Paste set").clicked() {
+            if ui
+                .button("Paste set")
+                .on_hover_text("Paste a set of colour values from the clipboard for review.")
+                .clicked()
+            {
                 self.paste = Some(String::new());
                 self.save_name = None;
                 self.error.clear();
@@ -499,7 +521,11 @@ impl PalettePanel {
             .on_hover_text("Palette hex values");
             let mut close = false;
             ui.horizontal(|ui| {
-                if ui.button("Apply colours").clicked() {
+                if ui
+                    .button("Apply colours")
+                    .on_hover_text("Apply the parsed palette to this scene.")
+                    .clicked()
+                {
                     if let Some(next) = parse_set(&text) {
                         self.history.apply(p, next, None);
                         close = true;
@@ -508,7 +534,11 @@ impl PalettePanel {
                         self.error = "Enter nine hex values separated by spaces or commas.".into();
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Close the palette import without applying colours.")
+                    .clicked()
+                {
                     close = true;
                     self.error.clear();
                 }
@@ -536,6 +566,7 @@ impl PalettePanel {
         ui.horizontal(|ui| {
             if ui
                 .selectable_value(&mut self.editing, false, "Colour sets")
+                .on_hover_text("Browse built-in and saved palettes.")
                 .clicked()
             {
                 self.draft = None;
@@ -545,11 +576,16 @@ impl PalettePanel {
             }
             if ui
                 .selectable_value(&mut self.editing, true, "Edit colours")
+                .on_hover_text("Edit the individual colours in this palette.")
                 .clicked()
             {
                 self.remove = None;
             }
-            if ui.button("Save set").clicked() {
+            if ui
+                .button("Save set")
+                .on_hover_text("Save the current palette under a new name.")
+                .clicked()
+            {
                 self.save_name = Some(String::new());
                 self.paste = None;
                 self.error.clear();
@@ -566,7 +602,10 @@ impl PalettePanel {
                             .desired_width(148.),
                     )
                     .on_hover_text("Colour set name");
-                if ui.button("Save").clicked()
+                if ui
+                    .button("Save")
+                    .on_hover_text("Store this named set locally.")
+                    .clicked()
                     || r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
                 {
                     match self.store(&name, *p) {
@@ -574,7 +613,11 @@ impl PalettePanel {
                         Err(e) => self.error = e,
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Cancel saving the palette.")
+                    .clicked()
+                {
                     close = true;
                     self.error.clear();
                 }
@@ -599,7 +642,14 @@ impl PalettePanel {
                 } else {
                     !self.history.redo.is_empty()
                 };
-                if ui.add_enabled(available, Button::new(label)).clicked() {
+                if ui
+                    .add_enabled(available, Button::new(label))
+                    .on_hover_text("Step backwards or forwards through recent colour changes.")
+                    .on_disabled_hover_text(
+                        "Step backwards or forwards through recent colour changes.",
+                    )
+                    .clicked()
+                {
                     self.history.travel(p, undo);
                     self.follow(p);
                     self.draft = None;
@@ -607,7 +657,11 @@ impl PalettePanel {
                     self.error.clear();
                 }
             }
-            if ui.button("Restore colours").clicked() {
+            if ui
+                .button("Restore colours")
+                .on_hover_text("Restore the original Obsidian Weave colours.")
+                .clicked()
+            {
                 self.history.apply(p, self.sets[0].colours, None);
                 self.group = 0;
                 self.draft = None;

@@ -70,6 +70,9 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_extension(self):
         meta = dict(version="1", publisher="local", name="bridge", main="./extension.js")
+        meta.update(contributes={"commands": [{"command": "bridge.open"}]},
+                    activationEvents=["onCommand:bridge.open"],
+                    capabilities={"untrustedWorkspaces": {"supported": False}})
         (self.stage / "package.json").write_text(json.dumps(meta))
         (self.stage / "extension.js").write_bytes(b"latest")
 
@@ -84,6 +87,9 @@ class ReleaseChecks(unittest.TestCase):
                 verify_vsix(z, self.stage, "1")
 
         check([b"latest"])
+        for change in [dict(contributes={"commands": []}), dict(activationEvents=[]),
+                       dict(capabilities={}), dict(engines={"vscode":"*"})]:
+            self.assertRaises(ValueError, check, [b"latest"], **change)
         for scripts in [[], [b"old"], [b"latest", b"latest"]]:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)

@@ -1,5 +1,4 @@
 use super::*;
-use std::io::{self, Write};
 
 const WIDTH: u32 = 512;
 const HEIGHT: u32 = 320;
@@ -9,62 +8,6 @@ pub(super) struct Proof {
     result: Option<(TextureHandle, Box<Scene>, u32, [u32; 2])>,
 }
 
-// Renderer::stream may split a frame at any byte. Only keep the intersecting
-// spans of up to HEIGHT rows, never a full output-size image.
-struct Crop {
-    stride: usize,
-    start: usize,
-    width: usize,
-    height: usize,
-    consumed: usize,
-    bytes: Vec<u8>,
-}
-impl Crop {
-    fn new(width: u32, height: u32, [x, y]: [u32; 2]) -> Self {
-        let stride = width as usize * 4;
-        let w = width.min(WIDTH) as usize;
-        let h = height.min(HEIGHT) as usize;
-        Self {
-            stride,
-            start: y as usize * stride + x as usize * 4,
-            width: w,
-            height: h,
-            consumed: 0,
-            bytes: Vec::with_capacity(w * h * 4),
-        }
-    }
-    fn image(self) -> Result<ColorImage, String> {
-        if self.bytes.len() != self.width * self.height * 4 {
-            return Err("Incomplete output crop".into());
-        }
-        Ok(ColorImage::from_rgba_unmultiplied(
-            [self.width, self.height],
-            &self.bytes,
-        ))
-    }
-}
-impl Write for Crop {
-    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
-        let end = self.consumed + chunk.len();
-        for row in self.consumed.saturating_sub(self.start) / self.stride..self.height {
-            let left = self.start + row * self.stride;
-            if left >= end {
-                break;
-            }
-            let a = left.max(self.consumed);
-            let b = (left + self.width * 4).min(end);
-            if a < b {
-                self.bytes
-                    .extend_from_slice(&chunk[a - self.consumed..b - self.consumed]);
-            }
-        }
-        self.consumed = end;
-        Ok(chunk.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 impl Studio {
     pub(super) fn proof_ready(
         &mut self,
@@ -123,7 +66,7 @@ impl Studio {
                     .filter(|&f| ready && (self.playing || f == self.frame()));
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(shown.is_some(), Button::new("Render detail"))
+                        .add_enabled(shown.is_some(), Button::new("Render detail")).on_hover_text("Render the selected area of the displayed frame at output resolution.")
                         .on_disabled_hover_text(
                             "Wait for the current preview and resolve any output errors.",
                         )
@@ -135,13 +78,13 @@ impl Studio {
                         self.proof.result = None;
                         self.proof.origin = Some(origin);
                         self.start(ui.ctx(), "Rendering detail", 0, move |_, cancel| {
-                            let mut crop = Crop::new(scene.width, scene.height, origin);
-                            Renderer::for_adapter(&scene.visual.gpu)?
-                                .stream(&scene, frame, &mut crop, cancel)?;
-                            Ok(ResultKind::Proof(crop.image()?, scene, frame))
+                            let (w,h)=(scene.width.min(WIDTH),scene.height.min(HEIGHT));
+                            let data = Renderer::for_adapter(&scene.visual.gpu)?.proof(&scene,frame,cancel,[origin[0],origin[1],w,h])?;
+                            let image = ColorImage::from_rgba_unmultiplied([w as usize,h as usize],&data);
+                            Ok(ResultKind::Proof(image, scene, frame))
                         });
                     }
-                    let centre_button = ui.button("Centre crop");
+                    let centre_button = ui.button("Centre crop").on_hover_text("Move the inspection area to the middle of the frame.");
                     reveal(&centre_button, "Centre crop");
                     if centre_button.clicked() {
                         origin = centre;
@@ -169,29 +112,6 @@ impl Studio {
                             );
                         });
                 }
-            });
+            }).header_response.on_hover_text("Inspect a small area at final output resolution, one image pixel per output pixel.");
     }
-}
-#[test]
-fn crop_handles_split_rows_and_non_aligned_chunks() {
-    let mut crop = Crop::new(519, 325, [7, 5]);
-    let bytes = (0..519 * 325 * 4)
-        .map(|n| (n % 251) as u8)
-        .collect::<Vec<_>>();
-    for part in bytes.chunks(173) {
-        crop.write_all(part).unwrap();
-    }
-    let expected = bytes
-        .as_chunks::<{ 519 * 4 }>()
-        .0
-        .iter()
-        .skip(5)
-        .flat_map(|row| row[28..].iter().copied())
-        .collect::<Vec<_>>();
-    assert_eq!(crop.bytes.len(), 512 * 320 * 4);
-    assert!(crop.bytes == expected);
-    assert_eq!(crop.image().unwrap().resolution(), [512, 320]);
-    let mut small = Crop::new(64, 64, [0, 0]);
-    small.write_all(&bytes[..64 * 64 * 4]).unwrap();
-    assert_eq!(small.image().unwrap().resolution(), [64, 64]);
 }

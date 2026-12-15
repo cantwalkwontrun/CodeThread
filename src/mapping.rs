@@ -163,7 +163,8 @@ impl Scene {
                 t.get_or_insert(p.functions[target].module);
             }
         }
-        (0..self.filaments as usize)
+        let mut highlighted = Vec::new();
+        let mut values: Vec<_> = (0..self.filaments as usize)
             .map(|i| {
                 let fid = crate::live::function(p, i, self.filaments as usize, focus);
                 let f = p.functions.get(fid);
@@ -200,9 +201,25 @@ impl Scene {
                     Some(_) => 0.05,
                     None => heat.get(from).map_or(gain.min(3.), |v| 4. + 2. * v),
                 };
+                if let Some(id) = self.preview_repository
+                    && p.local.module_repository.get(from) == Some(&id)
+                {
+                    highlighted.push(i);
+                }
                 [home, target as f32 / n as f32, weight, turn]
             })
-            .collect()
+            .collect();
+        // A tiny project in a reduced sample may own no visible strand.
+        // Preserve the normal image instead of dimming the whole weave.
+        if !highlighted.is_empty() {
+            for strand in &mut values {
+                strand[2] = 0.05;
+            }
+            for i in highlighted {
+                values[i][2] = 7.;
+            }
+        }
+        values
     }
     pub fn traffic(&self, phase: f32) -> Vec<Event> {
         let p = &self.workflow.profile;

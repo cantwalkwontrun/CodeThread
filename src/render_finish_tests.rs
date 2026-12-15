@@ -36,7 +36,7 @@ fn overlay_linear_and_straight_alpha() {
         (&mut png, 8, false),
         (&mut exr, 8, true),
     ] {
-        d.blend(&s.finish.labels, data, 90, bpp, hdr).unwrap();
+        d.blend(&s.finish.labels, data, 90, bpp, hdr, None).unwrap();
         assert_eq!(data[0], 0);
     }
     let i = 160;
@@ -257,5 +257,76 @@ fn effects_resolution_matrix() {
             out.bytes,
             fraction * 100.
         );
+    }
+}
+
+#[test]
+fn proof_matches_output_and_grain_holds_across_frames() {
+    let _lock = crate::gpu::test_adapter();
+    let mut r = Renderer::new().unwrap();
+    let mut s = Scene {
+        width: 2048,
+        height: 1440,
+        bloom: 0.,
+        ..Default::default()
+    };
+    s.visual.budget = 192;
+    s.finish.fx.enabled = true;
+    s.finish.fx.levels = [0., 0., 0., 0., 0., 1., 0.];
+    s.finish.fx.grain_hold = 2;
+    let cancel = AtomicBool::new(false);
+    assert!(work_estimate(&s).contains("4 tiles"));
+    crate::live::apply(
+        &mut s,
+        crate::activity::from_buffer("fn draw() {}", "draw.rs").unwrap(),
+    );
+    add_pin(&mut s);
+    for halation in [0., 0.5] {
+        s.finish.fx.levels[4] = halation;
+        let full = r.draw(&s, 3).unwrap();
+        for [x, y] in [[0, 0], [900, 700], [1520, 1100]] {
+            let region = r.proof(&s, 3, &cancel, [x, y, 512, 320]).unwrap();
+            let expected = (y..y + 320)
+                .flat_map(|row| {
+                    let start = ((row * s.width + x) * 4) as usize;
+                    full[start..start + 512 * 4].iter().copied()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(region.len(), expected.len());
+            assert!(region == expected);
+        }
+    }
+    let image = r.draw(&s, 1).unwrap();
+    s.finish.fx.grain_hold = 1;
+    assert!(image != r.draw(&s, 1).unwrap());
+    assert!(r.draw(&s, 0).unwrap() == r.draw(&s, s.count()).unwrap());
+
+    s.width = 480;
+    s.height = 270;
+    s.fps = 1000;
+    s.speed = 0.125;
+    s.seconds = 3600;
+    s.finish.fx.levels[4] = 0.;
+    let late = r.draw(&s, 1 << 24).unwrap();
+    assert!(late != r.draw(&s, (1 << 24) + 1).unwrap());
+    assert_eq!(s.count(), 28_800_000);
+}
+
+#[test]
+fn direct_composite_matches_negligible_bloom() {
+    let _lock = crate::gpu::test_adapter();
+    let mut r = Renderer::new().unwrap();
+    let mut s = Scene {
+        width: 480,
+        height: 270,
+        ..Default::default()
+    };
+    for enabled in [false, true] {
+        s.finish.fx.enabled = enabled;
+        s.finish.fx.levels = [0.5, 0., 0., 0., 0., 0., 0.];
+        s.bloom = 0.;
+        let direct = r.draw(&s, 5).unwrap();
+        s.bloom = 1e-20;
+        assert!(direct == r.draw(&s, 5).unwrap());
     }
 }

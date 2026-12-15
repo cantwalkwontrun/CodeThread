@@ -85,6 +85,7 @@ fn transfer(mut input: impl Read, mut out: impl Write, cancel: &AtomicBool) -> R
     }
 }
 
+#[cfg(test)]
 fn digest(path: &Path) -> Result<u64, String> {
     transfer(regular(path)?, io::sink(), &AtomicBool::new(false))
 }
@@ -108,12 +109,16 @@ fn font_digest(scene: &Scene) -> Option<u64> {
     Some(*DIGEST ^ l.font as u64)
 }
 pub(super) fn prepare(folder: &Path, scene: &Scene, plan: Plan) -> Result<Job, String> {
+    plan.validate(scene)?;
     let staging = tempfile::Builder::new()
         .prefix("CodeThread-")
         .tempdir_in(folder)
         .map_err(err)?;
     let path = staging.path();
-    export::save(&path.join(SCENE), scene)?;
+    let mut scene_digest = OFFSET;
+    export::save_with(&path.join(SCENE), scene, |bytes| {
+        scene_digest = extend(scene_digest, bytes)
+    })?;
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(err)?;
     let manifest = Manifest {
@@ -121,7 +126,7 @@ pub(super) fn prepare(folder: &Path, scene: &Scene, plan: Plan) -> Result<Job, S
         version: env!("CARGO_PKG_VERSION").into(),
         plan,
         font_digest: font_digest(scene),
-        scene_digest: digest(&path.join(SCENE))?,
+        scene_digest,
     };
     let bytes = serde_json::to_vec(&manifest).map_err(err)?;
     export::write_new(&path.join(MANIFEST), |file| {
@@ -165,6 +170,25 @@ pub(super) fn restore(
     path: &Path,
     queued: Option<(&Job, &AtomicBool)>,
 ) -> Result<(Scene, Plan, u64), String> {
+    let (scene, manifest, identity) = snapshot(path, queued)?;
+    compatible(&manifest, &scene)?;
+    Ok((scene, manifest.plan, identity))
+}
+fn compatible(m: &Manifest, scene: &Scene) -> Result<(), String> {
+    if m.version != env!("CARGO_PKG_VERSION") {
+        return Err("Different render version. Use Requeue as new to preserve the original job and render a fresh copy.".into());
+    }
+    if m.font_digest != font_digest(scene) {
+        return Err(
+            "Checkpoint typeface differs. Restore the original font or use Requeue as new.".into(),
+        );
+    }
+    Ok(())
+}
+fn snapshot(
+    path: &Path,
+    queued: Option<(&Job, &AtomicBool)>,
+) -> Result<(Scene, Manifest, u64), String> {
     let file = regular(&path.join(MANIFEST))
         .map_err(|e| format!("Choose a CodeThread job folder containing job.json. {e}"))?;
     if file.metadata().map_err(err)?.len() > 4096 {
@@ -185,19 +209,39 @@ pub(super) fn restore(
         cancel: queued.map(|(_, c)| c),
     };
     let scene = export::load_reader(&mut reader)?;
-    if m.version != env!("CARGO_PKG_VERSION") || reader.hash != m.scene_digest {
+    if reader.hash != m.scene_digest {
         return Err(
-            "Checkpoint version or scene changed. Queue a fresh render to avoid mixing frames."
-                .into(),
+            "Checkpoint scene changed. Open the saved scene separately to review it.".into(),
         );
     }
     m.plan.validate(&scene)?;
-    if m.font_digest != font_digest(&scene) {
-        return Err(
-            "Checkpoint typeface differs. Restore the original font or queue a new render.".into(),
-        );
+    Ok((scene, m, identity))
+}
+
+fn completed_movie(path: &Path, plan: Plan, scene: &Scene) -> Result<Option<PathBuf>, String> {
+    let movie = path.join(movie_name(scene));
+    Ok((plan.format == Format::Movie && movie.try_exists().map_err(err)?).then_some(movie))
+}
+
+fn available(path: &Path, plan: Plan, scene: &Scene) -> Result<(), String> {
+    if completed_movie(path, plan, scene)?.is_some() {
+        return Err("Movie present. Open the job folder or use Requeue as new.".into());
     }
-    Ok((scene, m.plan, identity))
+    Ok(())
+}
+
+pub(super) fn recover_job(path: PathBuf, fresh: bool) -> Result<Job, String> {
+    let (s, m, identity) = snapshot(&path, None)?;
+    if fresh {
+        return prepare(path.parent().ok_or("Missing parent folder")?, &s, m.plan);
+    }
+    compatible(&m, &s)?;
+    available(&path, m.plan, &s)?;
+    Ok(Job {
+        identity,
+        path,
+        label: format!("Recovered · {}", m.plan.label(&s)),
+    })
 }
 
 fn frame_path(path: &Path, plan: Plan, i: u32) -> PathBuf {
@@ -228,12 +272,18 @@ pub(super) fn discover(folder: &Path) -> Result<Vec<SavedJob>, String> {
             return Err("More than 128 job folders. Recover individual jobs instead.".into());
         }
         let mut resumable = false;
-        let label = match restore(&path, None) {
+        let mut requeue = false;
+        let mut movie = None;
+        let label = match snapshot(&path, None) {
             Err(msg) => format!("Unavailable · {msg}"),
-            Ok((scene, plan, _)) => {
-                resumable = plan.format != Format::Movie || !path.join(movie_name(&scene)).exists();
-                let status = if !resumable {
-                    "Movie present"
+            Ok((scene, m, _)) => {
+                requeue = true;
+                let plan = m.plan;
+                movie = completed_movie(&path, plan, &scene).ok().flatten();
+                let issue = compatible(&m, &scene).and_then(|_| available(&path, plan, &scene));
+                resumable = issue.is_ok();
+                let status = if let Err(ref reason) = issue {
+                    reason.as_str()
                 } else if frame_path(&path, plan, plan.checkpoint_count(&scene) - 1).exists() {
                     "Last checkpoint present"
                 } else if frame_path(&path, plan, 0).exists() {
@@ -248,11 +298,133 @@ pub(super) fn discover(folder: &Path) -> Result<Vec<SavedJob>, String> {
             path,
             label,
             resumable,
+            requeue,
+            movie,
         });
     }
     jobs.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(jobs)
 }
+#[cfg(windows)]
+fn free_mib(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // The NUL-terminated directory and output live until this call returns.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(available / 1048576)
+}
+#[cfg(not(windows))]
+fn free_mib(_: &Path) -> Option<u64> {
+    None
+}
+
+fn codecs(cancel: &AtomicBool) -> Result<String, String> {
+    use std::process::Stdio;
+    let mut log = tempfile::tempfile().map_err(err)?;
+    let mut child = export::encoder_command()
+        .args(["-hide_banner", "-encoders"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(log.try_clone().map_err(err)?)
+        .spawn()
+        .map_err(|e| format!("Cannot start FFmpeg. {e}"))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return Err("FFmpeg encoder list unavailable".into()),
+            Ok(None)
+                if !cancel.load(Ordering::Acquire)
+                    && started.elapsed() < Duration::from_secs(8) =>
+            {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("FFmpeg check interrupted or timed out".into());
+            }
+        }
+    }
+    log.rewind().map_err(err)?;
+    let mut data = String::new();
+    log.take(1024 * 1024)
+        .read_to_string(&mut data)
+        .map_err(err)?;
+    Ok(data)
+}
+
+pub(super) fn preflight(state: &State, codec: &str) -> Result<String, String> {
+    let jobs = state.queue.lock().unwrap().clone();
+    let mut report = String::from(
+        "Snapshot check · free space at check time, per job. Raw size excludes the final movie. Frame checks and hardware tests run at Start.",
+    );
+    let mut encoders = None;
+    for (index, job) in jobs.iter().enumerate() {
+        if state.cancel.load(Ordering::Acquire) {
+            return Err("Queue check cancelled".into());
+        }
+        report.push_str(&format!(
+            "\n\n{}. {}\n{}",
+            index + 1,
+            job.label,
+            job.path.display()
+        ));
+        let result = restore(&job.path, Some((job, &state.cancel))).and_then(|(s, p, _)| {
+            available(&job.path, p, &s)?;
+            Ok((s, p))
+        });
+        let (scene, plan) = match result {
+            Ok(pair) => pair,
+            Err(e) => {
+                report.push_str(&format!("\nBlocked · {e}"));
+                continue;
+            }
+        };
+        match free_mib(&job.path) {
+            Some(free) => {
+                report.push_str(&format!("\n{free} MiB free"));
+                if (free as f64) < plan.raw_mib(&scene) {
+                    report.push_str(" · less than raw frame estimate");
+                }
+            }
+            None => report.push_str("\nFree space unknown"),
+        }
+        if plan.format == Format::Movie {
+            let target = if scene.background == crate::Background::Transparent {
+                "prores_ks"
+            } else {
+                codec
+            };
+            let status = match encoders.get_or_insert_with(|| codecs(&state.cancel)) {
+                Ok(list)
+                    if list
+                        .lines()
+                        .any(|line| line.split_whitespace().nth(1) == Some(target)) =>
+                {
+                    "listed by FFmpeg"
+                }
+                Ok(_) => "missing from FFmpeg",
+                Err(e) => e.as_str(),
+            };
+            report.push_str(&format!("\n{target} · {status}"));
+        }
+    }
+    // Stop may have arrived while reading the final scene or listing codecs.
+    if state.cancel.load(Ordering::Acquire) {
+        return Err("Queue check cancelled".into());
+    }
+    Ok(report)
+}
+
 fn movie_name(scene: &Scene) -> &'static str {
     if scene.background == crate::Background::Transparent {
         "movie.mov"
@@ -461,10 +633,17 @@ fn process(
         }
         let staged = staging.as_ref().unwrap().path().join("frame");
         match plan.format {
-            Format::Png | Format::Movie => export::still(&staged, &s, r, f, &state.cancel),
-            Format::Png16 | Format::Exr => {
-                precision::render(&staged, &s, r, f, &state.cancel, plan.format == Format::Exr)
+            Format::Png | Format::Movie => {
+                export::still_validated(&staged, &s, r, f, &state.cancel)
             }
+            Format::Png16 | Format::Exr => precision::render_validated(
+                &staged,
+                &s,
+                r,
+                f,
+                &state.cancel,
+                plan.format == Format::Exr,
+            ),
         }
         .map_err(|e| format!("Frame {f} failed. {e}"))?;
         let hash = key.publish(&staged, &frame, &state.cancel)?;
@@ -621,6 +800,77 @@ mod tests {
     }
 
     #[test]
+    fn old_job_requeues_without_reusing_or_changing_originals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = sample();
+        let plan = Plan {
+            format: Format::Png,
+            frame: Some(1),
+        };
+        let original = prepare(tmp.path(), &s, plan).unwrap();
+        let path = &original.path;
+        let manifest = path.join(MANIFEST);
+        let mut m: Manifest = serde_json::from_reader(File::open(&manifest).unwrap()).unwrap();
+        m.version = "0.6.1".into();
+        // Historical manifests omitted both optional fields entirely.
+        let old = serde_json::to_vec(&serde_json::json!({
+            "version":m.version,
+            "plan":m.plan,
+            "scene_digest":m.scene_digest
+        }))
+        .unwrap();
+        std::fs::write(&manifest, &old).unwrap();
+        let frame = frame_path(path, plan, 0);
+        std::fs::write(&frame, b"legacy").unwrap();
+        assert!(recover_job(path.clone(), false).is_err());
+        let list = discover(tmp.path()).unwrap();
+        assert!(!list[0].resumable && list[0].requeue);
+        let new = recover_job(path.clone(), true).unwrap();
+        assert_ne!(&new.path, path);
+        assert_eq!(restore(&new.path, None).unwrap().1.frame, Some(1));
+        assert!(!frame_path(&new.path, plan, 0).exists());
+        assert_eq!(std::fs::read(&frame).unwrap(), b"legacy");
+        assert_eq!(std::fs::read(&manifest).unwrap(), old);
+        let state = State::default();
+        state.insert(new).unwrap();
+        let report = preflight(&state, "libx264").unwrap();
+        assert!(report.contains("frame 1") && !report.contains("Blocked"));
+        std::fs::write(path.join(SCENE), b"changed").unwrap();
+        assert!(recover_job(path.clone(), true).is_err());
+    }
+
+    #[test]
+    fn stale_and_cancelled_checks_are_not_reported_as_current() {
+        let mut queue = Batch::default();
+        queue
+            .background(&egui::Context::default(), "Checking", |_| {
+                Ok("Old encoder available".into())
+            })
+            .unwrap();
+        queue.checking = true;
+        queue.worker.take().unwrap().join().unwrap();
+        queue.invalidate_preflight();
+        assert!(!queue.checking);
+        assert!(queue.state.status.lock().unwrap().message.is_empty());
+        queue.cancel();
+        assert!(preflight(&queue.state, "libx264").is_err());
+    }
+
+    #[test]
+    fn background_enqueue_saves_the_submitted_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut queue = Batch::default();
+        let mut s = sample();
+        queue
+            .enqueue_async(&egui::Context::default(), &s, tmp.path(), 0)
+            .unwrap();
+        s.seed += 1;
+        queue.worker.take().unwrap().join().unwrap();
+        let job = queue.state.queue.lock().unwrap().front().unwrap().clone();
+        assert_ne!(restore(&job.path, None).unwrap().0.seed, s.seed);
+    }
+
+    #[test]
     fn snapshot_mismatch_and_existing_outputs() {
         let tmp = tempfile::tempdir().unwrap();
         let mut queue = Batch::default();
@@ -631,6 +881,16 @@ mod tests {
         assert_ne!(restore(&first.path, None).unwrap().0.seed, s.seed);
         let movie = first.path.join(movie_name(&s));
         std::fs::write(&movie, b"existing").unwrap();
+        assert!(recover_job(first.path.clone(), false).is_err());
+        assert_eq!(
+            discover(tmp.path()).unwrap()[0].movie.as_ref(),
+            Some(&movie)
+        );
+        assert!(
+            preflight(&queue.state, "libx264")
+                .unwrap()
+                .contains("Blocked · Movie present")
+        );
         assert!(process(&first, &queue.state, Settings::default(), &mut None).is_err());
         assert_eq!(std::fs::read(&movie).unwrap(), b"existing");
         std::fs::write(first.path.join(SCENE), serde_json::to_vec(&s).unwrap()).unwrap();

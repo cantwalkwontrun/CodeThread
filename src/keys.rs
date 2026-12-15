@@ -172,7 +172,11 @@ impl Studio {
     pub(super) fn shortcuts(&mut self, ui: &mut Ui) {
         title(ui, "Keyboard shortcuts");
         ui.small("Choose a command, then press the new combination. Esc cancels. Tab navigates and Enter activates. Changes are saved locally.");
-        if ui.button("Restore standard shortcuts").clicked() {
+        if ui
+            .button("Restore standard shortcuts")
+            .on_hover_text("Reset all keyboard bindings to their original keys.")
+            .clicked()
+        {
             self.prefs.keys = Default::default();
             self.capture = None;
             self.save_keys();
@@ -191,13 +195,21 @@ impl Studio {
                     if ui
                         .button(label)
                         .labelled_by(command.id)
-                        .on_hover_text(format!("Change {name}"))
+                        .on_hover_text(format!(
+                            "Click and press a new shortcut for {name}. Esc cancels."
+                        ))
                         .clicked()
                     {
+                        self.details_open = false;
+                        self.inspect = false;
                         self.capture = Some(i);
                         self.note(Ok(format!("Press a shortcut for {name}. Esc cancels.")));
                     }
-                    if ui.small_button(format!("Clear {name}")).clicked() {
+                    if ui
+                        .small_button(format!("Clear {name}"))
+                        .on_hover_text("Remove the binding for this command.")
+                        .clicked()
+                    {
                         self.capture = None;
                         let _ = self.prefs.keys.assign(i, String::new());
                         self.save_keys();
@@ -279,10 +291,6 @@ impl Studio {
                 }
             })
         });
-        if self.cinema && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.toggle(ctx);
-            return;
-        }
         if self.cinema && !matches!(which, Some(0..=4)) {
             return;
         }

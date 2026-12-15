@@ -9,6 +9,8 @@ pub struct Scene {
     pub finish: crate::finish::Finish,
     pub visual: crate::visual::Visual,
     pub animation: crate::animate::Animation,
+    #[serde(skip)]
+    pub preview_repository: Option<usize>,
     pub live: crate::live::Live,
     pub camera: crate::camera::Camera,
     pub mode: crate::mapping::Mode,
@@ -63,6 +65,7 @@ impl Default for Scene {
             finish: Default::default(),
             visual: Default::default(),
             animation: Default::default(),
+            preview_repository: None,
             live: Default::default(),
             camera: Default::default(),
             mode: Default::default(),

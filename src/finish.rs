@@ -19,6 +19,7 @@ pub struct Finish {
 pub struct Effects {
     pub enabled: bool,
     pub mix: f32,
+    pub grain_hold: u32,
     pub levels: [f32; 7],
 }
 pub const CONTROLS: [&str; 7] = [
@@ -43,6 +44,7 @@ impl Default for Effects {
         Self {
             enabled: false,
             mix: 0.8,
+            grain_hold: 1,
             levels: LOOKS[0].1,
         }
     }
@@ -120,6 +122,7 @@ impl Finish {
             .iter()
             .chain([&self.fx.mix, &l.plate])
             .all(|v| (0.0..=1.).contains(v))
+            || !(1..=120).contains(&self.fx.grain_hold)
             || !(12.0..=44.).contains(&l.size)
             || !(0.5..=4.).contains(&l.weight)
             || !(2.0..=16.).contains(&l.radius)
@@ -354,6 +357,7 @@ fn ink(rgb: [u8; 3], a: u8) -> sk::Paint<'static> {
 struct Item {
     anchor: [f32; 2],
     left: bool,
+    leader: Option<sk::Path>,
     title: Option<sk::Path>,
     sub: Option<sk::Path>,
     rect: sk::Rect,
@@ -440,6 +444,7 @@ impl Diagram {
             items.push(Item {
                 anchor,
                 left,
+                leader: None,
                 title,
                 sub,
                 rect,
@@ -478,13 +483,32 @@ impl Diagram {
                 }
             }
         }
-        Self {
+        let mut diagram = Self {
             items,
             size,
             scale,
             phase,
             width: w,
+        };
+        if cfg.layout < 3 && cfg.leader != 3 {
+            let bend = diagram.elbow(cfg);
+            for it in &mut diagram.items {
+                let a = if it.left {
+                    it.rect.right()
+                } else {
+                    it.rect.left()
+                };
+                let b = it.rect.y() + it.rect.height() * 0.5;
+                let mut pb = sk::PathBuilder::new();
+                pb.move_to(a, b);
+                if bend > 0. {
+                    pb.line_to(a + if it.left { bend } else { -bend }, b);
+                }
+                pb.line_to(it.anchor[0], it.anchor[1]);
+                it.leader = pb.finish();
+            }
         }
+        diagram
     }
     fn elbow(&self, cfg: &Labels) -> f32 {
         match (cfg.leader, cfg.layout) {
@@ -496,6 +520,16 @@ impl Diagram {
     fn paint(&self, cfg: &Labels, pix: &mut sk::Pixmap, origin: [u32; 2]) {
         let t = sk::Transform::from_translate(-(origin[0] as f32), -(origin[1] as f32));
         let sz = self.size;
+        let left = origin[0] as f32;
+        let top = origin[1] as f32;
+        let right = left + pix.width() as f32;
+        let bottom = top + pix.height() as f32;
+        let overlaps = |r: sk::Rect, pad: f32| {
+            r.left() - pad < right
+                && r.right() + pad > left
+                && r.top() - pad < bottom
+                && r.bottom() + pad > top
+        };
         let accent = ink(cfg.accent, 255);
         let width = (cfg.weight * self.scale).max(0.7);
         let stroke = sk::Stroke {
@@ -512,24 +546,18 @@ impl Diagram {
         };
         for (index, it) in self.items.iter().enumerate() {
             let [x, y] = it.anchor;
-            let r = it.rect;
             let mut radius = (cfg.radius * self.scale).max(1.5);
             if cfg.pulse {
                 radius *= 1. + 0.2 * (self.phase * std::f32::consts::TAU * 3.).sin();
             }
-            if cfg.layout < 3 && cfg.leader != 3 {
-                let a = if it.left { r.right() } else { r.left() };
-                let b = r.y() + r.height() * 0.5;
-                let mut pb = sk::PathBuilder::new();
-                pb.move_to(a, b);
-                if cfg.leader == 1 {
-                    let bend = self.elbow(cfg);
-                    pb.line_to(a + if it.left { bend } else { -bend }, b);
-                }
-                pb.line_to(x, y);
-                if let Some(path) = pb.finish() {
-                    pix.stroke_path(&path, &ink(cfg.accent, 182), &line, t, None);
-                }
+            if let Some(path) = &it.leader
+                && overlaps(path.bounds(), width * 4. + 3.)
+            {
+                pix.stroke_path(path, &ink(cfg.accent, 182), &line, t, None);
+            }
+            let pad = radius * 2.5 + width + 3.;
+            if x + pad < left || x - pad > right || y + pad < top || y - pad > bottom {
+                continue;
             }
             // Keep every leader but draw a shared anchor once.
             if cfg.group
@@ -572,8 +600,11 @@ impl Diagram {
                 }
             }
         }
+        if cfg.layout == 3 {
+            return;
+        }
         for it in &self.items {
-            if cfg.layout == 3 {
+            if !overlaps(it.rect, sz * 1.5 + 3.) {
                 continue;
             }
             let r = it.rect;
@@ -667,11 +698,17 @@ impl Diagram {
         y: u32,
         bpp: usize,
         hdr: bool,
+        crop: Option<[u32; 4]>,
     ) -> Result<(), String> {
         let width = self.width as usize;
         let rows = data.len() / (width * bpp);
         for top in (0..rows).step_by(256) {
             let h = (rows - top).min(256);
+            // Preserve the export's rasterisation boundaries for exact crop parity.
+            let y0 = y + top as u32;
+            if crop.is_some_and(|[_, cy, _, ch]| y0 >= cy + ch || y0 + h as u32 <= cy) {
+                continue;
+            }
             for (start, end) in self.spans(
                 cfg,
                 (y as usize + top) as f32,
@@ -679,6 +716,11 @@ impl Diagram {
             ) {
                 for left in (start..end).step_by(2048) {
                     let w = (end - left).min(2048);
+                    if crop.is_some_and(|[cx, _, cw, _]| {
+                        left >= (cx + cw) as usize || left + w <= cx as usize
+                    }) {
+                        continue;
+                    }
                     let mut pix = sk::Pixmap::new(w as u32, h as u32)
                         .ok_or("Diagram buffer allocation failed")?;
                     self.paint(cfg, &mut pix, [left as u32, y + top as u32]);

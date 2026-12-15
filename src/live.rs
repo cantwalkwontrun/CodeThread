@@ -284,6 +284,7 @@ impl Drop for Worker {
     }
 }
 struct Feed {
+    prior: Option<Workflow>,
     source: Source,
     original: Arc<Profile>,
     stamp: Option<u64>,
@@ -305,6 +306,14 @@ pub struct Monitor {
     seek_latest: bool,
 }
 impl Monitor {
+    pub fn revision_defaults(&self, current: &Workflow) -> Workflow {
+        let mut raw = current.clone();
+        if let Some((weights, lanes)) = self.feed.as_ref().and_then(|f| f.source_weights) {
+            raw.weights = weights;
+            raw.lanes = lanes;
+        }
+        raw
+    }
     pub fn follow_frame(&mut self, s: &Scene) -> Option<u32> {
         if !std::mem::take(&mut self.seek_latest) || s.mode != Mode::Execution || !self.follow {
             return None;
@@ -326,6 +335,7 @@ impl Monitor {
         self.seek_latest = false;
         self.status = "Reading source…".into();
         self.feed = Some(Feed {
+            prior: None,
             source,
             original: s.workflow.profile.clone(),
             stamp: None,
@@ -368,6 +378,12 @@ impl Monitor {
                         preserve_overrides(feed, &s.workflow, &mut w);
                         self.status = "Live · monitoring changes".into();
                         if w != s.workflow
+                            || w.profile.local.included != s.workflow.profile.local.included
+                            || w.profile.local.empty_sources
+                                != s.workflow.profile.local.empty_sources
+                            || w.profile.local.repositories != s.workflow.profile.local.repositories
+                            || w.profile.local.module_repository
+                                != s.workflow.profile.local.module_repository
                             || w.profile.local.paths != s.workflow.profile.local.paths
                             || w.profile.local.symbols != s.workflow.profile.local.symbols
                             || w.profile.local.excluded != s.workflow.profile.local.excluded
@@ -375,6 +391,7 @@ impl Monitor {
                             || w.profile.local.trace != s.workflow.profile.local.trace
                             || w.profile.local.revisions != s.workflow.profile.local.revisions
                         {
+                            feed.prior = Some(s.workflow.clone());
                             feed.original = w.profile.clone();
                             let prev = s.finish.labels.pins.len();
                             refresh(s, w);
@@ -452,9 +469,21 @@ impl Monitor {
     }
 
     pub fn panel(&mut self, ui: &mut Ui, s: &mut Scene) {
-        ui.collapsing("Live sources and history", |ui| self.sources(ui, s));
+        if self.feed.as_ref().is_some_and(|f|f.prior.is_some() && f.active && Arc::ptr_eq(&f.original,&s.workflow.profile))
+            && ui.button("Restore previous source").on_hover_text("Stop following and restore the preceding source revision while keeping your current visual settings.").clicked()
+            && let Some(w)=self.feed.as_mut().and_then(|f|f.prior.take()) {
+            self.feed=None;
+            self.seek_latest=false;
+            refresh(s,w);
+            self.status="Previous source restored. Live updates stopped.".into();
+        }
+        ui.collapsing("Live sources and history", |ui| self.sources(ui, s))
+            .header_response
+            .on_hover_text("Watch a folder, follow trace events or explore Git history.");
         if s.mode != Mode::Obsidian && !s.fixed_weave {
-            ui.collapsing("Dependency geometry and heatmaps", |ui| self.mapping(ui, s));
+            ui.collapsing("Dependency geometry and heatmaps", |ui| self.mapping(ui, s))
+                .header_response
+                .on_hover_text("View activity on the weave by function, dependency or revision.");
         }
     }
     fn sources(&mut self, ui: &mut Ui, s: &mut Scene) {
@@ -469,12 +498,18 @@ impl Monitor {
         if self.feed.is_none() {
             ui.small("Follow a folder every 3 seconds with .gitignore enabled, or replay a rolling trace from an instrumented app. Updates stop when you change sources.");
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Watch folder…").clicked()
+                if ui
+                    .button("Watch folder…")
+                    .on_hover_text("Monitor a folder for changes and preview the updated analysis.")
+                    .clicked()
                     && let Some(p) = rfd::FileDialog::new().pick_folder()
                 {
                     self.open(Source::Folder(p), s);
                 }
-                if ui.button("Follow JSONL…").clicked()
+                if ui
+                    .button("Follow JSONL…")
+                    .on_hover_text("Follow execution events appended to a local JSON Lines file.")
+                    .clicked()
                     && let Some(p) = rfd::FileDialog::new()
                         .add_filter("Trace events", &["jsonl", "ndjson"])
                         .pick_file()
@@ -486,6 +521,8 @@ impl Monitor {
             let ready = p.local.folder.is_some() && p.local.revisions.len() >= 2;
             if ui
                 .add_enabled(ready, egui::Button::new("Build Git time travel"))
+                .on_hover_text("Build a timeline of project changes from Git history.")
+                .on_disabled_hover_text("Build a timeline of project changes from Git history.")
                 .on_disabled_hover_text(
                     "Import a single local Git folder with at least two matched commits.",
                 )
@@ -498,7 +535,7 @@ impl Monitor {
                     ui.small("Append one UTF-8 Chrome Trace event followed by a newline. Times are microseconds. Optional status values are error, retry and recovered.");
                     ui.monospace(r#"{"name":"fetch","ts":200,"dur":12,"tid":1,"status":"retry"}"#);
                     ui.small("The loop uses up to 4,096 complete lines from the last 8 MiB. It refreshes when the file changes. Names stay local.");
-                });
+                }).header_response.on_hover_text("Show the expected event fields and example trace format.");
         }
         if !self.status.is_empty() {
             ui.label(&self.status);
@@ -548,6 +585,7 @@ impl Monitor {
                     } else {
                         "Apply and follow"
                     })
+                    .on_hover_text("Use this source for the scene and apply its updates.")
                     .clicked()
                 {
                     let w = feed.preview.take().unwrap();
@@ -576,6 +614,7 @@ impl Monitor {
                     } else {
                         "Cancel source"
                     })
+                    .on_hover_text("Stop receiving updates from this source.")
                     .clicked()
             {
                 self.status.clear();
@@ -594,7 +633,8 @@ impl Monitor {
     fn mapping(&mut self, ui: &mut Ui, s: &mut Scene) {
         let p = &s.workflow.profile;
         if s.mode == Mode::Evolution && p.epochs.len() >= 2 {
-            ui.checkbox(&mut s.live.travel, "Git time travel");
+            ui.checkbox(&mut s.live.travel, "Git time travel")
+                .on_hover_text("Animate the scene using changes from the imported Git history.");
             if s.live.travel {
                 ui.small(format!("{} snapshots · shape follows history and returns to the beginning. Pulses use matched commits.",p.epochs.len()));
                 for (i, e) in p.epochs.iter().enumerate() {
@@ -617,7 +657,8 @@ impl Monitor {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Heatmap");
-            ui.selectable_value(&mut s.live.heat, Heat::Off, "Off");
+            ui.selectable_value(&mut s.live.heat, Heat::Off, "Off")
+                .on_hover_text("Turn off the activity heatmap.");
             ui.selectable_value(
                 &mut s.live.heat,
                 Heat::Frequency,
@@ -626,9 +667,11 @@ impl Monitor {
                 } else {
                     "Frequency"
                 },
-            );
+            )
+            .on_hover_text("Highlight functions by inbound links or recorded event count.");
             if !p.trace.is_empty() {
-                ui.selectable_value(&mut s.live.heat, Heat::Duration, "Total time");
+                ui.selectable_value(&mut s.live.heat, Heat::Duration, "Total time")
+                    .on_hover_text("Highlight functions by accumulated recorded duration.");
             }
         });
         if s.live.heat != Heat::Off {
@@ -652,10 +695,12 @@ impl Monitor {
         ui.separator();
         ui.strong("Function spotlight");
         ui.small("Select a function to isolate its strand group. Large projects use representative routes. Names stay local.");
-        ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Find function or file"));
+        ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Find function or file"))
+            .on_hover_text("Filter the focus list by function or file name.");
         let count = s.counts().1.clamp(4, 1024) as usize;
         if ui
             .selectable_label(s.live.focus.is_none(), "All functions")
+            .on_hover_text("Clear the function focus and show the full project.")
             .clicked()
         {
             s.live.focus = None;
@@ -742,7 +787,7 @@ fn preserve_overrides(feed: &mut Feed, current: &Workflow, next: &mut Workflow) 
 }
 // Keep a spotlight only when its local symbol and module still match uniquely.
 // Never let insertion of an earlier function silently move a highlight.
-fn refresh(s: &mut Scene, w: Workflow) {
+pub(crate) fn refresh(s: &mut Scene, w: Workflow) {
     let old = &s.workflow.profile;
     let new = &w.profile;
     let focus = s.live.focus.and_then(|id| {
@@ -948,6 +993,43 @@ mod tests {
         assert_eq!(e[0].status, "Recovered");
         writeln!(file, "broken").unwrap();
         assert!(tail(file.path(), || false).is_err());
+    }
+    #[test]
+    fn watcher_refreshes_renamed_empty_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.py"), "def main(): pass").unwrap();
+        fs::write(dir.path().join("before.py"), "").unwrap();
+        let (stamp, workflow) = activity::changed_folder(dir.path(), None, &|| false)
+            .unwrap()
+            .unwrap();
+        let mut s = Scene {
+            workflow,
+            ..Default::default()
+        };
+        let mut monitor = Monitor::default();
+        monitor.open(Source::Folder(dir.path().to_owned()), &s);
+        let feed = monitor.feed.as_mut().unwrap();
+        feed.stamp = Some(stamp);
+        feed.active = true;
+        fs::rename(dir.path().join("before.py"), dir.path().join("after.py")).unwrap();
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        while !monitor.tick(&ctx, &mut s) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{}",
+                monitor.status
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            s.workflow
+                .profile
+                .local
+                .included
+                .iter()
+                .any(|v| v == "after.py")
+        );
     }
     #[test]
     fn watcher_skips_ignored_and_invalidates_old_results() {

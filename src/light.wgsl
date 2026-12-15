@@ -30,7 +30,10 @@ fn composite(v:V)->vec4f{
     // Heavy overlap can saturate an additive RGBA16F attachment. Cap at
     // the largest finite half value before zero-bloom multiplication or division.
     let base=min(textureSample(raw,smp,uv).rgb,vec3f(65504.));
-    let halo=0.24*blur(soft,uv)+0.34*blur(mid,uv)+0.43*blur(far,uv)+0.55*blur(mist,uv);
+    var halo=vec3f(0.);
+    if p.light.y>0. || (p.film.w>0. && p.film.x>0.) {
+        halo=0.24*blur(soft,uv)+0.34*blur(mid,uv)+0.43*blur(far,uv)+0.55*blur(mist,uv);
+    }
     let pixel=v.pos.xy+p.tile.xy;
     let r=length((pixel/p.view.xy-0.5)*vec2f(1.35,1.6));
     let bg=p.palette[0].rgb*(1.-0.57*smoothstep(0.12,1.,r));
@@ -61,7 +64,14 @@ fn composite(v:V)->vec4f{
         let carrier=0.5*sin(halfPhase)/halfPhase;
         let scan=0.5+carrier*cos(raster.y*1.5707963);
         let mask=vec3f(0.5)+carrier*cos(vec3f(raster.x*1.5707963)+vec3f(0.,2.0944,4.18879));
-        let grain=fract(52.982*fract(dot(floor(raster)+floor(p.view.w*120.),vec2f(0.06711056,0.00583715))))-0.5;
+        var grain=0.;
+        if p.film.y>0. {
+            let cell=vec2u(floor(raster));
+            var state=cell.x+65536u*cell.y+(bitcast<u32>(p.shape.w)-0x3f800000u)*0x9e3779b9u;
+            state=(state^(state>>16u))*0x7feb352du;
+            state=(state^(state>>15u))*0x846ca68bu;
+            grain=f32(state^(state>>16u))/4294967296.-0.5;
+        }
         let screen=(1.-0.72*p.monitor.x*scan)*(1.-0.53*p.monitor.y*mask);
         light*=mix(vec3f(1.),screen*(1.+grain*p.film.y*1.38)*(1.-p.film.z*smoothstep(0.2,1.,r)),amount);
         light=clamp(light,vec3f(0.),vec3f(65504.));

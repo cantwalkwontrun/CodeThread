@@ -23,7 +23,10 @@ fn blur(tex:texture_2d<f32>,uv:vec2f)->vec3f{
 @fragment fn combine(v:V)->@location(0) vec4f{
     let uv=v.uv;
     let base=textureSample(raw,smp,uv).rgb;
-    let halo=0.24*blur(soft,uv)+0.34*blur(mid,uv)+0.43*blur(far,uv)+0.55*blur(mist,uv);
+    var halo=vec3f(0.);
+    if p.light.y>0. {
+        halo=0.24*blur(soft,uv)+0.34*blur(mid,uv)+0.43*blur(far,uv)+0.55*blur(mist,uv);
+    }
     let pixel=v.pos.xy+p.tile.xy;
     let r=length((pixel/p.view.xy-0.5)*vec2f(1.35,1.6));
     let bg=p.palette[0].rgb*(1.-0.57*smoothstep(0.12,1.,r));

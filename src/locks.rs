@@ -159,6 +159,16 @@ impl Locks {
     pub fn all_locked(&self) -> bool {
         self.default_locked && self.exceptions.is_empty()
     }
+    pub(crate) fn merge_changes(&mut self, base: &Self, latest: &Self) {
+        if self.default_locked != base.default_locked {
+            return;
+        }
+        let mut merged = latest.clone();
+        for &field in self.exceptions.symmetric_difference(&base.exceptions) {
+            merged.set(field, self.locked(field));
+        }
+        *self = merged;
+    }
     pub fn set_all(&mut self, locked: bool) {
         self.default_locked = locked;
         self.exceptions.clear();

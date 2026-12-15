@@ -145,7 +145,15 @@ fn named(response: egui::Response, axis: &str, name: &str) {
     response
         .ctx
         .accesskit_node_builder(response.id, |node| node.set_label(caption.clone()));
-    response.on_hover_text(caption);
+    response.on_hover_ui(|ui| {
+        ui.strong(caption);
+        ui.label(match name {
+            "Amplitude" => "Set the size of the main wave along this axis.",
+            "Frequency" => "Set the number of oscillations along this axis per circuit.",
+            "Phase in degrees" => "Shift where this axis begins its oscillation.",
+            _ => "Set the size of the second wave, which completes one extra oscillation.",
+        });
+    });
 }
 
 pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
@@ -161,10 +169,27 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
         .selected_text(v.family.name())
         .show_ui(ui, |ui| {
             for f in Family::ALL {
-                ui.selectable_value(&mut v.family, f, f.name());
+                ui.selectable_value(&mut v.family, f, f.name())
+                    .on_hover_text(match f {
+                        Family::Obsidian => {
+                            "Use the original twelve control points as the basis for the curve."
+                        }
+                        Family::Hopf => "Distribute the weave along linked Hopf fibres.",
+                        Family::Clifford => "Wind the curve around a torus in four dimensions.",
+                        Family::Torus => "Wind a knot through and around a torus.",
+                        Family::Lissajous => {
+                            "Combine oscillations along several axes to form a looping path."
+                        }
+                        Family::Mobius => "Introduce a half twist into the path.",
+                        Family::Hyperbolic => "Use a hyperbolic curve to shape the weave.",
+                        Family::Custom => {
+                            "Define amplitudes, phases and harmonics separately for each axis."
+                        }
+                    });
             }
         })
         .response
+        .on_hover_text("Choose the mathematical curve used to construct the weave.")
         .labelled_by(family_label.id);
     crate::studio::reveal(&family, crate::studio::controls_index::FAMILY);
     if v.family == Family::Torus {
@@ -253,9 +278,12 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
             .selected_text(*GRADES.get(v.grade as usize).unwrap_or(&"Original"))
             .show_ui(ui, |ui| {
                 for (i, name) in GRADES.iter().enumerate() {
-                    ui.selectable_value(&mut v.grade, i as u32, *name);
+                    ui.selectable_value(&mut v.grade, i as u32, *name)
+                        .on_hover_text("Apply this colour treatment to the weave.");
                 }
-            });
+            })
+            .response
+            .on_hover_text("Choose the colour treatment applied to the rendered weave.");
     });
     crate::studio::value_reset(
         ui,
@@ -303,12 +331,12 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
     ));
     egui::CollapsingHeader::new("GPU and memory").open(crate::studio::find_group(ui,"GPU")).show(ui, |ui|{
         egui::ComboBox::from_label("Graphics adapter").selected_text(if v.gpu.is_empty(){"Automatic"}else{&v.gpu}).show_ui(ui, |ui| {
-            ui.selectable_value(&mut v.gpu,String::new(),"Automatic");
-            for name in crate::gpu::adapters(){ui.selectable_value(&mut v.gpu,name.clone(),name);}
-        });
+            ui.selectable_value(&mut v.gpu,String::new(),"Automatic").on_hover_text("Let CodeThread choose a compatible graphics device.");
+            for name in crate::gpu::adapters(){ui.selectable_value(&mut v.gpu,name.clone(),name).on_hover_text("Use this device to render the scene.");}
+        }).response.on_hover_text("Choose the graphics device used for rendering.");
         crate::studio::value_reset(ui,crate::studio::controls_index::BUDGET,&mut v.budget,192..=4096,original.budget);
         ui.small(format!("Tile area up to {0} × {0} pixels. Wide effects use shorter tiles. The budget covers render buffers only. Preview and export use separate allocations.",v.tile_limit()));
-    });
+    }).header_response.on_hover_text("Choose a graphics adapter and limit memory used by render buffers.");
 }
 
 #[test]

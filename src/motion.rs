@@ -70,6 +70,7 @@ pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
                     .suffix("×")
                     .max_decimals(3),
             )
+            .on_hover_text("Change animation speed in the rendered scene, including exports.")
             .labelled_by(label.id);
         reveal(&speed, crate::studio::controls_index::SPEED);
         if ui
@@ -82,7 +83,8 @@ pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
     });
     ui.horizontal(|ui| {
         reveal(
-            &ui.checkbox(&mut s.reverse, crate::studio::controls_index::REVERSE),
+            &ui.checkbox(&mut s.reverse, crate::studio::controls_index::REVERSE)
+                .on_hover_text("Run the animation backwards in previews and exports."),
             crate::studio::controls_index::REVERSE,
         );
         ui.label(format!(
@@ -93,7 +95,14 @@ pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
     });
     if let Some(msg) = s.sampling_hint() {
         ui.colored_label(AMBER, msg);
-        if s.count() < 4 && ui.button("Use at least four frames").clicked() {
+        if s.count() < 4
+            && ui
+                .button("Use at least four frames")
+                .on_hover_text(
+                    "Increase the loop length to provide enough frames for camera recording.",
+                )
+                .clicked()
+        {
             s.speed = 1.;
             s.seconds = s.seconds.max((4. / s.rate()).ceil() as u32);
         }
@@ -258,6 +267,7 @@ impl Studio {
                 } else {
                     "Play review"
                 })
+                .on_hover_text("Play or pause the recorded path before accepting it.")
                 .clicked()
             {
                 self.toggle_playback();
@@ -267,6 +277,8 @@ impl Studio {
                     self.preview_error.is_none(),
                     Button::new(RichText::new("Keep take").color(INK)).fill(MINT),
                 )
+                .on_hover_text("Apply the recorded camera path to the scene as one edit.")
+                .on_disabled_hover_text("Apply the recorded camera path to the scene as one edit.")
                 .clicked()
             {
                 self.keep_take();
@@ -284,7 +296,12 @@ impl Studio {
             ui.add_enabled_ui(stage != Stage::Counting, |ui| {
                 view_sliders(ui, &mut self.scene.camera.view)
             });
-            if stage == Stage::Capture && ui.button("Stop and review").clicked() {
+            if stage == Stage::Capture
+                && ui
+                    .button("Stop and review")
+                    .on_hover_text("End recording and preview the take before committing it.")
+                    .clicked()
+            {
                 self.record_view(true);
             }
         }
@@ -295,12 +312,17 @@ impl Studio {
                 } else {
                     "Start recording"
                 })
+                .on_hover_text("Begin a fresh camera take and replace any unaccepted recording.")
                 .clicked()
         {
             self.discard_take();
             self.begin_take(false);
         }
-        if ui.button("Discard   Esc").clicked() {
+        if ui
+            .button("Discard   Esc")
+            .on_hover_text("Discard this take and restore the previous camera settings.")
+            .clicked()
+        {
             self.discard_take();
         }
     }
@@ -338,21 +360,25 @@ impl Studio {
         let now = s.camera.recorded(phase);
         let c = &mut s.camera;
         ui.small("Set a view at the playhead. Select a key to edit its time and framing.");
-        if ui.button("Add key at playhead").clicked() {
-            self.camera_undo = Some(c.clone());
-            let keys = Arc::make_mut(&mut c.path);
-            let i = keys.partition_point(|key| key.phase < phase);
-            if let Some(existing) = keys.iter().position(|k| (k.phase - phase).abs() < 1e-9) {
+        if ui
+            .button("Add key at playhead")
+            .on_hover_text("Insert a camera position at the current frame.")
+            .clicked()
+        {
+            if let Some(existing) = c.path.iter().position(|k| (k.phase - phase).abs() < 1e-9) {
                 self.key_index = existing;
-            } else if keys.len() < 4096 {
+            } else if c.path.len() < 4096 {
+                self.camera_undo = Some(c.clone());
+                let keys = Arc::make_mut(&mut c.path);
+                let i = keys.partition_point(|key| key.phase < phase);
                 keys.insert(i, CameraKey { phase, view: now });
                 self.key_index = i;
+                c.replay = true;
+                self.playing = false;
             } else {
                 self.error = true;
                 self.note = "The camera path already has 4096 keys.".into();
             }
-            c.replay = true;
-            self.playing = false;
         }
         let len = c.path.len();
         if len == 0 {
@@ -365,6 +391,7 @@ impl Studio {
             let label = ui.label("Key");
             if ui
                 .add(DragValue::new(&mut number).range(1..=len))
+                .on_hover_text("Choose a camera key by its position on the path.")
                 .labelled_by(label.id)
                 .changed()
             {
@@ -372,7 +399,10 @@ impl Studio {
                 seek = true;
             }
             ui.label(format!("of {len}"));
-            seek |= ui.button("Go to key").clicked();
+            seek |= ui
+                .button("Go to key")
+                .on_hover_text("Move the playhead to the selected camera key.")
+                .clicked();
         });
         let i = self.key_index;
         let mut k = c.path[i].clone();
@@ -382,6 +412,7 @@ impl Studio {
             let l = ui.label("Source frame");
             if ui
                 .add(DragValue::new(&mut at).range(0..=n - 1))
+                .on_hover_text("Move the selected camera position to a different frame.")
                 .labelled_by(l.id)
                 .changed()
             {
@@ -407,13 +438,20 @@ impl Studio {
             self.key_index = keys.partition_point(|x| x.phase < k.phase);
             seek = true;
         }
+        let (_, frame) = s.animation.key_frames(k.phase, n, s.reverse);
+        ui.small(format!(
+            "Output frame {frame} · includes speed ramp and reversal"
+        ));
         if seek {
-            let frame = source_frame(s.animation.inverse(k.phase), n);
-            self.time = if s.reverse { (n - frame) % n } else { frame } as f64 / rate;
+            self.time = frame as f64 / rate;
             self.playing = false;
             c.replay = true;
         }
-        if ui.button("Remove selected key").clicked() {
+        if ui
+            .button("Remove selected key")
+            .on_hover_text("Delete this position from the recorded camera path.")
+            .clicked()
+        {
             self.camera_undo = Some(c.clone());
             Arc::make_mut(&mut c.path).remove(self.key_index);
             c.replay = !c.path.is_empty();
@@ -429,24 +467,32 @@ impl Studio {
                     (Ease::Linear, "Linear"),
                     (Ease::InOut, "Ease in/out"),
                 ] {
-                    ui.selectable_value(&mut self.scene.camera.ease, v, name);
+                    ui.selectable_value(&mut self.scene.camera.ease, v, name)
+                        .on_hover_text("Choose how camera motion accelerates between positions.");
                 }
             });
             self.key_editor(ui);
-        });
+        })
+        .header_response
+        .on_hover_text("Edit camera positions and how the path moves between them.");
         let phase = self.scene.phase(self.frame());
         let c = &mut self.scene.camera;
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut c.replay, false, "Manual view");
+            ui.selectable_value(&mut c.replay, false, "Manual view")
+                .on_hover_text("Control the view directly with the camera sliders.");
             ui.add_enabled_ui(!c.path.is_empty(), |ui| {
-                ui.selectable_value(&mut c.replay, true, "Recorded path");
+                ui.selectable_value(&mut c.replay, true, "Recorded path")
+                    .on_hover_text(
+                        "Follow your saved camera positions during playback and export.",
+                    );
             });
         });
         if !c.replay {
             view_sliders(ui, &mut c.view);
         }
         reveal(
-            &ui.checkbox(&mut c.automate, crate::studio::controls_index::CAMERA_AUTO),
+            &ui.checkbox(&mut c.automate, crate::studio::controls_index::CAMERA_AUTO)
+                .on_hover_text("Add a repeating camera sweep to the current view."),
             crate::studio::controls_index::CAMERA_AUTO,
         );
         if c.automate {
@@ -529,10 +575,15 @@ impl Studio {
                 "Recording needs a valid preview with at least four frames.",
             );
         }
-        ui.checkbox(&mut self.countdown, "3 second countdown");
+        ui.checkbox(&mut self.countdown, "3 second countdown")
+            .on_hover_text("Wait three seconds before capturing the camera movement.");
         ui.add_enabled_ui(ready, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Rehearse").clicked() {
+                if ui
+                    .button("Rehearse")
+                    .on_hover_text("Practise moving the camera without committing a path.")
+                    .clicked()
+                {
                     self.begin_take(true);
                 }
                 if ui
@@ -541,6 +592,7 @@ impl Studio {
                     } else {
                         "Record camera"
                     })
+                    .on_hover_text("Capture camera changes over the loop for review.")
                     .clicked()
                 {
                     self.begin_take(false);
@@ -553,6 +605,8 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(self.camera_undo.is_some(), Button::new("Undo camera"))
+                .on_hover_text("Restore the previous camera setup.")
+                .on_disabled_hover_text("Restore the previous camera setup.")
                 .clicked()
                 && let Some(cam) = self.camera_undo.take()
             {
@@ -562,13 +616,15 @@ impl Studio {
     }
     pub(super) fn motion(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.motion_tab, 0, "Geometry");
+            ui.selectable_value(&mut self.motion_tab, 0, "Geometry")
+                .on_hover_text("Adjust how the weave turns through four dimensions.");
             reveal(
                 &ui.selectable_value(
                     &mut self.motion_tab,
                     1,
                     crate::studio::controls_index::CAMERA,
-                ),
+                )
+                .on_hover_text("Adjust the viewpoint, automation and recorded path."),
                 crate::studio::controls_index::CAMERA,
             );
         });
@@ -598,7 +654,11 @@ impl Studio {
                     && s.auto_cycles == cycles
                     && !s.mute_motion
                     && s.swings == [1, 1, 2];
-                if ui.selectable_label(active, name).clicked() {
+                if ui
+                    .selectable_label(active, name)
+                    .on_hover_text("Apply this preset to the rotation and swing controls.")
+                    .clicked()
+                {
                     s.rotation = angles;
                     s.motion = drift;
                     s.spin = spin;
@@ -617,7 +677,9 @@ impl Studio {
                 self.prefs
                     .locks
                     .icon(ui, Field::Automate, "Automate motion");
-                ui.checkbox(&mut active, "Automate motion").changed()
+                ui.checkbox(&mut active, "Automate motion")
+                    .on_hover_text("Vary the movement automatically as the loop plays.")
+                    .changed()
             })
             .inner
         {
@@ -697,7 +759,9 @@ impl Studio {
                     ORIGINAL.swings[i],
                 );
             }
-        });
+        })
+        .header_response
+        .on_hover_text("Set how far each plane rotates and how often it oscillates.");
     }
 }
 
@@ -744,5 +808,41 @@ fn recovery_uses_committed_camera_throughout_a_take() {
         app.take.as_mut().unwrap().stage = stage;
         app.scene.camera.view[0] = 51.;
         assert_eq!(app.committed_scene(), committed);
+    }
+}
+
+#[test]
+fn duplicate_and_full_camera_path_preserve_undo() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    for full in [false, true] {
+        let mut a = Studio::new().unwrap();
+        a.playing = true;
+        a.time = 0.;
+        let original = a.scene.camera.clone();
+        a.camera_undo = Some(original.clone());
+        let camera = &mut a.scene.camera;
+        camera.replay = false;
+        let count = if full { 4096 } else { 1 };
+        camera.path = Arc::new(
+            (0..count)
+                .map(|i| CameraKey {
+                    phase: if full { (i + 1) as f64 / 4097. } else { 0. },
+                    view: camera.view,
+                })
+                .collect(),
+        );
+        let before = camera.clone();
+        let mut h = Harness::builder()
+            .with_size(vec2(700., 720.))
+            .build_ui_state(|ui, a: &mut Studio| a.key_editor(ui), a);
+        h.run();
+        h.get_by_label("Add key at playhead").click();
+        h.run();
+        assert_eq!(h.state().scene.camera, before);
+        assert_eq!(h.state().camera_undo.as_ref(), Some(&original));
+        assert!(h.state().playing);
+        if full {
+            assert!(h.state().error);
+        }
     }
 }

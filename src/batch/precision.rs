@@ -16,6 +16,16 @@ pub(crate) fn render(
     hdr: bool,
 ) -> Result<(), String> {
     s.validate()?;
+    render_validated(path, s, r, frame, cancel, hdr)
+}
+pub(super) fn render_validated(
+    path: &Path,
+    s: &Scene,
+    r: &mut Renderer,
+    frame: u32,
+    cancel: &AtomicBool,
+    hdr: bool,
+) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
         return Err("Export cancelled".into());
     }
@@ -23,7 +33,7 @@ pub(crate) fn render(
         let mut buf = io::BufWriter::with_capacity(256 * 1024, file);
         if hdr {
             let mut out = Exr::new(&mut buf, s.width, s.height).map_err(|e| e.to_string())?;
-            r.stream16(s, frame, &mut out, cancel, true)?;
+            r.stream_precision_validated(s, frame, &mut out, cancel, true)?;
             if out.y != s.height || !out.line.is_empty() {
                 return Err("Incomplete EXR scanlines".into());
             }
@@ -34,7 +44,7 @@ pub(crate) fn render(
             let mut w = enc.write_header().map_err(|e| e.to_string())?;
             {
                 let mut stream = w.stream_writer().map_err(|e| e.to_string())?;
-                r.stream16(s, frame, &mut stream, cancel, false)?;
+                r.stream_precision_validated(s, frame, &mut stream, cancel, false)?;
                 stream.finish().map_err(|e| e.to_string())?;
             }
             w.finish().map_err(|e| e.to_string())?;

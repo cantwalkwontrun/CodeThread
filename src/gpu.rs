@@ -37,6 +37,7 @@ struct RouteKey {
     profile: std::sync::Arc<crate::structure::Profile>,
     filaments: u32,
     fixed: bool,
+    preview_repository: Option<usize>,
     live: crate::live::Live,
 }
 #[derive(Clone, Copy)]
@@ -140,6 +141,33 @@ pub(crate) fn tile_shape(s: &Scene, bpp: u32) -> (u32, u32) {
     };
     let height = (limit * limit / width / 64 * 64).min(limit).min(rows + 512);
     (width, height.min(s.height))
+}
+
+/// Base settings only. Animated effects and shutter can change the cost per frame.
+pub(crate) fn work_estimate(s: &Scene) -> String {
+    if !(1..=32768).contains(&s.width)
+        || !(1..=32768).contains(&s.height)
+        || s.visual.validate().is_err()
+    {
+        return "Check output settings".into();
+    }
+    let (w, h) = tile_shape(s, 4);
+    let across = if w == s.width {
+        1
+    } else {
+        1 + (s.width - w).div_ceil(w - 2 * gutter(s))
+    };
+    let down = if h == s.height {
+        1
+    } else {
+        s.height.div_ceil(h - 512)
+    };
+    let samples = s.visual.samples();
+    format!(
+        "Base RGBA8 · {} tiles × {samples} samples = {} strand passes per frame",
+        across * down,
+        across * down * samples
+    )
 }
 
 // Slide edge tiles flush against the canvas. The hardware clamp sampler
@@ -499,9 +527,26 @@ impl Renderer {
     ) -> Result<Vec<u8>, String> {
         s.visual.validate()?;
         let mut bytes = Vec::new();
-        self.render(s, frame, &mut bytes, cancel, Output::Standard)?;
+        self.render(s, frame, &mut bytes, cancel, Output::Standard, None)?;
         Ok(bytes)
     }
+    pub(crate) fn proof(
+        &mut self,
+        s: &Scene,
+        frame: u32,
+        cancel: &AtomicBool,
+        rect: [u32; 4],
+    ) -> Result<Vec<u8>, String> {
+        s.validate()?;
+        let [x, y, w, h] = rect;
+        if w == 0 || h == 0 || x.saturating_add(w) > s.width || y.saturating_add(h) > s.height {
+            return Err("Invalid proof bounds".into());
+        }
+        let mut bytes = Vec::new();
+        self.render(s, frame, &mut bytes, cancel, Output::Standard, Some(rect))?;
+        Ok(bytes)
+    }
+    #[cfg(test)]
     pub fn stream(
         &mut self,
         s: &Scene,
@@ -510,8 +555,18 @@ impl Renderer {
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         s.validate()?;
-        self.render(s, frame, out, cancel, Output::Standard)
+        self.stream_validated(s, frame, out, cancel)
     }
+    pub(crate) fn stream_validated(
+        &mut self,
+        s: &Scene,
+        frame: u32,
+        out: &mut impl std::io::Write,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.render(s, frame, out, cancel, Output::Standard, None)
+    }
+    #[cfg(test)]
     pub fn stream16(
         &mut self,
         s: &Scene,
@@ -521,12 +576,23 @@ impl Renderer {
         hdr: bool,
     ) -> Result<(), String> {
         s.validate()?;
+        self.stream_precision_validated(s, frame, out, cancel, hdr)
+    }
+    pub(crate) fn stream_precision_validated(
+        &mut self,
+        s: &Scene,
+        frame: u32,
+        out: &mut impl std::io::Write,
+        cancel: &AtomicBool,
+        hdr: bool,
+    ) -> Result<(), String> {
         self.render(
             s,
             frame,
             out,
             cancel,
             if hdr { Output::Hdr } else { Output::Png16 },
+            None,
         )
     }
     fn render(
@@ -536,6 +602,7 @@ impl Renderer {
         out: &mut impl std::io::Write,
         cancel: &AtomicBool,
         output: Output,
+        crop: Option<[u32; 4]>,
     ) -> Result<(), String> {
         let check = || {
             if cancel.load(Ordering::Acquire) {
@@ -607,6 +674,11 @@ impl Renderer {
             params[24].copy_from_slice(&fx.levels[..4]);
             params[25][..3].copy_from_slice(&fx.levels[4..]);
             params[25][3] = fx.mix;
+            // Use the output frame rather than warped source time, including for shutter samples.
+            // Pack the index into normal f32 bits. A numeric cast aliases
+            // consecutive frames beyond 2^24 (1000 fps × 3600 s / 0.125).
+            let index = frame % s.count() / fx.grain_hold.max(1);
+            params[14][3] = f32::from_bits(1_f32.to_bits() + index);
         }
         let composite = if optics.shutter > 0. {
             let middle = prepared.len() / 2;
@@ -657,6 +729,7 @@ impl Renderer {
         } else {
             None
         };
+        let [cx, cy, cw, ch] = crop.unwrap_or([0, 0, s.width, s.height]);
         let mut diagram = None;
         let mut write = |mut pixels: Vec<u8>,
                          y: u32,
@@ -670,9 +743,22 @@ impl Renderer {
                     y,
                     bpp as usize,
                     output == Output::Hdr,
+                    crop,
                 )?;
             }
             check()?;
+            if crop.is_some() {
+                let stride = (s.width * bpp) as usize;
+                for row in pixels
+                    .chunks_exact(stride)
+                    .skip(cy.saturating_sub(y) as usize)
+                    .take((cy + ch - y.max(cy)) as usize)
+                {
+                    out.write_all(&row[(cx * bpp) as usize..((cx + cw) * bpp) as usize])
+                        .map_err(|e| e.to_string())?;
+                }
+                return Ok(());
+            }
             out.write_all(&pixels).map_err(|e| e.to_string())
         };
         let mut draw = |rect: [u32; 4],
@@ -723,13 +809,17 @@ impl Renderer {
         let px = if tw == s.width { 0 } else { gutter(&centre) };
         let rows = if th == s.height { th } else { th - 512 };
         let mut y = 0;
-        while y < s.height {
+        while y < cy + ch {
             check()?;
             let top = tile_origin(y, s.height, th, 256);
             let h = rows.min(s.height - y);
+            if y + h <= cy {
+                y += h;
+                continue;
+            }
             let mut strip = vec![0u8; (s.width * h * bpp) as usize];
             let mut x = 0;
-            while x < s.width {
+            while x < cx + cw {
                 check()?;
 
                 let left = tile_origin(x, s.width, tw, px);
@@ -739,6 +829,10 @@ impl Renderer {
                     left + tw - px
                 };
                 let w = right - x;
+                if right <= cx {
+                    x = right;
+                    continue;
+                }
                 let tile = draw([left, top, tw, th], &mut diagram)?;
                 for row in 0..h {
                     let start = (((row + y - top) * tw + x - left) * bpp) as usize;
@@ -869,6 +963,7 @@ impl Renderer {
         if self.routes.as_ref().is_none_or(|k| {
             k.filaments != s.filaments
                 || k.live != s.live
+                || k.preview_repository != s.preview_repository
                 || k.fixed != fixed
                 || !std::sync::Arc::ptr_eq(&k.profile, &s.workflow.profile)
         }) {
@@ -881,6 +976,7 @@ impl Renderer {
                 filaments: s.filaments,
                 fixed,
                 live: s.live,
+                preview_repository: s.preview_repository,
             });
         }
 
@@ -932,6 +1028,12 @@ impl Renderer {
         for (i, view) in target.images.iter().enumerate() {
             if !last && i != 0 {
                 break;
+            }
+            if (1..7).contains(&i)
+                && s.bloom == 0.
+                && !(s.finish.fx.active() && s.finish.fx.levels[4] > 0.)
+            {
+                continue;
             }
             let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
                 label: None,

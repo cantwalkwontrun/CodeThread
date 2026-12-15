@@ -283,6 +283,9 @@ impl Workflow {
     }
 }
 struct Analyzer {
+    nested: std::collections::HashMap<std::path::PathBuf, usize>,
+    checkouts: std::collections::HashMap<Option<std::path::PathBuf>, usize>,
+    scope: usize,
     index: Index,
     wf: Workflow,
     seen: HashSet<String>,
@@ -295,6 +298,9 @@ struct Analyzer {
 impl Analyzer {
     fn new() -> Self {
         Self {
+            nested: Default::default(),
+            checkouts: Default::default(),
+            scope: 0,
             index: Index::default(),
             wf: Workflow {
                 fingerprint: 0xcbf29ce484222325,
@@ -307,6 +313,18 @@ impl Analyzer {
             previous: 0,
             symbols: 0,
         }
+    }
+    fn repository(&mut self, name: String, path: Option<std::path::PathBuf>) -> usize {
+        let local = &mut self.index.profile.local;
+        let id = local.repositories.len();
+        let checkout = *self.checkouts.entry(path).or_insert(id);
+        local.repositories.push(crate::structure::Repository {
+            name,
+            checkout,
+            ..Default::default()
+        });
+        self.index.isolate_repositories |= id > 0;
+        id
     }
     fn feed(&mut self, text: &str) {
         self.symbols += text.chars().filter(|c| !c.is_whitespace()).count() as u64;
@@ -501,6 +519,8 @@ fn accept(a: &mut Analyzer, path: &str, file: impl std::io::Read, cancel: &impl 
         a.wf.files += 1;
         if bytes > 0 {
             a.index.add(path, &text, bytes);
+        } else {
+            a.index.profile.local.empty_sources.insert(path.to_owned());
         }
     } else {
         a.pending.clear();
@@ -665,6 +685,20 @@ pub fn prefix(index: usize, count: usize) -> String {
     }
 }
 type Rules = std::collections::BTreeMap<std::path::PathBuf, ignore::gitignore::Gitignore>;
+fn ignore_text(reader: impl std::io::Read) -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(1_048_577)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 1_048_576 {
+        return Err(
+            "A .gitignore exceeds 1 MiB. Reduce it or turn off Respect .gitignore files.".into(),
+        );
+    }
+    String::from_utf8(bytes).map_err(|_| "A .gitignore is not valid UTF-8.".to_owned())
+}
 fn rule(rules: &mut Rules, path: &Path, content: &str) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new(""));
     let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
@@ -705,6 +739,8 @@ fn excluded_as(path: &Path, rules: &Rules, dir_entry: bool) -> bool {
 }
 fn record(a: &mut Analyzer, name: &str, file: impl std::io::Read, cancel: &impl Fn() -> bool) {
     let n = a.wf.files;
+    let parsed = a.index.profile.parsed;
+    let functions = a.index.profile.functions.len();
     accept(a, name, file, cancel);
     let details = &mut a.index.profile.local;
     if n == a.wf.files {
@@ -712,6 +748,15 @@ fn record(a: &mut Analyzer, name: &str, file: impl std::io::Read, cancel: &impl 
             .excluded
             .push(format!("{name} (unreadable or binary)"))
     } else {
+        if let Some(r) = details.repositories.get_mut(a.scope) {
+            r.included += 1;
+            r.parsed += a.index.profile.parsed - parsed;
+            r.functions += a.index.profile.functions.len() - functions;
+            if details.module_repository.len() < details.paths.len() {
+                r.modules += 1;
+                details.module_repository.push(a.scope);
+            }
+        }
         details.included.push(name.into())
     }
 }
@@ -744,6 +789,8 @@ pub(crate) fn archives(
     let mut entries = 0;
     for (idx, (path, name)) in inputs.iter().enumerate() {
         let prefix = prefix(idx, inputs.len());
+        a.scope = a.repository(name.clone(), Some(path.clone()));
+        a.index.profile.local.root_repository.push(a.scope);
         a.index.profile.local.roots.push(format!("{prefix}{name}"));
         let mut zip = zip::ZipArchive::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -771,7 +818,7 @@ pub(crate) fn archives(
                 continue;
             };
             let key = path.to_string_lossy().replace('\\', "/");
-            if file.size() > 128 * 1024 * 1024 {
+            if file.size() > 128 * 1024 * 1024 && !(opt.ignore && path.ends_with(".gitignore")) {
                 a.wf.skipped += 1;
                 let name = format!("{prefix}{key}");
                 a.index
@@ -799,12 +846,7 @@ pub(crate) fn archives(
             if path.parent().is_some_and(|d| excluded_as(d, &rules, true)) {
                 continue;
             }
-            let mut data = String::new();
-            zip.by_index(i)
-                .map_err(|e| e.to_string())?
-                .take(1_048_576)
-                .read_to_string(&mut data)
-                .map_err(|e| e.to_string())?;
+            let data = ignore_text(zip.by_index(i).map_err(|e| e.to_string())?)?;
             rule(&mut rules, &path, &data)?;
         }
         files.sort();
@@ -847,6 +889,19 @@ fn collect_files(
     cancel: &impl Fn() -> bool,
     a: &mut Analyzer,
 ) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+    let checkout = base
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .map(Path::to_owned);
+    a.scope = a.repository(
+        base.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        checkout,
+    );
+    a.index.profile.local.root_repository.push(a.scope);
+    a.nested.clear();
     let mut files = vec![];
     let mut rules = Rules::new();
     let mut it = walkdir::WalkDir::new(base)
@@ -867,6 +922,14 @@ fn collect_files(
             e.path().strip_prefix(base).unwrap_or(e.path())
         };
         let key = path.to_string_lossy().replace('\\', "/");
+        if e.depth() > 1 && e.file_name() == ".git" {
+            let parent = e.path().parent().unwrap();
+            let id = a.repository(
+                path.parent().unwrap().display().to_string(),
+                Some(parent.to_owned()),
+            );
+            a.nested.insert(parent.to_owned(), id);
+        }
         if e.depth() != 0
             && (omit(&e.file_name().to_string_lossy())
                 || e.file_type().is_symlink()
@@ -897,7 +960,7 @@ fn collect_files(
             continue;
         }
         if opt.ignore && e.file_name() == ".gitignore" {
-            let content = std::fs::read_to_string(e.path()).map_err(|e| e.to_string())?;
+            let content = ignore_text(std::fs::File::open(e.path()).map_err(|e| e.to_string())?)?;
             rule(&mut rules, path, &content)?;
         }
         files.push((key, e.into_path()));
@@ -953,6 +1016,10 @@ fn folder_snapshot(base: &Path, cancel: &impl Fn() -> bool) -> Result<FolderSnap
         meta.modified().ok().hash(&mut hash);
     }
     a.wf.skipped.hash(&mut hash);
+    for r in &a.index.profile.local.repositories {
+        r.name.hash(&mut hash);
+        r.checkout.hash(&mut hash);
+    }
     let local = &a.index.profile.local;
     for name in &local.excluded {
         name.hash(&mut hash);
@@ -1016,7 +1083,25 @@ fn read_files(
     files: Vec<(String, std::path::PathBuf)>,
     cancel: &impl Fn() -> bool,
 ) -> Result<(), String> {
+    // Query nested checkouts only on an actual scan, never on idle watcher ticks.
+    for (root, &index) in &a.nested {
+        if cancel() {
+            return Err("Import cancelled".into());
+        }
+        if let Some(head) = project::watched_revision(root, cancel) {
+            a.index.profile.local.repositories[index].revision =
+                format!("HEAD {}", head.trim().chars().take(10).collect::<String>());
+        }
+    }
+    let base_scope = a.scope;
     for (name, file) in files {
+        if !a.nested.is_empty() {
+            a.scope = file
+                .ancestors()
+                .find_map(|d| a.nested.get(d))
+                .copied()
+                .unwrap_or(base_scope);
+        }
         if cancel() {
             return Err("Import cancelled".into());
         }
@@ -1058,17 +1143,9 @@ pub fn scan_options(
     let mut a = Analyzer::new();
     // Workspace folders in a shared checkout can reference each other.
     // Separate checkouts must not supply candidates for each other's calls.
-    let mut checkouts = std::collections::HashMap::new();
     a.index.isolate_repositories = roots.len() > 1;
     for (index, base) in roots.iter().enumerate() {
         let prefix = prefix(index, roots.len());
-        if a.index.isolate_repositories {
-            let checkout = base.ancestors().find(|d| d.join(".git").exists());
-            let group = *checkouts.entry(checkout).or_insert(index);
-            a.index
-                .repository_groups
-                .insert(prefix.trim_end_matches('/').into(), group);
-        }
         a.index
             .profile
             .local
@@ -1240,6 +1317,66 @@ fn workspace_calls_respect_checkout_boundaries() {
     assert_eq!(scan(&ws).unwrap().profile.links.len(), 1);
     fs::create_dir(root.join("b/.git")).unwrap();
     assert!(scan(&ws).unwrap().profile.links.is_empty());
+    let w = scan(root).unwrap();
+    assert!(w.profile.links.is_empty());
+    let local = &w.profile.local;
+    assert_eq!(local.module_repository, [0, 1]);
+    assert!(
+        local
+            .repositories
+            .iter()
+            .all(|r| r.parsed == 1 && r.functions == 1 && r.included == 1)
+    );
+    assert!(
+        changed_folder(root, None, &|| false)
+            .unwrap()
+            .unwrap()
+            .1
+            .profile
+            .links
+            .is_empty()
+    );
+    let mut s = crate::Scene {
+        workflow: w,
+        mode: crate::mapping::Mode::Architectural,
+        filaments: 4,
+        ..Default::default()
+    };
+    let normal = serde_json::to_vec(&s).unwrap();
+    s.preview_repository = Some(1);
+    let strands = s.strands();
+    assert!(strands.iter().any(|v| v[2] == 7.));
+    assert!(strands.iter().any(|v| v[2] == 0.05));
+    assert_eq!(normal, serde_json::to_vec(&s).unwrap());
+}
+
+#[test]
+fn empty_sources_have_no_module_and_keep_correct_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("other/.git")).unwrap();
+    std::fs::write(root.join("empty.py"), "").unwrap();
+    std::fs::write(root.join("other/a.py"), "def a(): pass").unwrap();
+    let w = scan(root).unwrap();
+    let local = &w.profile.local;
+    assert!(local.empty_sources.contains("empty.py"));
+    assert_eq!(local.empty_sources.len(), 1);
+    assert_eq!(local.repositories[0].included, 1);
+    assert_eq!(local.repositories[0].parsed, 0);
+    assert_eq!(local.repositories[0].modules, 0);
+    assert_eq!(local.repositories[1].modules, 1);
+    assert_eq!(local.module_repository, [1]);
+    assert_eq!(local.repositories[1].parsed, 1);
+}
+
+#[test]
+fn bounded_ignore_rules() {
+    assert_eq!(ignore_text(&b"*.tmp"[..]).unwrap(), "*.tmp");
+    assert!(
+        ignore_text(&vec![b'a'; 1_048_577][..])
+            .unwrap_err()
+            .contains("1 MiB")
+    );
 }
 
 #[test]

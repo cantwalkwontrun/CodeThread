@@ -43,6 +43,25 @@ pub(crate) fn write_new(
 }
 
 pub fn save(path: &Path, s: &Scene) -> Result<(), String> {
+    save_with(path, s, |_| {})
+}
+
+pub(crate) fn save_with(
+    path: &Path,
+    s: &Scene,
+    mut observe: impl FnMut(&[u8]),
+) -> Result<(), String> {
+    struct Tee<'a, F>(&'a mut File, F);
+    impl<F: FnMut(&[u8])> Write for Tee<'_, F> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.0.write(buf)?;
+            (self.1)(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
     s.validate()?;
     s.workflow.profile.validate()?;
     #[derive(serde::Serialize)]
@@ -53,7 +72,7 @@ pub fn save(path: &Path, s: &Scene) -> Result<(), String> {
         scene: &'a Scene,
     }
     write_new(path, |out| {
-        let mut buf = std::io::BufWriter::new(out);
+        let mut buf = std::io::BufWriter::new(Tee(out, &mut observe));
         serde_json::to_writer_pretty(
             &mut buf,
             &Document {
@@ -149,6 +168,16 @@ pub fn still(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     s.validate()?;
+    still_validated(path, s, r, frame, cancel)
+}
+
+pub(crate) fn still_validated(
+    path: &Path,
+    s: &Scene,
+    r: &mut Renderer,
+    frame: u32,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     check(cancel)?;
     write_new(path, |file| {
         let mut enc = png::Encoder::new(file, s.width, s.height);
@@ -156,7 +185,7 @@ pub fn still(
         let mut w = enc.write_header().map_err(|e| e.to_string())?;
         {
             let mut stream = w.stream_writer().map_err(|e| e.to_string())?;
-            r.stream(s, frame, &mut stream, cancel)?;
+            r.stream_validated(s, frame, &mut stream, cancel)?;
             stream.finish().map_err(|e| e.to_string())?;
         }
         w.finish().map_err(|e| e.to_string())?;
@@ -359,7 +388,7 @@ pub(crate) fn encode(
             if !progress(frame) {
                 return Err("Export cancelled".into());
             }
-            r.stream(s, frame, input, cancel)?;
+            r.stream_validated(s, frame, input, cancel)?;
         }
         Ok(())
     })?;
@@ -418,9 +447,10 @@ pub fn estimate(s: &Scene) -> String {
     };
     let cpu = (4 * w * h + strip).div_ceil(1048576);
     format!(
-        "{sections} sections × {strands} strands × {} samples\n{points} / 4,000,000 points\nRGBA8 estimate {gpu} MiB GPU · {cpu} MiB staging per fresh renderer\n{:.1} MiB per raw frame before encoding",
+        "{sections} sections × {strands} strands × {} samples\n{points} / 4,000,000 points\nRGBA8 estimate {gpu} MiB GPU · {cpu} MiB staging per fresh renderer\n{:.1} MiB per raw frame before encoding\n{}",
         s.samples,
-        s.width as f64 * s.height as f64 / 262144.
+        s.width as f64 * s.height as f64 / 262144.,
+        crate::gpu::work_estimate(s)
     )
 }
 pub const PROBE_FRAMES: u32 = 5;
@@ -552,7 +582,7 @@ pub fn sequence(
             return Err(stopped(f));
         }
         let out = path.join(format!("frame-{f:010}.png"));
-        if let Err(e) = still(&out, s, r, f, cancel) {
+        if let Err(e) = still_validated(&out, s, r, f, cancel) {
             if cancel.load(Ordering::Acquire) {
                 return Err(stopped(f));
             }
@@ -566,6 +596,24 @@ pub fn sequence(
     write_new(&path.join("timing.txt"), |out| {
         out.write_all(end.as_bytes()).map_err(|e| e.to_string())
     })
+}
+// Use the larger delta on black or white so alpha-only changes count.
+fn composite_delta(a: &[u8; 4], b: &[u8; 4]) -> u64 {
+    let alpha = (a[3] as i32 - b[3] as i32) * 255;
+    (0..3)
+        .map(|i| {
+            let black = a[i] as i32 * a[3] as i32 - b[i] as i32 * b[3] as i32;
+            black.unsigned_abs().max((black - alpha).unsigned_abs()) as u64
+        })
+        .sum()
+}
+
+#[test]
+fn loop_check_sees_opacity_only_jump() {
+    let d = composite_delta(&[0; 4], &[0, 0, 0, 255]) as f64 / (255. * 3.);
+    assert_eq!(d, 255.);
+    assert!(seam(&[0., d, 0.]).is_err());
+    assert_eq!(composite_delta(&[0; 4], &[255, 255, 255, 0]), 0);
 }
 fn seam(d: &[f64]) -> Result<String, String> {
     let i = d.len() / 2;
@@ -601,13 +649,9 @@ pub fn check_loop(s: &Scene, r: &mut Renderer, cancel: &AtomicBool) -> Result<St
             .0
             .iter()
             .zip(next.as_chunks::<4>().0)
-            .map(|(a, b)| {
-                (0..3)
-                    .map(|k| (a[k] as u32 * a[3] as u32).abs_diff(b[k] as u32 * b[3] as u32) as u64)
-                    .sum::<u64>()
-            })
+            .map(|(a, b)| composite_delta(a, b))
             .sum::<u64>() as f64
-            / (255. * (t.width * t.height * 3) as f64);
+            / (255. * (t.width as f64 * t.height as f64 * 3.));
         deltas.push(diff);
         last = next;
     }

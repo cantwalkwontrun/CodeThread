@@ -72,10 +72,24 @@ pub struct Profile {
     pub threads: usize,
     pub history_note: String,
 }
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Repository {
+    pub name: String,
+    pub revision: String,
+    pub included: usize,
+    pub modules: usize,
+    pub parsed: usize,
+    pub functions: usize,
+    pub links: usize,
+    pub checkout: usize,
+}
 // Inspection labels stay in memory and never enter a saved scene or renderer equality.
 #[derive(Debug, Default, Clone)]
 pub struct Local {
     pub source_title: String,
+    pub repositories: Vec<Repository>,
+    pub module_repository: Vec<usize>,
+    pub root_repository: Vec<usize>,
     pub stream_names: [String; 4],
     // A profile is immutable after analysis. Avoid rerunning its edge
     // reduction for every tile, time sample and preview frame.
@@ -87,6 +101,7 @@ pub struct Local {
     pub url: Option<String>,
     pub roots: Vec<String>,
     pub included: Vec<String>,
+    pub empty_sources: HashSet<String>,
     pub excluded: Vec<String>,
     pub skip_reasons: std::collections::HashMap<String, &'static str>,
     pub paths: Vec<String>,
@@ -131,7 +146,6 @@ pub fn language(path: &Path) -> Option<(&'static str, Language)> {
 #[derive(Default)]
 pub struct Index {
     pub(crate) isolate_repositories: bool,
-    pub(crate) repository_groups: HashMap<String, usize>,
     pub profile: Profile,
     langs: Vec<&'static str>,
     defs: HashMap<String, Vec<usize>>,
@@ -396,7 +410,12 @@ impl Index {
                 .split('/')
                 .next()
                 .unwrap_or_default();
-            self.repository_groups.get(prefix).copied().ok_or(prefix)
+            self.profile
+                .local
+                .module_repository
+                .get(i)
+                .map(|&r| self.profile.local.repositories[r].checkout)
+                .ok_or(prefix)
         };
         let related = |a, b| !self.isolate_repositories || root(a) == root(b);
         for (from, s) in self.imports {
@@ -545,6 +564,12 @@ impl Index {
                 imports,
             })
             .collect();
+        let local = &mut self.profile.local;
+        for edge in &self.profile.edges {
+            if let Some(&idx) = local.module_repository.get(edge.from) {
+                local.repositories[idx].links += 1;
+            }
+        }
         self.profile
     }
 }

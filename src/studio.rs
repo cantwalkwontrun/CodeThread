@@ -26,6 +26,8 @@ mod desk;
 mod finish_ui;
 #[path = "github.rs"]
 mod github;
+#[path = "help.rs"]
+pub(crate) mod help;
 #[path = "keys.rs"]
 mod keys;
 #[path = "motion.rs"]
@@ -65,6 +67,33 @@ fn control_contrast(s: &mut Style, strong: bool) {
         Color32::from_rgb(26, 77, 72)
     };
 }
+fn dialogue_spacing(ui: &mut Ui) {
+    let spacing = ui.spacing_mut();
+    spacing.item_spacing = vec2(12., 13.);
+    spacing.button_padding = vec2(15., 9.);
+    spacing.interact_size.y = 34.;
+}
+
+fn dialogue(
+    ctx: &Context,
+    id: Id,
+    width: f32,
+    content: impl FnOnce(&mut Ui),
+) -> egui::containers::ModalResponse<()> {
+    let viewport = ctx.content_rect().size();
+    Modal::new(id)
+        .frame(Frame::window(&ctx.global_style()).inner_margin(22))
+        .show(ctx, |ui| {
+            ui.set_width(width.min((viewport.x - 72.).max(160.)));
+            ui.set_max_height((viewport.y - 76.).max(96.));
+            dialogue_spacing(ui);
+            ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .max_height((viewport.y - 76.).max(96.))
+                .show(ui, content);
+        })
+}
+
 fn theme(ctx: &Context) {
     ctx.set_visuals(Visuals::dark());
     ctx.global_style_mut(|s| {
@@ -478,7 +507,10 @@ pub(crate) fn value_reset<T: egui::emath::Numeric>(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.set_width(label_width);
-                    ui.add(Label::new(name).truncate()).on_hover_text(name)
+                    ui.add(Label::new(name).truncate()).on_hover_ui(|ui| {
+                        ui.strong(name);
+                        ui.label(help::setting(name));
+                    })
                 },
             )
             .inner;
@@ -486,13 +518,21 @@ pub(crate) fn value_reset<T: egui::emath::Numeric>(
         let r = ui
             .add(Slider::new(v, range).clamping(SliderClamping::Edits))
             .labelled_by(caption.id)
-            .on_hover_text(format!("{name} · Alt+Backspace or right-click to reset"));
+            .on_hover_ui(|ui| {
+                ui.strong(name);
+                ui.label(help::setting(name));
+                ui.small("Alt+Backspace or right-click to reset.");
+            });
         reveal(&r, name);
         if r.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::Backspace)) {
             *v = default;
         }
         r.context_menu(|ui| {
-            if ui.button(format!("Reset {name}")).clicked() {
+            if ui
+                .button(format!("Reset {name}"))
+                .on_hover_text("Restore the default value of this setting.")
+                .clicked()
+            {
                 *v = default;
                 ui.close();
             }
@@ -898,6 +938,7 @@ impl Studio {
         let mut scaled = full.clone();
         scaled.width = old.width;
         scaled.height = old.height;
+        scaled.preview_repository = old.preview_repository;
         (old == &scaled).then_some(index)
     }
     fn render(&mut self, ctx: &Context, movie: bool) {
@@ -905,10 +946,6 @@ impl Studio {
             return;
         }
         let s = self.render_scene();
-        if let Err(e) = s.validate() {
-            self.note(Err(e));
-            return;
-        }
         let Some(frame) = (if movie {
             Some(0)
         } else {
@@ -919,6 +956,13 @@ impl Studio {
             ));
             return;
         };
+        self.render_choice(ctx, s, movie, frame);
+    }
+    fn render_choice(&mut self, ctx: &Context, s: Scene, movie: bool, frame: u32) {
+        if let Err(e) = if movie { s.video_ready() } else { s.validate() } {
+            self.note(Err(e));
+            return;
+        }
         if movie {
             let alpha = s.background == crate::Background::Transparent;
             if let Some(p) = if alpha {
@@ -947,8 +991,13 @@ impl Studio {
             });
         }
     }
+    fn cancel_shortcut_capture(&mut self) {
+        if self.capture.take().is_some() && self.note.starts_with("Press a shortcut for ") {
+            self.note(Ok("Shortcut change cancelled.".into()));
+        }
+    }
     fn toggle(&mut self, ctx: &Context) {
-        self.capture = None;
+        self.cancel_shortcut_capture();
         if self.take.is_some() {
             return;
         }
@@ -972,18 +1021,31 @@ impl Studio {
             ui.add(Image::new((logo.id(), vec2(159.125, 38.))).alt_text("CodeThread"));
             ui.separator();
             ui.add_enabled_ui(self.job.is_none(), |ui| {
-                if ui.button("Open scene").clicked()
+                if ui
+                    .button("Open scene")
+                    .on_hover_text("Open a previously saved CodeThread scene.")
+                    .clicked()
                     && let Some(p) = rfd::FileDialog::new()
                         .add_filter("Scene", &["json"])
                         .pick_file()
                 {
                     self.request(ui.ctx(), Action::Open(p));
                 }
-                if ui.button("Import").clicked() {
+                if ui
+                    .button("Import")
+                    .on_hover_text(
+                        "Choose a folder, repository, text, trace or editor as the source.",
+                    )
+                    .clicked()
+                {
                     self.page = Page::Activity;
                 }
                 if ui
                     .add_enabled(self.rate_error.is_none(), Button::new("Save as"))
+                    .on_hover_text("Save an editable scene file with a new name or location.")
+                    .on_disabled_hover_text(
+                        "Save an editable scene file with a new name or location.",
+                    )
                     .clicked()
                 {
                     self.save_scene(ui.ctx(), None);
@@ -1047,6 +1109,10 @@ impl Studio {
                         source.video_ready().is_ok(),
                         Button::new(RichText::new(export).strong().color(INK)).fill(MINT),
                     )
+                    .on_hover_text("Render the animation using the current output settings.")
+                    .on_disabled_hover_text(
+                        "Render the animation using the current output settings.",
+                    )
                     .clicked()
                 {
                     self.render(ui.ctx(), true);
@@ -1067,7 +1133,7 @@ impl Studio {
                 locks.set_all(false);
             }
             let tip = "Vary unlocked thread settings. Keep source, background, camera, timeline and output. Undo restores the previous look.";
-            if ui.add_enabled(!locks.all_locked(),Button::new("Randomise all"))
+            if ui.add_enabled(!locks.all_locked(),Button::new("Randomise all")).on_hover_text("Change all unlocked thread settings together. Undo restores the previous scene.").on_disabled_hover_text("Change all unlocked thread settings together. Undo restores the previous scene.")
                 .on_disabled_hover_text("Unlock a setting first")
                 .on_hover_text(tip).clicked() {
                 match desk::fresh_seed(self.scene.seed) {
@@ -1083,7 +1149,9 @@ impl Studio {
         let s = &mut self.scene;
         if s.mode != Mode::Obsidian && !s.fixed_weave {
             let (sections, filaments) = s.counts();
-            let toggle = ui.checkbox(&mut s.auto_detail, "Size weave from project");
+            let toggle = ui
+                .checkbox(&mut s.auto_detail, "Size weave from project")
+                .on_hover_text("Let the imported project determine filament and section counts.");
             if s.auto_detail
                 && let Some(
                     name @ (crate::studio::controls_index::SECTIONS
@@ -1142,7 +1210,14 @@ impl Studio {
                     min.max(24)
                 ),
             );
-            if min <= max && ui.button("Adjust samples").clicked() {
+            if min <= max
+                && ui
+                    .button("Adjust samples")
+                    .on_hover_text(
+                        "Adjust sampling to fit the current geometry and rendering limits.",
+                    )
+                    .clicked()
+            {
                 s.samples = s.samples.clamp(min.max(24), max);
             }
         }
@@ -1158,6 +1233,7 @@ impl Studio {
                         (s.straight, s.square, s.profile_square) == (straight, square, profile),
                         label,
                     )
+                    .on_hover_text("Set straightness, squareness and bundle shape together.")
                     .clicked()
                 {
                     s.straight = straight;
@@ -1238,6 +1314,7 @@ impl Studio {
             let caption = ui.label(crate::studio::controls_index::SEED);
             reveal(
                 &ui.add(DragValue::new(&mut s.seed).range(0..=u32::MAX))
+                    .on_hover_text("Enter a whole number to reproduce this procedural variation.")
                     .labelled_by(caption.id),
                 crate::studio::controls_index::SEED,
             );
@@ -1279,7 +1356,9 @@ impl Studio {
                     1.0..=240.,
                     original.radii[self.knot],
                 );
-            });
+            })
+            .header_response
+            .on_hover_text("Edit individual positions along the weave.");
     }
     fn light(&mut self, ui: &mut Ui) {
         let s = &mut self.scene;
@@ -1350,7 +1429,11 @@ impl Studio {
         );
         ui.horizontal(|ui| {
             for (i, label) in controls_index::SOURCES.iter().enumerate() {
-                reveal(&ui.selectable_value(&mut self.source_tab, i, *label), label);
+                reveal(
+                    &ui.selectable_value(&mut self.source_tab, i, *label)
+                        .on_hover_text(crate::studio::help::setting(label)),
+                    label,
+                );
             }
         });
         if self.source_tab <= 1 {
@@ -1359,7 +1442,10 @@ impl Studio {
         match self.source_tab {
             0 => {
                 ui.horizontal(|ui| {
-                    if ui.button("Folder").clicked()
+                    if ui
+                        .button("Folder")
+                        .on_hover_text("Preview source code from a local directory.")
+                        .clicked()
                         && let Some(p) = rfd::FileDialog::new().pick_folder()
                     {
                         self.scan_local(ui.ctx(), p);
@@ -1369,6 +1455,8 @@ impl Studio {
                             self.opt.branch.is_empty() && self.opt.range.is_empty(),
                             Button::new("File or ZIP"),
                         )
+                        .on_hover_text("Preview a local source file or supported archive.")
+                        .on_disabled_hover_text("Preview a local source file or supported archive.")
                         .on_disabled_hover_text("Clear Git comparison to import a file or ZIP.")
                         .clicked()
                         && let Some(p) = rfd::FileDialog::new().pick_file()
@@ -1380,6 +1468,8 @@ impl Studio {
                             self.opt.branch.is_empty() && self.opt.range.is_empty(),
                             Button::new("IDE project"),
                         )
+                        .on_hover_text("Read project folders from an editor workspace.")
+                        .on_disabled_hover_text("Read project folders from an editor workspace.")
                         .on_disabled_hover_text("Choose a Git folder or clear comparison first.")
                         .clicked()
                         && let Some(p) = rfd::FileDialog::new()
@@ -1455,12 +1545,17 @@ impl Studio {
                         .width(154.)
                         .show_ui(ui, |ui| {
                             for (i, (label, _)) in LANGS.iter().enumerate() {
-                                ui.selectable_value(&mut self.text_language, i, *label);
+                                ui.selectable_value(&mut self.text_language, i, *label)
+                                    .on_hover_text("Use this language or text mode for analysis.");
                             }
                         })
                         .response
-                        .on_hover_text("Text language");
-                    if ui.button("Analyse text").clicked() {
+                        .on_hover_text("Choose how the pasted text should be interpreted.");
+                    if ui
+                        .button("Analyse text")
+                        .on_hover_text("Generate an editable preview from the supplied text.")
+                        .clicked()
+                    {
                         let text = self.text.clone();
                         let ext = LANGS[self.text_language].1;
                         self.import(ui.ctx(), move |_, _| {
@@ -1481,7 +1576,10 @@ impl Studio {
                 }
             }
             _ => {
-                if ui.button("Open execution trace").clicked()
+                if ui
+                    .button("Open execution trace")
+                    .on_hover_text("Load a file of recorded events to drive the animation.")
+                    .clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter("Chrome Trace Event", &["json"])
                         .pick_file()
@@ -1498,7 +1596,11 @@ impl Studio {
         if self.pending.is_some() {
             return;
         }
-        if ui.button("Event inspector").clicked() {
+        if ui
+            .button("Event inspector")
+            .on_hover_text("Inspect individual events and their position in the timeline.")
+            .clicked()
+        {
             self.inspect = true;
             self.playing = false;
         }
@@ -1558,12 +1660,14 @@ impl Studio {
                 for (lang, count) in &p.languages {
                     ui.label(format!("{lang}   {count}"));
                 }
-            });
+            }).header_response.on_hover_text("Inspect the imported source, analysis coverage and history.");
         }
         if w.files > 0 {
             ui.collapsing("Files, links and coverage", |ui| {
                 Self::details(ui, w, &mut self.filter);
-            });
+            })
+            .header_response
+            .on_hover_text("Review included files, excluded paths and inferred source links.");
         }
         title(ui, "VISUALISATION");
         let mode = &mut self.scene.mode;
@@ -1571,7 +1675,19 @@ impl Studio {
             for (i, m) in Mode::ALL.into_iter().enumerate() {
                 let reason = m.reason(p);
                 ui.add_enabled_ui(reason.is_none(), |ui| {
-                    ui.selectable_value(mode, m, m.label());
+                    ui.selectable_value(mode, m, m.label())
+                        .on_hover_text(match m {
+                            Mode::Obsidian => "Use the Obsidian Weave with simulated activity.",
+                            Mode::Architectural => {
+                                "Shape the weave from project structure and inferred dependencies."
+                            }
+                            Mode::Execution => {
+                                "Time pulses using events from an imported execution trace."
+                            }
+                            Mode::Evolution => {
+                                "Animate the project using changes recorded in Git history."
+                            }
+                        });
                 })
                 .response
                 .on_disabled_hover_text(reason.unwrap_or(""));
@@ -1587,7 +1703,10 @@ impl Studio {
             Mode::Evolution => "Commits play from oldest to newest. Deletions flow backwards.",
         });
         if self.scene.mode != Mode::Obsidian {
-            ui.checkbox(&mut self.scene.fixed_weave, "Keep current geometry");
+            ui.checkbox(&mut self.scene.fixed_weave, "Keep current geometry")
+                .on_hover_text(
+                    "Retain the existing shape while applying activity from the imported source.",
+                );
         }
         if matches!(self.scene.mode, Mode::Execution | Mode::Evolution) {
             return;
@@ -1629,6 +1748,9 @@ impl Studio {
                             .char_limit(60)
                             .desired_width(185.),
                     )
+                    .on_hover_text(
+                        "Override this stream’s name. Clear the field to use the source name.",
+                    )
                     .labelled_by(l.id);
                 });
             }
@@ -1642,11 +1764,16 @@ impl Studio {
                                 .char_limit(60)
                                 .desired_width(185.),
                         )
+                        .on_hover_text(
+                            "Override this stage’s name. Clear the field to use the default.",
+                        )
                         .labelled_by(l.id);
                     });
                 }
             }
-        });
+        })
+        .header_response
+        .on_hover_text("Rename the streams and stages displayed in the editor.");
         if !simulated {
             for i in 0..4 {
                 ui.horizontal(|ui| {
@@ -1682,7 +1809,9 @@ impl Studio {
                         weights[i]
                     };
                     let range = if i == 7 { 0.2..=8. } else { 0.1..=4. };
-                    let r = ui.add(DragValue::new(&mut v).range(range).speed(0.01));
+                    let r = ui
+                        .add(DragValue::new(&mut v).range(range).speed(0.01))
+                        .on_hover_text("Set the relative time assigned to this stage.");
                     let text = if i == 7 {
                         format!("{name} + {other}")
                     } else {
@@ -1699,7 +1828,9 @@ impl Studio {
                     }
                 });
             }
-        });
+        })
+        .header_response
+        .on_hover_text("Adjust how long activity spends in each stage relative to the others.");
     }
     fn side(&mut self, ui: &mut Ui) {
         if self.take.is_some() {
@@ -1715,6 +1846,7 @@ impl Studio {
                     let name = id.title();
                     if ui
                         .add_sized([width, 31.], Button::selectable(self.page == id, name))
+                        .on_hover_text(crate::studio::help::page(name))
                         .clicked()
                     {
                         if id == Page::Find {
@@ -1728,7 +1860,11 @@ impl Studio {
         }
         ui.add_enabled_ui(self.job.is_none() || self.batch.active(), |ui| {
             if self.job.is_some() {
-                if ui.button("Queue").clicked() {
+                if ui
+                    .button("Queue")
+                    .on_hover_text("Review render jobs, progress and recovery options.")
+                    .clicked()
+                {
                     self.page = Page::Queue;
                 }
             } else {
@@ -1740,13 +1876,7 @@ impl Studio {
         }
         if matches!(
             self.page,
-            Page::Shape
-                | Page::Light
-                | Page::Motion
-                | Page::Animate
-                | Page::Library
-                | Page::Effects
-                | Page::Labels
+            Page::Shape | Page::Light | Page::Motion | Page::Animate | Page::Effects | Page::Labels
         ) {
             self.edit_import();
         }
@@ -1766,7 +1896,7 @@ impl Studio {
                                 .open(find_group(ui, "Lens"))
                                 .show(ui, |ui| {
                                     crate::visual::panel(ui, &mut self.scene, &mut self.prefs.locks)
-                                });
+                                }).header_response.on_hover_text("Change the curve family, lens simulation and graphics resources.");
                             self.shape(ui)
                         }
                         Page::Effects => self.effects(ui),
@@ -1915,10 +2045,16 @@ impl Studio {
             self.draw_texture(ui);
             return;
         }
-        if self.page != Page::Library || !self.desk.compare || self.cinema {
+        if self.page != Page::Library || !self.desk.compare || self.cinema || self.pending.is_some()
+        {
             self.desk.leave_gallery();
         }
-        if self.page == Page::Library && self.desk.compare && !self.cinema && self.job.is_none() {
+        if self.page == Page::Library
+            && self.desk.compare
+            && !self.cinema
+            && self.job.is_none()
+            && self.pending.is_none()
+        {
             self.gallery(ui);
             return;
         }
@@ -1934,7 +2070,8 @@ impl Studio {
         }
         self.preview_pixels = ui.max_rect().size() * ui.ctx().pixels_per_point();
         let output_size = [source.width, source.height];
-        let s = self.resize_preview(source);
+        let mut s = self.resize_preview(source);
+        s.preview_repository = Self::repository_highlight(ui.ctx(), &s.workflow);
         let frame = self.frame();
         self.drag_preview = ui.ctx().dragged_id().is_some();
         let result = self.poll_visible(&s, frame);
@@ -1992,7 +2129,11 @@ impl Studio {
         }
         if let Some(e) = &self.preview_error {
             ui.colored_label(AMBER, format!("Preview stopped · {e}"));
-            if ui.button("Retry preview").clicked() {
+            if ui
+                .button("Retry preview")
+                .on_hover_text("Attempt to render the preview again with the current settings.")
+                .clicked()
+            {
                 self.preview_worker = PreviewWorker::new();
                 self.presented = None;
                 self.displayed = None;
@@ -2035,11 +2176,11 @@ impl Studio {
         }
     }
     fn paint(&mut self, ui: &mut Ui) {
-        let before = self.scene.clone();
+        let mut before = self.scene.clone();
         let take = self.take.is_some();
         #[cfg(not(test))]
         let previous_locks = self.prefs.locks.clone();
-        self.paint_content(ui);
+        self.paint_content(ui, &mut before);
         if self.scene.finish.labels != before.finish.labels {
             self.desk.labels_changed();
         }
@@ -2084,8 +2225,7 @@ impl Studio {
 
     fn drop_dialog(&mut self, ctx: &Context) {
         let mut chosen = None;
-        let dialog = Modal::new(Id::unique("dropped files")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 80.).clamp(280., 540.));
+        let dialog = dialogue(ctx, Id::unique("dropped files"), 540., |ui| {
             ui.heading("Choose a dropped item");
             ui.label(
                 "Choose one item to open. To combine source files, drop their project folder.",
@@ -2098,7 +2238,10 @@ impl Studio {
                         "Preview import"
                     };
                     if ui
-                        .push_id(i, |ui| ui.button(format!("{kind}  ·  {}", p.display())))
+                        .push_id(i, |ui| {
+                            ui.button(format!("{kind}  ·  {}", p.display()))
+                                .on_hover_text("Choose how to open the dropped file.")
+                        })
                         .inner
                         .clicked()
                     {
@@ -2106,7 +2249,11 @@ impl Studio {
                     }
                 }
             });
-            if ui.button("Cancel").clicked() {
+            if ui
+                .button("Cancel")
+                .on_hover_text("Cancel this selection and keep the current scene.")
+                .clicked()
+            {
                 ui.close();
             }
         });
@@ -2131,9 +2278,10 @@ impl Studio {
             && !self.closing
             && !self.desk.has_draft()
     }
-    fn paint_content(&mut self, ui: &mut Ui) {
+    fn paint_content(&mut self, ui: &mut Ui, before: &mut Scene) {
         let ctx = ui.ctx().clone();
         if self.hidden || ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.cancel_shortcut_capture();
             self.last = None;
             return;
         }
@@ -2152,26 +2300,45 @@ impl Studio {
             && self.trace_offer.is_none()
             && !self.picker.open
             && !self.can_choose_drop();
-        if free && self.take.is_none() && self.job.is_none() {
-            if self.capture.is_none() && !self.cinema && ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.desk.focus = false;
+        if self.page != Page::Shortcuts
+            || self.desk.focus
+            || self.cinema
+            || !free
+            || self.job.is_some()
+            || self.take.is_some()
+            || self.details_open
+            || self.inspect
+            || !ctx.input(|i| i.focused)
+            || Popup::is_any_open(&ctx)
+        {
+            self.cancel_shortcut_capture();
+        }
+        if free
+            && self.take.is_none()
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+            && (self.cinema || self.desk.focus)
+        {
+            self.desk.focus = false;
+            if self.cinema {
+                self.toggle(&ctx);
             }
-            if self.page != Page::Shortcuts {
-                self.capture = None;
+        } else if free && self.take.is_none() && self.job.is_none() {
+            // Take the history baseline after incoming data, before any user action.
+            if self.pending.is_none() && self.live_ui.tick(&ctx, &mut self.scene) {
+                self.desk.rebase_source(
+                    before,
+                    &self.live_ui.revision_defaults(&self.scene.workflow),
+                );
+                self.selected_event = 0;
+                *before = self.scene.clone();
             }
             self.key_event(&ctx);
-            if self.job.is_none()
-                && self.confirm.is_none()
-                && self.pending.is_none()
-                && self.live_ui.tick(&ctx, &mut self.scene)
-            {
-                self.selected_event = 0;
-            }
         }
         if free
             && self.job.is_none()
             && self.take.is_none()
             && self.pending.is_none()
+            && !self.desk.has_draft()
             && let Some(frame) = self.live_ui.follow_frame(&self.scene)
         {
             self.selected_event = self.scene.workflow.profile.trace.len().saturating_sub(1);
@@ -2516,6 +2683,36 @@ mod tests {
         assert!(!saved.autoplay());
     }
     #[test]
+    fn cinema_escape_during_job_and_cancel_hidden_capture() {
+        let mut a = Studio::new().unwrap();
+        a.playing = false;
+        let (_tx, rx) = mpsc::channel();
+        a.job = Some(Job {
+            cancellable: true,
+            rx,
+            progress: Arc::new(AtomicU32::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            total: 1,
+            label: "Test",
+        });
+        a.cinema = true;
+        let mut h = Harness::builder()
+            .with_size(vec2(1100., 740.))
+            .with_context_setup(theme)
+            .build_ui_state(|ui, a: &mut Studio| a.paint(ui), a);
+        h.key_press(Key::Escape);
+        h.step();
+        assert!(!h.state().cinema);
+        assert!(h.state().job.is_some());
+        let a = h.state_mut();
+        a.job = None;
+        a.capture = Some(0);
+        a.page = Page::Shortcuts;
+        a.desk.focus = true;
+        h.step();
+        assert!(h.state().capture.is_none());
+    }
+    #[test]
     fn committed_export_survives_late_cancel() {
         let mut studio = Studio::new().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -2748,6 +2945,10 @@ mod tests {
             .with_accessibility_check(true)
             .build_ui_state(|ui, a: &mut Studio| a.paint(ui), app);
         h.run();
+        h.get_by_label("Library").click();
+        h.run();
+        assert!(h.state().pending.is_some());
+        assert_eq!(h.state().scene, original);
         h.get_by_label("Shape").click();
         h.run();
         assert_eq!(h.state().page, Page::Shape);

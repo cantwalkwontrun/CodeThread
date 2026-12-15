@@ -31,7 +31,11 @@ pub(super) struct Desk {
     seed: u32,
     pinned: Option<Scene>,
     pub compare: bool,
+    animate_cards: bool,
     recovery: Option<Instant>,
+    recovery_session: Option<u64>,
+    recovery_list: Option<Vec<Recovery>>,
+
     flush_pending: bool,
     last_saved: Option<Scene>,
     pending: Option<mpsc::Receiver<Result<Scene, String>>>,
@@ -280,6 +284,7 @@ impl Desk {
             seed: 7389,
             locks: [true, true, false, false, true],
             limit: 1280,
+            animate_cards: true,
             ..Default::default()
         }
     }
@@ -319,6 +324,9 @@ impl Desk {
         self.worker = None;
         self.last_saved = None;
         self.recovery = None;
+        self.recovery_session = None;
+        self.pending = None;
+        self.recovery_list = None;
         self.flush_pending = false;
         self.past.clear();
         self.future.clear();
@@ -328,6 +336,17 @@ impl Desk {
     }
     pub(super) fn flush_pending(&self) -> bool {
         self.flush_pending
+    }
+    pub(super) fn rebase_source(&mut self, previous: &Scene, updated: &Workflow) {
+        // Undo should revert the user's edits without rolling back a monitored file.
+        for entry in self.past.iter_mut().chain(&mut self.future) {
+            if Arc::ptr_eq(&entry.workflow.profile, &previous.workflow.profile) {
+                let mut w = updated.clone();
+                w.copy_edits(&entry.workflow);
+                crate::live::refresh(entry, w);
+            }
+        }
+        self.labels_changed();
     }
     pub(super) fn labels_changed(&mut self) {
         self.leave_gallery();
@@ -430,6 +449,13 @@ impl Studio {
         self.inspect = false;
     }
     pub(super) fn history(&mut self, redo: bool) {
+        if self.rate_error.is_some() {
+            if !redo {
+                self.rate = self.scene.rate_name();
+                self.rate_error = None;
+            }
+            return;
+        }
         if self.pending.is_some() {
             if !redo {
                 self.discard_import();
@@ -467,14 +493,20 @@ impl Studio {
             ui.spacing_mut().interact_size.y = 31.;
             for i in Page::TOOLS {
                 let name = i.title();
-                ui.selectable_value(&mut self.page, i, name);
+                ui.selectable_value(&mut self.page, i, name)
+                    .on_hover_text(crate::studio::help::page(name));
             }
             ui.separator();
             if ui
                 .add_enabled(
-                    self.pending.is_some() || self.desk.has_draft() || !self.desk.past.is_empty(),
+                    self.rate_error.is_some()
+                        || self.pending.is_some()
+                        || self.desk.has_draft()
+                        || !self.desk.past.is_empty(),
                     Button::new("Undo"),
                 )
+                .on_hover_text("Undo the last edit or discard a pending preview.")
+                .on_disabled_hover_text("Undo the last edit or discard a pending preview.")
                 .clicked()
             {
                 self.history(false)
@@ -482,10 +514,13 @@ impl Studio {
             if ui
                 .add_enabled(
                     self.pending.is_none()
+                        && self.rate_error.is_none()
                         && !self.desk.has_draft()
                         && !self.desk.future.is_empty(),
                     Button::new("Redo"),
                 )
+                .on_hover_text("Reapply the last edit you undid.")
+                .on_disabled_hover_text("Reapply the last edit you undid.")
                 .clicked()
             {
                 self.history(true)
@@ -507,7 +542,7 @@ impl Studio {
             "Positive ramps slow down at the seam. Autopilot drives the camera, drift and volume.",
         );
         ui.horizontal_wrapped(|ui|{
- if ui.add_enabled(s.camera.path.len()>2,Button::new("Smooth take")).clicked(){self.camera_undo=Some(s.camera.clone());smooth(&mut s.camera.path);}
+ if ui.add_enabled(s.camera.path.len()>2,Button::new("Smooth take")).on_hover_text("Reduce sudden changes between recorded camera positions.").on_disabled_hover_text("Reduce sudden changes between recorded camera positions.").clicked(){self.camera_undo=Some(s.camera.clone());smooth(&mut s.camera.path);}
  if ui.button("Soften seam").on_hover_text("Reduce speed at both ends and blend neighbouring camera keys. Check the result in Output.").clicked(){s.animation.ramp=0.9;if s.camera.path.len()>2{smooth(&mut s.camera.path);}s.camera.ease=crate::camera::Ease::Smooth;}
  });
         ui.separator();
@@ -522,6 +557,7 @@ impl Studio {
                 if i < CHANNELS
                     && ui
                         .selectable_value(&mut d.channel, i, format!("★ {}", param(s, i).0))
+                        .on_hover_text("Edit this pinned animation channel.")
                         .changed()
                 {
                     d.key = 0;
@@ -537,18 +573,24 @@ impl Studio {
                 for i in 0..CHANNELS {
                     let label = param(s, i).0;
                     if label.to_lowercase().contains(&d.find.to_lowercase())
-                        && ui.selectable_value(&mut d.channel, i, label).changed()
+                        && ui
+                            .selectable_value(&mut d.channel, i, label)
+                            .on_hover_text("Choose this setting for keyframe editing.")
+                            .changed()
                     {
                         d.edit = None;
                         d.key = 0;
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text("Select which setting to animate over the loop.");
         let (name, min, max, base) = param(s, d.channel);
         ui.horizontal_wrapped(|ui| {
             for tr in s.animation.tracks.iter() {
                 if ui
                     .selectable_value(&mut d.channel, tr.channel, param(s, tr.channel).0)
+                    .on_hover_text("Select this existing animation track.")
                     .changed()
                 {
                     d.edit = None;
@@ -575,7 +617,11 @@ impl Studio {
                     phase * 100.
                 ),
             );
-            if ui.button("Cancel key edit").clicked() {
+            if ui
+                .button("Cancel key edit")
+                .on_hover_text("Discard the uncommitted keyframe change.")
+                .clicked()
+            {
                 d.edit = None;
                 return;
             }
@@ -600,6 +646,8 @@ impl Studio {
                     format!("Set key at {:.2}% of source", phase * 100.)
                 }),
             )
+            .on_hover_text("Store the selected value at the current time on this track.")
+            .on_disabled_hover_text("Store the selected value at the current time on this track.")
             .clicked();
         if ch == 4 {
             ui.small("Animated twist winds back along the return path to keep each strand closed.");
@@ -612,6 +660,7 @@ impl Studio {
                 } else {
                     "Pin channel"
                 })
+                .on_hover_text("Add or remove this channel from the quick access list.")
                 .clicked()
             {
                 if pinned {
@@ -629,7 +678,6 @@ impl Studio {
         if active.is_none() && !add {
             return;
         }
-        let period = s.period();
         let mut edited = active.cloned().unwrap_or_else(|| Track {
             channel: ch,
             ease: Default::default(),
@@ -644,6 +692,8 @@ impl Studio {
         d.key = d.key.min(tr.keys.len() - 1);
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 138.), Sense::click_and_drag());
+        let response = response
+            .on_hover_text("Select a key on the graph and drag to change its time and value.");
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6., INK);
         let box_ = rect.shrink(8.);
@@ -704,26 +754,44 @@ impl Studio {
         }
         use crate::camera::Ease;
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut tr.ease, Ease::Linear, "Linear");
-            ui.selectable_value(&mut tr.ease, Ease::Smooth, "Smooth");
-            ui.selectable_value(&mut tr.ease, Ease::InOut, "Ease in/out");
+            ui.selectable_value(&mut tr.ease, Ease::Linear, "Linear")
+                .on_hover_text("Change at a constant rate between keys.");
+            ui.selectable_value(&mut tr.ease, Ease::Smooth, "Smooth")
+                .on_hover_text("Blend the curve smoothly through neighbouring keys.");
+            ui.selectable_value(&mut tr.ease, Ease::InOut, "Ease in/out")
+                .on_hover_text("Slow down as each key approaches and accelerate away from it.");
         });
         ui.horizontal_wrapped(|ui| {
             let mut k = d.key + 1;
             let l = ui.label("Key");
             ui.add(DragValue::new(&mut k).range(1..=tr.keys.len()))
+                .on_hover_text("Choose a keyframe by its position in the track.")
                 .labelled_by(l.id);
             d.key = k - 1;
-            if ui.button("Seek").clicked() {
-                let p = s.animation.inverse(tr.keys[d.key][0]);
-                self.time = if s.reverse { (1. - p) % 1. } else { p } * period;
+            if ui
+                .button("Seek")
+                .on_hover_text("Move the playhead to the selected key.")
+                .clicked()
+            {
+                let (_, frame) = s
+                    .animation
+                    .key_frames(tr.keys[d.key][0], s.count(), s.reverse);
+                self.time = frame as f64 / s.rate();
                 self.playing = false;
                 d.edit = None;
             }
-            if ui.button("Delete key").clicked() {
+            if ui
+                .button("Delete key")
+                .on_hover_text("Remove only the selected keyframe.")
+                .clicked()
+            {
                 tr.keys.remove(d.key);
             }
-            if ui.button("Clear track").clicked() {
+            if ui
+                .button("Clear track")
+                .on_hover_text("Remove every keyframe on this channel.")
+                .clicked()
+            {
                 tr.keys.clear();
             }
         });
@@ -740,9 +808,15 @@ impl Studio {
                     Slider::new(&mut tr.keys[d.key][0], lo..=hi)
                         .text("Key time")
                         .max_decimals(8),
-                );
+                )
+                .on_hover_text("Move the selected key in time without crossing neighbouring keys.");
             }
-            ui.add(Slider::new(&mut tr.keys[d.key][1], min..=max).text("Key value"));
+            let (source, output) = s
+                .animation
+                .key_frames(tr.keys[d.key][0], s.count(), s.reverse);
+            ui.small(format!("Source frame {source} · Output frame {output}"));
+            ui.add(Slider::new(&mut tr.keys[d.key][1], min..=max).text("Key value"))
+                .on_hover_text("Set the value of this channel at the selected key.");
         }
         if active != Some(&edited) {
             let tracks = Arc::make_mut(&mut s.animation.tracks);
@@ -759,83 +833,122 @@ impl Studio {
     }
 
     pub(super) fn library(&mut self, ui: &mut Ui) {
-        title(ui, "Presets");
-        if ui
-            .button("Obsidian Weave   ·   Original")
-            .on_hover_text(
-                "Built-in v0.4 master. Restores the entire scene. Undo returns to your edit.",
-            )
-            .clicked()
-        {
-            self.install_edit(original());
-            self.time = 0.;
+        if self.pending.is_some() {
+            ui.label("Browsing saved scenes won't apply the imported preview.");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Use project")
+                    .on_hover_text("Apply this import before comparing or creating variations.")
+                    .clicked()
+                {
+                    self.edit_import();
+                }
+                if ui
+                    .button("Discard preview")
+                    .on_hover_text("Return to the previous scene.")
+                    .clicked()
+                {
+                    self.discard_import();
+                }
+            });
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Save preset").clicked() {
-                self.save_scene(ui.ctx(), None);
-            }
-            if ui.button("Pin A").clicked() {
-                self.desk.pinned = Some(self.scene.clone());
-            }
+        title(ui, "Presets");
+        ui.add_enabled_ui(self.pending.is_none(), |ui| {
             if ui
-                .add_enabled(self.desk.pinned.is_some(), Button::new("Compare A / B"))
+                .button("Obsidian Weave   ·   Original")
+                .on_hover_text(
+                    "Built-in v0.4 master. Restores the entire scene. Undo returns to your edit.",
+                )
                 .clicked()
             {
-                self.desk.gallery = vec![
-                    Card::new(
-                        self.desk.pinned.clone().unwrap(),
-                        format!(
-                            "A · {}",
-                            self.desk.pinned.as_ref().unwrap().workflow.title()
+                self.install_edit(original());
+                self.time = 0.;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Save preset")
+                    .on_hover_text("Save the current settings as a reusable preset.")
+                    .clicked()
+                {
+                    self.save_scene(ui.ctx(), None);
+                }
+                if ui
+                    .button("Pin A")
+                    .on_hover_text("Keep a temporary reference snapshot for comparison.")
+                    .clicked()
+                {
+                    self.desk.pinned = Some(self.scene.clone());
+                }
+                if ui
+                    .add_enabled(self.desk.pinned.is_some(), Button::new("Compare A / B"))
+                    .on_hover_text("Switch between the pinned snapshot and your current edits.")
+                    .on_disabled_hover_text(
+                        "Switch between the pinned snapshot and your current edits.",
+                    )
+                    .clicked()
+                {
+                    self.desk.gallery = vec![
+                        Card::new(
+                            self.desk.pinned.clone().unwrap(),
+                            format!(
+                                "A · {}",
+                                self.desk.pinned.as_ref().unwrap().workflow.title()
+                            ),
                         ),
-                    ),
-                    Card::new(
-                        self.scene.clone(),
-                        format!("B · {}", self.scene.workflow.title()),
-                    ),
-                ];
-                self.desk.cursor = 0;
-                self.desk.worker = None;
-                self.desk.compare = true;
+                        Card::new(
+                            self.scene.clone(),
+                            format!("B · {}", self.scene.workflow.title()),
+                        ),
+                    ];
+                    self.desk.cursor = 0;
+                    self.desk.worker = None;
+                    self.desk.compare = true;
+                }
+            });
+            if self
+                .desk
+                .pinned
+                .as_ref()
+                .is_some_and(|pin| pin.finish.labels.retained() > 0)
+            {
+                ui.colored_label(
+                    AMBER,
+                    "Pinned A retains its source labels, even if hidden. Check before queueing.",
+                );
+                if ui
+                    .button("Unpin A")
+                    .on_hover_text("Remove the temporary comparison snapshot.")
+                    .clicked()
+                {
+                    self.desk.pinned = None;
+                    self.desk.labels_changed();
+                }
+            }
+            if let Some(p) = self.current_path.clone() {
+                let fav = self.prefs.favourites.contains(&p);
+                if ui
+                    .button(if fav {
+                        "Unpin saved preset"
+                    } else {
+                        "Pin saved preset"
+                    })
+                    .on_hover_text("Add or remove this saved preset from your favourites.")
+                    .clicked()
+                {
+                    if fav {
+                        self.prefs.favourites.retain(|a| a != &p);
+                    } else {
+                        self.prefs.favourites.push(p);
+                    }
+                    if let Err(e) = self.prefs.write() {
+                        self.note(Err(e));
+                    }
+                }
             }
         });
-        if self
-            .desk
-            .pinned
-            .as_ref()
-            .is_some_and(|pin| pin.finish.labels.retained() > 0)
-        {
-            ui.colored_label(
-                AMBER,
-                "Pinned A retains its source labels, even if hidden. Check before queueing.",
-            );
-            if ui.button("Unpin A").clicked() {
-                self.desk.pinned = None;
-                self.desk.labels_changed();
-            }
-        }
-        if let Some(p) = self.current_path.clone() {
-            let fav = self.prefs.favourites.contains(&p);
-            if ui
-                .button(if fav {
-                    "Unpin saved preset"
-                } else {
-                    "Pin saved preset"
-                })
-                .clicked()
-            {
-                if fav {
-                    self.prefs.favourites.retain(|a| a != &p);
-                } else {
-                    self.prefs.favourites.push(p);
-                }
-                if let Err(e) = self.prefs.write() {
-                    self.note(Err(e));
-                }
-            }
-        }
         ui.collapsing("Pinned presets and recent scenes", |ui| {
             ui.small("Enable recent scenes in Options. Only saved files appear here.");
+            let mut seen = std::collections::HashSet::new();
             for (f, p) in self
                 .prefs
                 .favourites
@@ -844,13 +957,55 @@ impl Studio {
                 .map(|p| (true, p))
                 .chain(self.prefs.recent.clone().into_iter().map(|p| (false, p)))
             {
+                if !seen.insert(p.clone()) {
+                    continue;
+                }
                 let name = p.file_stem().unwrap_or_default().to_string_lossy();
+                if f {
+                    ui.push_id(&p, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button(format!("Unpin {name}"))
+                                .on_hover_text(
+                                    "Remove this path from favourites without deleting the file.",
+                                )
+                                .clicked()
+                            {
+                                self.prefs.favourites.retain(|a| a != &p);
+                                if let Err(e) = self.prefs.write() {
+                                    self.note(Err(e));
+                                }
+                            } else if ui
+                                .small_button(format!("Locate {name}"))
+                                .on_hover_text(
+                                    "Choose a replacement location for this saved preset.",
+                                )
+                                .clicked()
+                                && let Some(next) = rfd::FileDialog::new()
+                                    .add_filter("CodeThread scene", &["json"])
+                                    .pick_file()
+                            {
+                                self.prefs.favourites.retain(|a| a != &p && a != &next);
+                                self.prefs.favourites.push(next);
+                                self.prefs.recent.retain(|a| a != &p);
+                                self.desk.thumbs.remove(&p);
+                                if let Err(e) = self.prefs.write() {
+                                    self.note(Err(e));
+                                }
+                            }
+                        })
+                    });
+                }
                 if let Some(texture) = self.desk.thumbs.get(&p) {
                     ui.add(
                         Image::new((texture.id(), texture.resolution_vec2()))
                             .alt_text(name.to_string()),
                     );
-                } else if ui.small_button(format!("Preview {name}")).clicked() {
+                } else if ui
+                    .small_button(format!("Preview {name}"))
+                    .on_hover_text("Preview this saved scene before applying it.")
+                    .clicked()
+                {
                     let path = p.clone();
                     let worker = self.preview_worker.tx.clone();
                     let ctx = ui.ctx().clone();
@@ -886,16 +1041,40 @@ impl Studio {
                     self.request(ui.ctx(), Action::Open(p));
                 }
             }
-        });
+        })
+        .header_response
+        .on_hover_text("Open pinned presets or revisit recently saved scenes.");
         if let Some(dir) = recovery_dir() {
-            ui.collapsing("Recover autosaves",|ui|{
- ui.small("Optional local recovery copies are kept separately from your project. Enable in Options.");
- if ui.button("Open recovery folder").clicked(){let _=std::fs::create_dir_all(&dir);let _=std::process::Command::new("explorer.exe").arg(&dir).spawn();}
- let mut files:Vec<_>=std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e|e.path()).filter(|p|p.extension().is_some_and(|e|e=="json")).collect();files.sort();
- for f in files.into_iter().rev().take(12){if ui.button(f.file_name().unwrap().to_string_lossy()).clicked(){self.request(ui.ctx(),Action::Open(f));}}
- });
+            let panel=ui.collapsing("Recover autosaves",|ui|{
+                ui.small("Recent local recovery copies and the latest for each session. Enable in Options.");
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("Open recovery folder").on_hover_text("Show recovery files in Windows Explorer.").clicked(){
+                        let _=std::fs::create_dir_all(&dir);
+                        let _=std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                    }
+                    if ui.button("Refresh list").on_hover_text("Check for new recovery copies from other windows.").clicked(){self.desk.recovery_list=None;}
+                });
+                let files=self.desk.recovery_list.get_or_insert_with(||recoveries(&dir));
+                if files.is_empty(){ui.label("No recovery copies yet.");}
+                let mut open=None;
+                for f in files {
+                    if ui.push_id(&f.path,|ui|ui.button(&f.label).on_hover_text(f.path.display().to_string())).inner.clicked(){
+                        open=Some(f.path.clone());
+                    }
+                }
+                if let Some(path)=open{self.request(ui.ctx(),Action::Open(path));}
+            });
+            if panel.body_returned.is_none() {
+                self.desk.recovery_list = None;
+            }
+            panel
+                .header_response
+                .on_hover_text("Browse automatically saved recovery snapshots.");
         }
         ui.separator();
+        if self.pending.is_some() {
+            return;
+        }
         title(ui, "Generate variations");
         ui.small("Lock the parts to keep. Source data is always preserved.");
         let d = &mut self.desk;
@@ -904,13 +1083,20 @@ impl Studio {
                 .iter()
                 .enumerate()
             {
-                ui.checkbox(&mut d.locks[j], *l);
+                ui.checkbox(&mut d.locks[j], *l)
+                    .on_hover_text("Keep this group unchanged when generating variations.");
             }
         });
         ui.horizontal(|ui| {
             let l = ui.label("Seed");
-            ui.add(DragValue::new(&mut d.seed)).labelled_by(l.id);
-            if ui.button("Next set").clicked() {
+            ui.add(DragValue::new(&mut d.seed))
+                .on_hover_text("Set the seed used to reproduce this set of variations.")
+                .labelled_by(l.id);
+            if ui
+                .button("Next set")
+                .on_hover_text("Change the seed to explore a new set of variations.")
+                .clicked()
+            {
                 d.seed = d.seed.wrapping_add(12);
             }
         });
@@ -918,6 +1104,10 @@ impl Studio {
             .add_enabled(
                 d.locks.contains(&false) && self.scene.validate().is_ok(),
                 Button::new("Generate 12 previews"),
+            )
+            .on_hover_text("Create variations from the current scene using the unlocked groups.")
+            .on_disabled_hover_text(
+                "Create variations from the current scene using the unlocked groups.",
             )
             .clicked()
         {
@@ -936,7 +1126,15 @@ impl Studio {
                 "Toolbar exports the current scene · {}",
                 self.scene.workflow.title()
             ));
-            ui.checkbox(&mut d.compare, "Show animated previews");
+            ui.checkbox(&mut d.compare, "Show gallery").on_hover_text(
+                "Show the comparison or variation cards instead of the main preview.",
+            );
+            ui.add_enabled(
+                !self.prefs.reduced,
+                Checkbox::new(&mut d.animate_cards, "Animate thumbnails"),
+            )
+            .on_hover_text("Update gallery previews during playback. Turn off to keep stills.")
+            .on_disabled_hover_text("Reduced motion keeps thumbnails still.");
         }
     }
     pub(super) fn gallery(&mut self, ui: &mut Ui) {
@@ -973,7 +1171,7 @@ impl Studio {
         }
         if !w.busy
             && (d.cursor != 0
-                || d.stamp != Some(self.time)
+                || (d.animate_cards && !self.prefs.reduced && d.stamp != Some(self.time))
                 || d.gallery.iter().any(|c| c.image.is_none()))
         {
             if d.cursor == 0 {
@@ -1000,6 +1198,7 @@ impl Studio {
             .min(width * 0.65);
         let mut pick = None;
         let mut queue = None;
+        let mut render_card = None;
         ScrollArea::vertical().show(ui, |ui| {
             for (row, cards) in d.gallery.chunks(cols).enumerate() {
                 ui.horizontal(|ui| {
@@ -1009,7 +1208,8 @@ impl Studio {
                             ui.vertical(|ui| {
                                 ui.set_width(width);
                                 let (rect, resp) =
-                                    ui.allocate_exact_size(vec2(width, height), Sense::click());
+                                    ui.allocate_exact_size(vec2(width, height), Sense::click());let resp=resp.on_hover_text("Apply this variation to the scene. Undo restores the previous settings.");
+                                resp.widget_info(||WidgetInfo::labeled(Role::Button,resp.enabled(),format!("Apply {}",card.name)));
                                 ui.painter().rect_filled(rect, 4., INK);
                                 if let Some(t) = &card.image {
                                     let size = t.resolution_vec2();
@@ -1021,19 +1221,24 @@ impl Studio {
                                         Color32::WHITE,
                                     );
                                 }
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button(&card.name).clicked() || resp.clicked() {
-                                        pick = Some(i);
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            ready && card.shown_frame.is_some(),
-                                            Button::new("+ Queue").small(),
-                                        )
-                                        .clicked()
-                                    {
-                                        queue = Some(i);
-                                    }
+                                if resp.has_focus() || resp.hovered(){ui.painter().rect_stroke(rect,4.,Stroke::new(2.,MINT),StrokeKind::Inside);}
+                                if resp.clicked(){pick=Some(i);}
+                                ui.add(Label::new(&card.name).truncate()).on_hover_text(&card.name);
+                                ui.horizontal_wrapped(|ui|{
+                                    let available=ready && card.shown_frame.is_some();
+                                    let q=ui.add_enabled(available,Button::new("+ Queue").small()).on_hover_text("Add this variation using the displayed frame and current queue options.");
+                                    ui.ctx().accesskit_node_builder(q.id,|n|n.set_label(format!("Queue {}",card.name)));
+                                    if q.clicked(){queue=Some(i);}
+                                    ui.add_enabled_ui(available,|ui|{
+                                        let menu=ui.menu_button("Export",|ui|{
+                                            for (movie,label,tip) in [(false,"Save PNG","Save this card’s displayed frame at output resolution."),(true,"Export movie","Render the entire variation without applying it to your scene.")] {
+                                                if ui.button(label).on_hover_text(tip).clicked(){
+                                                    render_card=Some((i,movie));ui.close();
+                                                }
+                                            }
+                                        }).response.on_hover_text("Save this variation as an image or movie without replacing your scene.");
+                                        ui.ctx().accesskit_node_builder(menu.id,|n|n.set_label(format!("Export {}",card.name)));
+                                    });
                                 });
                             });
                         });
@@ -1045,8 +1250,21 @@ impl Studio {
             && let Some(frame) = d.gallery[i].shown_frame
             && let Some(folder) = rfd::FileDialog::new().pick_folder()
         {
-            let result = self.batch.enqueue(&d.gallery[i].scene, &folder, frame);
-            self.note(result.map(|_| "Added to Queue".into()));
+            let result = self
+                .batch
+                .enqueue_async(ui.ctx(), &d.gallery[i].scene, &folder, frame);
+            if result.is_ok() {
+                self.page = Page::Queue;
+            }
+            self.note(result.map(|_| "Preparing job in Queue…".into()));
+            return;
+        }
+        if let Some((i, movie)) = render_card {
+            let card = &self.desk.gallery[i];
+            if let Some(frame) = card.shown_frame {
+                self.render_choice(ui.ctx(), card.scene.clone(), movie, frame);
+            }
+            return;
         }
         if let Some(i) = pick {
             let scene = self.desk.gallery[i].scene.clone();
@@ -1060,12 +1278,19 @@ impl Studio {
     }
     pub(super) fn find_settings(&mut self, ui: &mut Ui) {
         title(ui, "Find a control");
-        if ui.button("Keyboard shortcuts").clicked() {
+        if ui
+            .button("Keyboard shortcuts")
+            .on_hover_text("Review and change the keys assigned to editor commands.")
+            .clicked()
+        {
             self.page = Page::Shortcuts;
         }
         let label = ui.label("Search settings");
         let search = ui
             .add(TextEdit::singleline(&mut self.desk.lookup).hint_text("Try bloom, seed or camera"))
+            .on_hover_text(
+                "Search settings by name or keyword. Press Enter to open the first result.",
+            )
             .labelled_by(label.id);
         if std::mem::take(&mut self.desk.focus_lookup) {
             search.request_focus();
@@ -1130,7 +1355,12 @@ impl Studio {
             if !label.to_lowercase().contains(&query) && !aliases.contains(&query) {
                 continue;
             }
-            if ui.button(label).clicked() || (enter && count == 0) {
+            if ui
+                .button(label)
+                .on_hover_text("Open the matching section and reveal this setting.")
+                .clicked()
+                || (enter && count == 0)
+            {
                 self.page = page;
                 if page == Page::Labels {
                     self.pin_browser.style =
@@ -1166,12 +1396,17 @@ impl Studio {
             ui.small("No matching controls.");
         }
         ui.separator();
-        if ui.button("Focus mode   ·   Esc to exit").clicked() {
+        if ui
+            .button("Focus mode   ·   Esc to exit")
+            .on_hover_text("Hide the editor controls to view the preview. Press Esc to return.")
+            .clicked()
+        {
             self.desk.focus = true;
         }
         ui.checkbox(&mut self.desk.smooth_playback,"Supersample playback").on_hover_text("Render at twice the display dimensions when the preview budget allows. Paused frames do this automatically.");
-        ui.checkbox(&mut self.desk.adaptive, "Adaptive preview");
-        ui.checkbox(&mut self.desk.suspend, "Pause preview when inactive");
+        ui.checkbox(&mut self.desk.adaptive, "Adaptive preview").on_hover_text("Reduce preview resolution when rendering is slow. Exports keep their full resolution.");
+        ui.checkbox(&mut self.desk.suspend, "Pause preview when inactive")
+            .on_hover_text("Pause preview playback when the window loses focus.");
         if self.desk.adaptive {
             ui.small(format!("Adaptive playback limit   {} px", self.desk.limit));
         }
@@ -1189,7 +1424,10 @@ impl Studio {
                 Ok(r) => {
                     self.desk.pending = None;
                     match r {
-                        Ok(s) => self.desk.last_saved = Some(s),
+                        Ok(s) => {
+                            self.desk.last_saved = Some(s);
+                            self.desk.recovery_list = None;
+                        }
                         Err(e) => self.note(Err(e)),
                     }
                 }
@@ -1219,6 +1457,19 @@ impl Studio {
         }
         *t = Instant::now();
         if let Some(dir) = recovery_dir() {
+            let session = match self.desk.recovery_session {
+                Some(id) => id,
+                None => {
+                    let mut bytes = [0; 8];
+                    if getrandom::fill(&mut bytes).is_err() {
+                        self.note(Err("Could not create recovery session.".into()));
+                        return;
+                    }
+                    let id = u64::from_le_bytes(bytes);
+                    self.desk.recovery_session = Some(id);
+                    id
+                }
+            };
             let s = scene.clone();
             let (tx, rx) = mpsc::channel();
             self.desk.pending = Some(rx);
@@ -1231,7 +1482,7 @@ impl Studio {
                     ctx.request_repaint();
                     return;
                 }
-                let _ = tx.send(snapshot(dir, &s).map(|_| s));
+                let _ = tx.send(snapshot(dir, &s, session).map(|_| s));
                 ctx.request_repaint();
             });
         }
@@ -1243,41 +1494,183 @@ fn original() -> Scene {
 pub(super) fn recovery_dir() -> Option<PathBuf> {
     crate::data_path("Recovery")
 }
-fn snapshot(dir: PathBuf, s: &Scene) -> Result<(), String> {
-    use std::{fs, time::SystemTime};
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+struct Recovery {
+    path: PathBuf,
+    stamp: u64,
+    session: String,
+    label: String,
+}
+fn recovery_entry(path: PathBuf) -> Option<Recovery> {
+    let mut parts = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix("Recovery-")?
+        .strip_suffix(".json")?
+        .splitn(3, '-');
+    let stamp = parts.next()?;
+    if stamp.len() != 13 || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let stamp = stamp.parse::<u64>().ok()?;
+    let session = parts.next()?;
+    let title = match parts.next() {
+        None if session.parse::<u32>().is_ok() => "Earlier session",
+        Some(t)
+            if session.len() == 16
+                && session.bytes().all(|b| b.is_ascii_hexdigit())
+                && !t.is_empty()
+                && t.chars().all(|c| c.is_alphanumeric() || " _-".contains(c)) =>
+        {
+            t
+        }
+        _ => return None,
+    };
+    let label = format!("{} · {}", title, utc_label(stamp));
+    Some(Recovery {
+        label,
+        stamp,
+        session: session.to_owned(),
+        path,
+    })
+}
+fn utc_label(stamp: u64) -> String {
+    let minutes = stamp / 60000;
+    let mut days = minutes / 1440;
+    let mut year = 1970;
+    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    loop {
+        let n = if leap(year) { 366 } else { 365 };
+        if days < n {
+            break;
+        }
+        year += 1;
+        days -= n;
+    }
+    let lengths = [
+        31,
+        if leap(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut m = 0;
+    while days >= lengths[m] {
+        days -= lengths[m];
+        m += 1;
+    }
+    format!(
+        "{year}-{:02}-{:02}  {:02}:{:02}:{:02} UTC",
+        m + 1,
+        days + 1,
+        minutes / 60 % 24,
+        minutes % 60,
+        stamp / 1000 % 60
+    )
+}
+fn recoveries(dir: &std::path::Path) -> Vec<Recovery> {
+    let mut rows: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|f| f.is_file()))
+        .filter_map(|e| recovery_entry(e.path()))
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.stamp));
+    rows
+}
+fn rotate_snapshots(dir: &std::path::Path) {
+    let mut protected = std::collections::HashSet::new();
+    for (i, r) in recoveries(dir).into_iter().enumerate() {
+        if !protected.insert(r.session) && i >= 8 {
+            let _ = std::fs::remove_file(r.path);
+        }
+    }
+}
+fn snapshot(dir: PathBuf, s: &Scene, session: u64) -> Result<(), String> {
+    use std::time::SystemTime;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let file = dir.join(format!("Recovery-{stamp}-{}.json", std::process::id()));
-    export::save(&file, s)?;
-    let mut paths: Vec<_> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
-                s.strip_prefix("Recovery-")
-                    .and_then(|t| t.strip_suffix(".json"))
-                    .and_then(|t| t.split_once('-'))
-                    .is_some_and(|(x, y)| {
-                        x.len() == 13 && x.parse::<u64>().is_ok() && y.parse::<u32>().is_ok()
-                    })
-            })
+    let title: String = s
+        .workflow
+        .title()
+        .chars()
+        .take(40)
+        .map(|c| {
+            if c.is_alphanumeric() || " _-".contains(c) {
+                c
+            } else {
+                '_'
+            }
         })
         .collect();
-    paths.sort();
-    for p in paths.iter().rev().skip(8) {
-        let _ = fs::remove_file(p);
-    }
+    let title = if title.trim().is_empty() {
+        "Untitled"
+    } else {
+        title.trim()
+    };
+    let file = dir.join(format!("Recovery-{stamp}-{session:016x}-{title}.json"));
+    export::save(&file, s)?;
+    rotate_snapshots(&dir);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accessible_gallery_keeps_snapshot_when_export_menu_opens() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut a = Studio::new().unwrap();
+        let original = a.scene.clone();
+        a.desk.compare = true;
+        a.desk.animate_cards = false;
+        a.desk.stamp = Some(0.);
+        for id in 1..=2 {
+            let mut s = a.scene.clone();
+            s.seed = id;
+            let mut card = Card::new(s, format!("Seed {id}"));
+            card.shown_frame = Some(42);
+            a.desk.gallery.push(card);
+        }
+        let mut h = Harness::builder()
+            .with_size(vec2(720., 480.))
+            .with_context_setup(theme)
+            .with_accessibility_check(true)
+            .build_ui_state(
+                |ui, a: &mut Studio| {
+                    for card in &mut a.desk.gallery {
+                        card.image.get_or_insert_with(|| {
+                            ui.ctx().load_texture(
+                                "test",
+                                egui::ColorImage::filled([8, 8], MINT),
+                                TextureOptions::LINEAR,
+                            )
+                        });
+                    }
+                    a.gallery(ui);
+                },
+                a,
+            );
+        h.run();
+        h.get_by_label("Apply Seed 1");
+        h.get_by_label("Queue Seed 1");
+        h.get_by_label("Export Seed 2").click();
+        h.run();
+        h.get_by_label("Export movie");
+        h.get_by_label("Save PNG");
+        assert_eq!(h.state().scene, original);
+        assert_eq!(h.state().desk.gallery[1].shown_frame, Some(42));
+    }
     #[test]
     fn gallery_keeps_last_displayed_frame_until_next_completion() {
         let mut card = Card::new(Scene::default(), "Sample".to_owned());
@@ -1557,6 +1950,49 @@ mod tests {
         assert_ne!(s.knots, base.knots);
     }
     #[test]
+    fn recovery_retains_other_sessions_and_skips_foreign_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |stamp: u64, id: u64| {
+            let path = dir
+                .path()
+                .join(format!("Recovery-{stamp}-{id:016x}-Demo.json"));
+            std::fs::write(&path, "{}").unwrap();
+            path
+        };
+        let first = make(1709164800000, 1);
+        let unrelated = dir.path().join("scene.json");
+        std::fs::write(&unrelated, "{}").unwrap();
+        for i in 1..=14 {
+            make(1709164800000 + i, 2);
+        }
+        rotate_snapshots(dir.path());
+        assert!(first.exists() && unrelated.exists());
+        assert_eq!(recoveries(dir.path()).len(), 9);
+        assert_eq!(utc_label(1709164800000), "2024-02-29  00:00:00 UTC");
+    }
+    #[test]
+    fn incoming_data_preserves_edits_and_rate_undo_is_separate() {
+        let mut a = Studio::new().unwrap();
+        a.scene.workflow = crate::activity::from_buffer("fn old() {}", "main.rs").unwrap();
+        let mut next = crate::activity::from_buffer("fn new() {}", "main.rs").unwrap();
+        next.weights[0] = 0.31;
+        let old = a.scene.clone();
+        a.desk.past.push_back(old.clone());
+        a.desk.future.push(old.clone());
+        a.desk.edit = Some((0, 0.5, 0.));
+        a.desk.rebase_source(&old, &next);
+        assert!(a.desk.has_draft());
+        for entry in [&a.desk.past[0], &a.desk.future[0]] {
+            assert!(Arc::ptr_eq(&entry.workflow.profile, &next.profile));
+            assert_eq!(entry.workflow.weights[0], 0.31);
+        }
+        a.rate_error = Some("pending".into());
+        a.rate = "45/".into();
+        a.history(false);
+        assert_eq!(a.rate, a.scene.rate_name());
+        assert!(a.rate_error.is_none() && a.desk.has_draft() && a.desk.past.len() == 1);
+    }
+    #[test]
     fn variation_and_recovery() {
         let master = original();
         master.validate().unwrap();
@@ -1567,7 +2003,7 @@ mod tests {
         assert_eq!(b, vary(&master, [true, true, false, false, true], 7389));
         assert_eq!(master, vary(&master, [true; 5], 11));
         let dir = tempfile::tempdir().unwrap();
-        snapshot(dir.path().to_owned(), &b).unwrap();
+        snapshot(dir.path().to_owned(), &b, 1).unwrap();
         let file = std::fs::read_dir(dir.path())
             .unwrap()
             .next()

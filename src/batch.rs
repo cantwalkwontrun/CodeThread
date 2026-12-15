@@ -109,6 +109,8 @@ struct SavedJob {
     path: PathBuf,
     label: String,
     resumable: bool,
+    requeue: bool,
+    movie: Option<PathBuf>,
 }
 #[derive(Clone, Copy)]
 struct Settings {
@@ -149,6 +151,8 @@ struct Status {
 pub struct Batch {
     state: Arc<State>,
     worker: Option<JoinHandle<()>>,
+    preparing: bool,
+    checking: bool,
     settings: Settings,
     format: Format,
     still: bool,
@@ -157,6 +161,20 @@ pub struct Batch {
     folder: Option<PathBuf>,
     discovered: Vec<SavedJob>,
     scanning: Option<std::sync::mpsc::Receiver<Result<Vec<SavedJob>, String>>>,
+}
+impl State {
+    fn insert(&self, job: Job) -> Result<(), String> {
+        let path = job.path.clone();
+        {
+            let mut queue = self.queue.lock().unwrap();
+            if queue.iter().any(|j| j.path == path) {
+                return Err("This checkpoint is already queued.".into());
+            }
+            queue.push_back(job);
+        }
+        self.status.lock().unwrap().folder = path;
+        Ok(())
+    }
 }
 impl Drop for Batch {
     fn drop(&mut self) {
@@ -179,16 +197,76 @@ impl Batch {
             frame: (self.still && self.format != Format::Movie).then_some(frame),
         }
     }
-    pub fn enqueue(&mut self, s: &Scene, folder: &Path, frame: u32) -> Result<(), String> {
+    #[cfg(test)]
+    fn enqueue(&mut self, s: &Scene, folder: &Path, frame: u32) -> Result<(), String> {
         self.add(s, folder, self.plan(frame))
     }
+    #[cfg(test)]
     fn add(&mut self, s: &Scene, folder: &Path, plan: Plan) -> Result<(), String> {
-        plan.validate(s)?;
         self.check_capacity()?;
-        // Do not acknowledge a queued job until it is recoverable after closing.
-        let job = worker::prepare(folder, s, plan)?;
-        self.state.status.lock().unwrap().folder = job.path.clone();
-        self.state.queue.lock().unwrap().push_back(job);
+        self.state.insert(worker::prepare(folder, s, plan)?)
+    }
+
+    pub fn enqueue_async(
+        &mut self,
+        ctx: &egui::Context,
+        s: &Scene,
+        folder: &Path,
+        frame: u32,
+    ) -> Result<(), String> {
+        self.check_capacity()?;
+        let (scene, path, plan) = (s.clone(), folder.to_owned(), self.plan(frame));
+        self.background(ctx, "Saving scene snapshot…", move |state| {
+            state.insert(worker::prepare(&path, &scene, plan)?)?;
+            Ok("Added to queue.".into())
+        })
+    }
+    fn restore_async(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        fresh: bool,
+    ) -> Result<(), String> {
+        self.check_capacity()?;
+        self.background(ctx, "Reading saved job…", move |state| {
+            state.insert(worker::recover_job(path, fresh)?)?;
+            Ok(if fresh {
+                "New job saved in a separate folder."
+            } else {
+                "Added saved job to queue."
+            }
+            .into())
+        })
+    }
+    fn background(
+        &mut self,
+        ctx: &egui::Context,
+        label: &str,
+        task: impl FnOnce(&State) -> Result<String, String> + Send + 'static,
+    ) -> Result<(), String> {
+        if self.active() {
+            return Err("Wait for the current operation to finish.".into());
+        }
+        let state = self.state.clone();
+        let ctx = ctx.clone();
+        state.cancel.store(false, Ordering::Release);
+        *state.status.lock().unwrap() = Status {
+            message: label.into(),
+            ..Default::default()
+        };
+        self.worker = Some(
+            std::thread::Builder::new()
+                .name("CodeThread job preparation".into())
+                .spawn(move || {
+                    let result = task(&state);
+                    state.status.lock().unwrap().message =
+                        result.unwrap_or_else(|e| format!("Queue · {e}"));
+                    ctx.request_repaint();
+                })
+                .map_err(|e| e.to_string())?,
+        );
+        self.preparing = true;
+        self.checking = false;
         Ok(())
     }
     fn check_capacity(&self) -> Result<(), String> {
@@ -200,24 +278,17 @@ impl Batch {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn recover(&self, path: PathBuf) -> Result<(), String> {
         self.check_capacity()?;
-        let (s, plan, identity) = worker::restore(&path, None)?;
-        let mut queue = self.state.queue.lock().unwrap();
-        if queue.iter().any(|j| j.path == path) {
-            return Err("This checkpoint is already queued.".into());
-        }
-        queue.push_back(Job {
-            identity,
-            path,
-            label: format!("Recovered · {}", plan.label(&s)),
-        });
-        Ok(())
+        self.state.insert(worker::recover_job(path, false)?)
     }
     fn start(&mut self) {
         if self.active() {
             return;
         }
+        self.preparing = false;
+        self.checking = false;
         let state = self.state.clone();
         state.paused.store(false, Ordering::Release);
         state.cancel.store(false, Ordering::Release);
@@ -285,7 +356,11 @@ impl Batch {
         if self.discovered.is_empty() {
             return;
         }
-        if ui.small_button("Close saved jobs").clicked() {
+        if ui
+            .small_button("Close saved jobs")
+            .on_hover_text("Return to the queue without adding any saved jobs.")
+            .clicked()
+        {
             self.discovered.clear();
             return;
         }
@@ -307,21 +382,58 @@ impl Batch {
                             .any(|j| j.path == job.path);
                         if queued {
                             ui.small("Already queued");
-                        } else if job.resumable && ui.small_button("Add to queue").clicked() {
-                            request = Some(job.path.clone());
+                        } else if job.resumable
+                            && ui
+                                .small_button("Add to queue")
+                                .on_hover_text(
+                                    "Resume this saved snapshot. Frames are checked when the queue starts.",
+                                )
+                                .clicked()
+                        {
+                            request = Some((job.path.clone(),false));
+                        }
+                        if let Some(movie)=&job.movie {
+                            #[cfg(windows)]
+                            if ui.small_button("Open movie").on_hover_text("Play the existing movie in your default Windows player.").clicked(){
+                                self.note=match movie.symlink_metadata(){
+                                    Ok(meta) if meta.is_file()=>std::process::Command::new("explorer.exe").arg(movie).spawn().err().map(|e|e.to_string()).unwrap_or_default(),
+                                    _=>"Movie missing or no longer a regular file. Scan again.".into(),
+                                };
+                            }
+                            #[cfg(not(windows))]
+                            ui.small(movie.display().to_string());
+                        }
+                        if job.requeue && ui.small_button("Requeue as new").on_hover_text("Save a fresh copy beside the old job and render from scratch. Original files stay untouched.").clicked(){
+                            request=Some((job.path.clone(),true));
                         }
                         ui.separator();
                     });
                 }
             });
-        if let Some(path) = request {
-            self.note = self.recover(path).err().unwrap_or_default();
+        if let Some((path, fresh)) = request {
+            self.note = self
+                .restore_async(ui.ctx(), path, fresh)
+                .err()
+                .unwrap_or_default();
         }
     }
+    fn invalidate_preflight(&mut self) {
+        if self.checking && !self.active() {
+            self.state.status.lock().unwrap().message.clear();
+            self.checking = false;
+        }
+    }
+
     fn options(&mut self, ui: &mut egui::Ui, s: &Scene, frame: Option<u32>) {
         ui.horizontal_wrapped(|ui| {
             for f in [Format::Movie, Format::Png, Format::Png16, Format::Exr] {
-                ui.selectable_value(&mut self.format, f, f.name());
+                ui.selectable_value(&mut self.format, f, f.name())
+                    .on_hover_text(match f {
+                        Format::Movie => "Encode the rendered frames as a video file.",
+                        Format::Png => "Save 8-bit PNG files for general viewing.",
+                        Format::Png16 => "Save 16-bit PNG files for finer colour gradients.",
+                        Format::Exr => "Preserve high dynamic range in EXR files for compositing.",
+                    });
             }
         });
         if self.format != Format::Movie {
@@ -331,7 +443,7 @@ impl Batch {
                     || "Displayed frame only · waiting for preview".to_owned(),
                     |f| format!("Displayed frame only ({f})"),
                 ),
-            );
+            ).on_hover_text("Export only the frame currently visible in the preview instead of a complete sequence.");
         }
         let plan = self.plan(frame.unwrap_or_default());
         let raw = plan.raw_mib(s);
@@ -362,6 +474,9 @@ impl Batch {
                     .as_ref()
                     .map_or("Choose output folder…", |_| "Change output folder…"),
             )
+            .on_hover_text(
+                "Choose where new jobs store their scenes, frames and completed exports.",
+            )
             .clicked()
             && let Some(path) = rfd::FileDialog::new().pick_folder()
         {
@@ -374,33 +489,46 @@ impl Batch {
                     plan.frame.is_none() || frame.is_some(),
                     egui::Button::new("Queue current scene"),
                 )
+                .on_hover_text(
+                    "Save a snapshot of this scene and its output settings as a new queue entry.",
+                )
+                .on_disabled_hover_text(
+                    "Save a snapshot of this scene and its output settings as a new queue entry.",
+                )
                 .clicked()
             {
-                self.note = self.add(s, &path, plan).err().unwrap_or_default();
+                self.note = self
+                    .enqueue_async(ui.ctx(), s, &path, frame.unwrap_or_default())
+                    .err()
+                    .unwrap_or_default();
             }
         }
         self.recovery(ui);
         if ui.button("Recover job folder…").on_hover_text("Choose a trusted CodeThread job folder containing scene.json and job.json. Existing frames are reused. Encoding restarts from the saved frames.").clicked()
             && let Some(path)=rfd::FileDialog::new().pick_folder(){
-            self.note=self.recover(path).err().unwrap_or_default();
+            self.note=self.restore_async(ui.ctx(),path,false).err().unwrap_or_default();
+        }
+        if ui.button("Requeue as new…").on_hover_text("Choose a trusted job folder. Save a new scene and render plan next to it without reusing its frames.").clicked()
+            && let Some(path)=rfd::FileDialog::new().pick_folder(){
+            self.note=self.restore_async(ui.ctx(),path,true).err().unwrap_or_default();
         }
         ui.checkbox(&mut self.settings.repair,"Rebuild damaged checkpoints")
             .on_hover_text("Preserve unverified frames and checksums in a separate folder, then render those frames again. Applies to the next queue run.");
         ui.collapsing("Queue settings · resources and encoding",|ui|{
             ui.small("Applies to all queued jobs on start. Transparent movies always use ProRes 4444 MOV.");
             ui.add(egui::Slider::new(&mut self.settings.duty,10..=100).suffix("%").text("Render duty")).on_hover_text("Adds idle time between frames. Approximate, not a driver-level GPU cap.");
-            ui.add(egui::Slider::new(&mut self.settings.threads,1..=16).text("FFmpeg threads"));
+            ui.add(egui::Slider::new(&mut self.settings.threads,1..=16).text("FFmpeg threads")).on_hover_text("Limit how many CPU threads FFmpeg can use when encoding.");
             ui.label("Opaque movies · H.264 MP4");
             ui.horizontal_wrapped(|ui|{
                 for (id,label) in [("libx264","CPU"),("h264_nvenc","NVIDIA"),("h264_amf","AMD"),("h264_qsv","Intel")]{
-                    ui.selectable_value(&mut self.settings.codec,id,label);
+                    ui.selectable_value(&mut self.settings.codec,id,label).on_hover_text("Select the processor and encoder used to compress the movie.");
                 }
             });
             if self.settings.codec!="libx264"{
-                ui.add(egui::Slider::new(&mut self.settings.mbps,1..=500).text("Mbps"));
+                ui.add(egui::Slider::new(&mut self.settings.mbps,1..=500).text("Mbps")).on_hover_text("Set the target video bitrate. Higher values usually produce larger files.");
                 ui.small(format!("Target {:.1} MiB for current movie. Needs compatible FFmpeg and drivers. If encoding fails, choose CPU and restart the queue.",self.settings.mbps as f64*1e6*s.total() as f64/s.rate()/8./1048576.));
             }else{ui.small("CPU encoding uses each scene’s CRF.");}
-        });
+        }).header_response.on_hover_text("Adjust the encoder and processing limits for future jobs.");
     }
     pub fn panel(&mut self, ui: &mut egui::Ui, s: &Scene, frame: Option<u32>) {
         let active = self.active();
@@ -416,18 +544,22 @@ impl Batch {
             .id_salt("batch-v1")
             .default_open(true)
             .show(ui, |ui| {
-                if active {
+                if active && self.preparing {
+                    ui.spinner();
+                    if self.checking && ui.button("Stop check").on_hover_text("Stop the queue inspection and leave saved jobs unchanged.").clicked(){self.cancel();}
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                } else if active {
                     let cancelled = self.state.cancel.load(Ordering::Acquire);
                     ui.add_enabled_ui(!cancelled, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             let paused = self.state.paused.load(Ordering::Acquire);
-                            if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
+                            if ui.button(if paused { "Resume" } else { "Pause" }).on_hover_text("Pause processing at a safe point or continue the paused job.").clicked() {
                                 self.state.paused.store(!paused, Ordering::Release);
                                 if let Some(w) = &self.worker {
                                     w.thread().unpark()
                                 }
                             }
-                            if ui.button("Stop and keep frames").clicked() {
+                            if ui.button("Stop and keep frames").on_hover_text("Stop the queue and retain completed frames so you can resume later.").clicked() {
                                 self.cancel();
                             }
                         })
@@ -440,9 +572,18 @@ impl Batch {
                     }
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                 } else {
+                    if n>0 && ui.button("Queue preflight").on_hover_text("Check saved snapshots, free disk space and advertised encoders without rendering. Drivers are tested at render time.").clicked(){
+                        let codec=self.settings.codec;
+                        self.note=self.background(ui.ctx(),"Checking queued snapshots…",move|state|worker::preflight(state,codec)).err().unwrap_or_default();
+                        self.checking=self.note.is_empty();
+                    }
+                    let previous_codec=self.settings.codec;
                     self.options(ui, s, frame);
+                    if self.settings.codec!=previous_codec {
+                        self.invalidate_preflight();
+                    }
                     if ui
-                        .add_enabled(n > 0, egui::Button::new("Start queue"))
+                        .add_enabled(n > 0, egui::Button::new("Start queue")).on_hover_text("Begin processing waiting jobs in order.").on_disabled_hover_text("Begin processing waiting jobs in order.")
                         .clicked()
                     {
                         self.start()
@@ -451,7 +592,7 @@ impl Batch {
                 if !self.note.is_empty() {
                     ui.label(&self.note);
                 }
-                ui.checkbox(&mut self.diagnostics,"Performance diagnostics");
+                ui.checkbox(&mut self.diagnostics,"Performance diagnostics").on_hover_text("Show current editor estimates and queue timing. Use Queue preflight to check saved jobs.");
                 if self.diagnostics {
                     ui.small("Current scene");
                     ui.small(export::estimate(s));
@@ -463,17 +604,19 @@ impl Batch {
                 if self.diagnostics && !state.elapsed.is_zero(){
                     ui.small(format!("Last queue run {:.1} s including pauses.", state.elapsed.as_secs_f64()));
                 }
-                if active {
+                if active && !self.preparing {
                     ui.add(egui::ProgressBar::new(state.progress).show_percentage());
                 }
                 if !state.message.is_empty() {
-                    ui.label(&state.message);
+                    if self.checking && !active {
+                        egui::ScrollArea::vertical().id_salt("queue-preflight").max_height(260.).show(ui,|ui|{ui.label(&state.message);});
+                    }else{ ui.label(&state.message); }
                 }
                 if !state.folder.as_os_str().is_empty() {
                     ui.small(state.folder.display().to_string());
                     #[cfg(windows)]
-                    if ui.button("Open job folder").clicked() && let Err(e)=std::process::Command::new("explorer.exe").arg(&state.folder).spawn(){self.note=e.to_string();}
-                    if ui.button("Copy job path").clicked() {
+                    if ui.button("Open job folder").on_hover_text("Open the folder containing this job’s scene and rendered files.").clicked() && let Err(e)=std::process::Command::new("explorer.exe").arg(&state.folder).spawn(){self.note=e.to_string();}
+                    if ui.button("Copy job path").on_hover_text("Copy the full path of this job’s folder to the clipboard.").clicked() {
                         ui.ctx().copy_text(state.folder.display().to_string());
                     }
                 }
@@ -484,7 +627,7 @@ impl Batch {
                     for (i, job) in queue.iter().enumerate() {
                         ui.push_id(i, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                if !active && ui.small_button("Remove").clicked() {
+                                if !active && !self.active() && ui.small_button("Remove").on_hover_text("Remove this entry from the queue. Its files stay on disk.").clicked() {
                                     remove = Some(i)
                                 }
                                 ui.label(format!("{}. {}", i + 1, job.label))
@@ -494,8 +637,10 @@ impl Batch {
                     }
                     if let Some(i) = remove {
                         queue.remove(i);
+                        drop(queue);
+                        self.invalidate_preflight();
                     }
                 }
-            });
+            }).header_response.on_hover_text("Show queued scenes, progress and controls for starting or stopping a render.");
     }
 }

@@ -82,6 +82,14 @@ impl Animation {
         }
         p - f64::from(self.ramp) * (TAU * p).sin() / TAU
     }
+    pub(crate) fn key_frames(&self, phase: f64, n: u32, reverse: bool) -> (u32, u32) {
+        let nearest = |t: f64| ((t * n as f64).round() as u32).min(n - 1);
+        let frame = nearest(self.inverse(phase));
+        (
+            nearest(phase),
+            if reverse { (n - frame) % n } else { frame },
+        )
+    }
     pub fn inverse(&self, p: f64) -> f64 {
         if self.ramp == 0. || p == 0. {
             return p;
@@ -355,5 +363,19 @@ mod tests {
         assert!(s.sampling_hint().is_some());
         s.knots[0][0] = f32::MAX;
         assert!(s.validate().is_err());
+    }
+}
+
+#[test]
+fn key_seek_uses_nearest_frame_before_reversing() {
+    for ramp in [0., 0.45, -0.75] {
+        let animation = Animation {
+            ramp,
+            ..Default::default()
+        };
+        let p = animation.warp(0.26);
+        assert_eq!(animation.key_frames(p, 10, false).1, 3);
+        assert_eq!(animation.key_frames(p, 10, true).1, 7);
+        assert_eq!(animation.key_frames(0., 10, true).1, 0);
     }
 }

@@ -221,6 +221,7 @@ impl Editors {
                 .hint_text("e.g. Zed")
                 .char_limit(48),
         )
+        .on_hover_text("Set the name displayed in the IDE list.")
         .labelled_by(l.id);
         ui.horizontal_wrapped(|ui| {
             for (kind, label) in [
@@ -229,7 +230,10 @@ impl Editors {
                 (Input::Marker, "Folder of project file"),
                 (Input::Buffer, "Buffer via stdin"),
             ] {
-                ui.selectable_value(&mut p.input, kind, label);
+                ui.selectable_value(&mut p.input, kind, label)
+                    .on_hover_text(
+                        "Choose how the editor supplies a project or buffer to CodeThread.",
+                    );
             }
         });
         let l = ui.label("IDE path variable");
@@ -238,6 +242,7 @@ impl Editors {
                 .hint_text("e.g. $ProjectFileDir$")
                 .char_limit(256),
         )
+        .on_hover_text("Enter the editor variable that expands to the source path.")
         .labelled_by(l.id);
         match p.input {
             Input::Marker | Input::File => {
@@ -246,6 +251,9 @@ impl Editors {
                     egui::TextEdit::singleline(&mut p.extension)
                         .hint_text("e.g. myproj")
                         .char_limit(32),
+                )
+                .on_hover_text(
+                    "Enter the project file extension used to identify this IDE’s projects.",
                 )
                 .labelled_by(l.id);
             }
@@ -261,12 +269,19 @@ impl Editors {
         ui.monospace(p.args());
         self.draft = Some(p.clone());
         ui.horizontal(|ui| {
-            if ui.button("Save IDE").clicked()
+            if ui
+                .button("Save IDE")
+                .on_hover_text("Save this local integration profile.")
+                .clicked()
                 && let Err(e) = self.commit(&p)
             {
                 self.error = e;
             }
-            if ui.button("Cancel").clicked() {
+            if ui
+                .button("Cancel")
+                .on_hover_text("Discard changes to this integration profile.")
+                .clicked()
+            {
                 self.draft = None;
                 self.error.clear();
             }
@@ -292,13 +307,17 @@ impl Editors {
                 .selected_text(names[self.selected])
                 .show_ui(ui, |ui| {
                     for (id, name) in names.iter().enumerate() {
-                        ui.selectable_value(&mut self.selected, id, *name);
+                        ui.selectable_value(&mut self.selected, id, *name)
+                            .on_hover_text("Show setup steps and commands for this IDE.");
                     }
                 })
                 .response
+                .on_hover_text("Choose an editor to see its setup instructions.")
                 .labelled_by(label.id);
             if ui
                 .add_enabled(self.path.is_some(), egui::Button::new("Add IDE"))
+                .on_hover_text("Create a local profile for another editor.")
+                .on_disabled_hover_text("Create a local profile for another editor.")
                 .clicked()
             {
                 self.editing = None;
@@ -311,7 +330,13 @@ impl Editors {
         let profile = match self.selected {
             0 => {
                 ui.small("Paste the setup line into init.lua, then restart Neovim.");
-                if ui.button("Copy Neovim setup").clicked() {
+                if ui
+                    .button("Copy Neovim setup")
+                    .on_hover_text(
+                        "Copy the Lua setup command for loading the bundled Neovim plugin.",
+                    )
+                    .clicked()
+                {
                     let plugin = dir.join("ide/neovim/plugin/codethread.lua");
                     if plugin.is_file() {
                         let name = plugin
@@ -328,7 +353,11 @@ impl Editors {
             }
             1 => {
                 ui.small("In VS Code, use Extensions → Install from VSIX, then run CodeThread: Choose CodeThread.exe.");
-                if ui.button("Copy VSIX path").clicked() {
+                if ui
+                    .button("Copy VSIX path")
+                    .on_hover_text("Copy the location of the VS Code extension installer.")
+                    .clicked()
+                {
                     let path = dir.join(concat!(
                         "CodeThread-VSCode-",
                         env!("CARGO_PKG_VERSION"),
@@ -355,10 +384,18 @@ impl Editors {
         };
         ui.small("Create an external tool in the IDE using these values.");
         ui.horizontal(|ui| {
-            if ui.button("Copy program").clicked() {
+            if ui
+                .button("Copy program")
+                .on_hover_text("Copy the CodeThread executable path for an external tool.")
+                .clicked()
+            {
                 self.copy(exe.display().to_string());
             }
-            if ui.button("Copy arguments").clicked() {
+            if ui
+                .button("Copy arguments")
+                .on_hover_text("Copy the command arguments for the selected IDE.")
+                .clicked()
+            {
                 self.copy(profile.args());
             }
         });
@@ -371,6 +408,7 @@ impl Editors {
                 Input::Marker => "Open project file",
                 _ => "Open file",
             })
+            .on_hover_text("Choose a local project to preview using this profile.")
             .clicked()
         {
             let mut pick = rfd::FileDialog::new();
@@ -391,19 +429,40 @@ impl Editors {
         }
         if let Some(i) = self.selected.checked_sub(BUILTINS.len()) {
             ui.horizontal(|ui| {
-                if ui.button("Edit IDE").clicked() {
+                if ui
+                    .button("Edit IDE")
+                    .on_hover_text("Change the selected custom editor profile.")
+                    .clicked()
+                {
                     self.editing = Some(i);
                     self.draft = Some(profile);
                 }
                 let remove_id = ui.scope_id().with(("remove-profile", i));
                 let asking = ui.data(|d| d.get_temp::<bool>(remove_id).unwrap_or(false));
-                if !asking && ui.button("Remove profile").clicked() {
+                if !asking
+                    && ui
+                        .button("Remove profile")
+                        .on_hover_text(
+                            "Request removal of this custom profile without uninstalling the IDE.",
+                        )
+                        .clicked()
+                {
                     ui.data_mut(|d| d.insert_temp(remove_id, true));
                 }
-                if asking && ui.button("Cancel").clicked() {
+                if asking
+                    && ui
+                        .button("Cancel")
+                        .on_hover_text("Keep the selected profile.")
+                        .clicked()
+                {
                     ui.data_mut(|d| d.remove::<bool>(remove_id));
                 }
-                if asking && ui.button("Confirm removal").clicked() {
+                if asking
+                    && ui
+                        .button("Confirm removal")
+                        .on_hover_text("Delete the local integration profile.")
+                        .clicked()
+                {
                     ui.data_mut(|d| d.remove::<bool>(remove_id));
                     let mut next = self.profiles.clone();
                     next.remove(i);

@@ -20,11 +20,13 @@ fn picker(ui: &mut Ui, label: &str, current: &mut usize, choices: &[&str]) {
             .show_ui(ui, |ui| {
                 for (i, c) in choices.iter().enumerate() {
                     ui.add_enabled_ui(label != "Typeface" || face(i).is_some(), |ui| {
-                        ui.selectable_value(current, i, *c);
+                        ui.selectable_value(current, i, *c)
+                            .on_hover_text(crate::studio::help::setting(label));
                     });
                 }
             })
             .response
+            .on_hover_text(crate::studio::help::setting(label))
             .labelled_by(cap.id);
     });
 }
@@ -130,6 +132,18 @@ impl Studio {
                             [col.available_width(), 32.],
                             Button::selectable(f.enabled && f.levels == *levels, *name),
                         )
+                        .on_hover_text(match *name {
+                            "CRT monitor" => {
+                                "Combine scanlines, phosphor pattern and colour fringing."
+                            }
+                            "Scan display" => {
+                                "Use strong horizontal scanlines with a subtle display pattern."
+                            }
+                            "Anamorphic" => "Stretch highlights into horizontal light streaks.",
+                            "Soft film" => "Blend warm halation, grain and darkened edges.",
+                            "Prism" => "Separate red, green and blue around bright edges.",
+                            _ => "Set all seven effect levels to zero.",
+                        })
                         .clicked()
                     {
                         f.levels = *levels;
@@ -151,6 +165,7 @@ impl Studio {
             value_reset(ui, name, level, 0.0..=1., 0.);
         }
         ui.separator();
+        value_reset(ui, "Grain hold (frames)", &mut f.grain_hold, 1..=120, 1);
         ui.small("Animate can keyframe the mix and each effect. Labels and background pictures stay clear.");
     }
     pub(super) fn labels(&mut self, ui: &mut Ui) {
@@ -173,21 +188,34 @@ impl Studio {
         }
         if l.retained() > 0
             && (p.modules.is_empty() || s.fixed_weave || s.mode == Mode::Obsidian)
-            && ui.button("Clear points").clicked()
+            && ui
+                .button("Clear points")
+                .on_hover_text("Remove all selected and unmatched labels from this scene.")
+                .clicked()
         {
             l.clear();
         }
         if p.modules.is_empty() {
             ui.heading("Source labels");
             ui.label("Import code to mark functions and files on the weave.");
-            if ui.button("Import code").clicked() {
+            if ui
+                .button("Import code")
+                .on_hover_text("Open Activity to import the code used to place labels.")
+                .clicked()
+            {
                 self.page = Page::Activity;
             }
             return;
         }
         if s.fixed_weave || s.mode == Mode::Obsidian {
             ui.label("Source labels need project geometry. The original weave stays unlabelled.");
-            if ui.button("Use Architectural mode").clicked() {
+            if ui
+                .button("Use Architectural mode")
+                .on_hover_text(
+                    "Use project geometry so labels can attach to source files and functions.",
+                )
+                .clicked()
+            {
                 s.fixed_weave = false;
                 s.mode = Mode::Architectural;
             }
@@ -204,7 +232,13 @@ impl Studio {
                     ui.label(&pin.caption);
                     ui.small(&pin.detail);
                     ui.horizontal(|ui| {
-                        if ui.button("Relink").clicked() {
+                        if ui
+                            .button("Relink")
+                            .on_hover_text(
+                                "Choose a replacement source item for this unmatched point.",
+                            )
+                            .clicked()
+                        {
                             self.pin_browser.relink = Some(pin.clone());
                             self.pin_browser.style = false;
                             self.pin_browser.files = pin.function.is_none();
@@ -212,7 +246,13 @@ impl Studio {
                             self.pin_browser.matches = None;
                             self.pin_browser.page = 0;
                         }
-                        if ui.button("Discard point").clicked() {
+                        if ui
+                            .button("Discard point")
+                            .on_hover_text(
+                                "Remove this unmatched label permanently from the scene.",
+                            )
+                            .clicked()
+                        {
                             discard = Some(j);
                         }
                     });
@@ -232,7 +272,11 @@ impl Studio {
         }
         if let Some(pin) = &self.pin_browser.relink {
             ui.strong(format!("Relinking {}", pin.caption));
-            if ui.button("Cancel relink").clicked() {
+            if ui
+                .button("Cancel relink")
+                .on_hover_text("Stop choosing a replacement and keep the point unmatched.")
+                .clicked()
+            {
                 self.pin_browser.relink = None;
             }
         }
@@ -242,7 +286,11 @@ impl Studio {
         if !l.pins.is_empty() {
             ui.horizontal(|ui| {
                 ui.strong(format!("{} of {MAX} points", l.pins.len()));
-                if ui.button("Clear points").clicked() {
+                if ui
+                    .button("Clear points")
+                    .on_hover_text("Remove all selected and unmatched labels from this scene.")
+                    .clicked()
+                {
                     l.clear();
                 }
             });
@@ -267,7 +315,7 @@ impl Studio {
                         .show(ui, |ui| {
                             if let Some(fid)=pin.function && fid<p.functions.len() {
                                 if s.live.focus==Some(fid) {
-                                    if ui.button("Release dedicated strand").clicked(){s.live.focus=None;}
+                                    if ui.button("Release dedicated strand").on_hover_text("Return this function to automatic strand assignment.").clicked(){s.live.focus=None;}
                                 } else if !exact && ui.button("Give dedicated strand").on_hover_text("Focus this function in the weave. Replaces any previous focus and changes the geometry.").clicked(){s.live.focus=Some(fid);}
                             }
                             if l.layout!=3 {picker(ui,"Side",&mut pin.side,&["Auto","Left","Right"]);
@@ -282,7 +330,7 @@ impl Studio {
                                         TextEdit::singleline(txt)
                                             .char_limit(160)
                                             .desired_width(f32::INFINITY),
-                                    )
+                                    ).on_hover_text("Edit the text shown on the weave and in exported frames.")
                                     .labelled_by(lab.id)
                                     .changed()
                                 {
@@ -290,14 +338,14 @@ impl Studio {
                                 }
                             }
                             ui.horizontal(|ui| {
-                                if ui.add_enabled(i > 0, Button::new("Move up")).clicked() {
+                                if ui.add_enabled(i > 0, Button::new("Move up")).on_hover_text("Move this point earlier in the label order.").on_disabled_hover_text("Move this point earlier in the label order.").clicked() {
                                     swap = Some(i);
                                 }
-                                if ui.button("Remove point").clicked() {
+                                if ui.button("Remove point").on_hover_text("Remove this point without changing the source code.").clicked() {
                                     remove = Some(i);
                                 }
                             });
-                        });
+                        }).header_response.on_hover_text("Edit this label’s text, position and source mapping.");
                 });
             }
             if let Some(i) = remove {
@@ -312,8 +360,10 @@ impl Studio {
         }
         ui.separator();
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.pin_browser.style, false, "Add points");
-            ui.selectable_value(&mut self.pin_browser.style, true, "Style");
+            ui.selectable_value(&mut self.pin_browser.style, false, "Add points")
+                .on_hover_text("Search for source files and functions to mark on the weave.");
+            ui.selectable_value(&mut self.pin_browser.style, true, "Style")
+                .on_hover_text("Change the appearance of all source markers and labels.");
         });
         if self.pin_browser.style {
             title(ui, "APPEARANCE");
@@ -350,7 +400,9 @@ impl Studio {
                         continue;
                     }
                     let cap = ui.label(label);
-                    ui.color_edit_button_srgb(c).labelled_by(cap.id);
+                    ui.color_edit_button_srgb(c)
+                        .on_hover_text("Choose the colour used for this part of every label.")
+                        .labelled_by(cap.id);
                 }
             });
             CollapsingHeader::new("Size, opacity and pulse")
@@ -363,9 +415,19 @@ impl Studio {
                     if l.layout != 3 {
                         value_reset(ui, "Label backing", &mut l.plate, 0.0..=1., 0.85);
                     }
-                    reveal(&ui.checkbox(&mut l.pulse, "Pulse markers"), "Pulse markers");
-                    ui.checkbox(&mut l.group, "Group shared markers");
-                });
+                    reveal(
+                        &ui.checkbox(&mut l.pulse, "Pulse markers").on_hover_text(
+                            "Animate the brightness of source markers as the scene plays.",
+                        ),
+                        "Pulse markers",
+                    );
+                    ui.checkbox(&mut l.group, "Group shared markers")
+                        .on_hover_text(
+                            "Draw a single marker where several points share the same location.",
+                        );
+                })
+                .header_response
+                .on_hover_text("Adjust marker size, backing, line width and animation.");
             return;
         }
         if p.recorded > 0 && p.local.paths.is_empty() {
@@ -382,7 +444,11 @@ impl Studio {
         let b = &mut self.pin_browser;
         ui.horizontal(|ui| {
             for (files, name) in [(false, "Functions"), (true, "Files")] {
-                if ui.selectable_value(&mut b.files, files, name).changed() {
+                if ui
+                    .selectable_value(&mut b.files, files, name)
+                    .on_hover_text("Choose whether to search functions or whole files.")
+                    .changed()
+                {
                     b.page = 0;
                     b.matches = None;
                 }
@@ -391,6 +457,7 @@ impl Studio {
         let label = ui.label("Filter by file or function");
         if ui
             .add(TextEdit::singleline(&mut b.query).desired_width(f32::INFINITY))
+            .on_hover_text("Filter the available source items by name.")
             .labelled_by(label.id)
             .changed()
         {
@@ -488,12 +555,19 @@ impl Studio {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(b.page > 0, Button::new("Previous"))
+                .on_hover_text("Show the preceding page of source matches.")
+                .on_disabled_hover_text("Show the preceding page of source matches.")
                 .clicked()
             {
                 b.page -= 1;
             }
             ui.label(format!("{} of {pages}", b.page + 1));
-            if ui.add_enabled(more, Button::new("Next")).clicked() {
+            if ui
+                .add_enabled(more, Button::new("Next"))
+                .on_hover_text("Show the next page of source matches.")
+                .on_disabled_hover_text("Show the next page of source matches.")
+                .clicked()
+            {
                 b.page += 1;
             }
         });

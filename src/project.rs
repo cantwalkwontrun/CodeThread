@@ -415,6 +415,7 @@ pub fn remote_group(
     let mut roots = Vec::new();
     let mut inputs = Vec::new();
     let mut recordings = Vec::new();
+    let mut tags = Vec::new();
     let mut bytes = 0;
     let mut skipped = Vec::new();
     // Push dates can change after a documentation edit. Keep analysis order stable.
@@ -500,6 +501,7 @@ pub fn remote_group(
         let ok = history_log(&root, ".", "HEAD", &log, cancel, Some(scratch.path())).is_ok();
         scratch_check(scratch.path(), cancel)?;
         let shallow = fs::read_to_string(root.join("shallow")).unwrap_or_default();
+        tags.push(tag.clone());
         recordings.push(RecordedHistory {
             shallow,
             log: ok.then_some(log),
@@ -522,6 +524,11 @@ pub fn remote_group(
     let mut w = activity::archives(&inputs, opt, cancel, title)?;
     collect_history(&roots, &mut w, opt, cancel, Some(&recordings))?;
     let p = std::sync::Arc::make_mut(&mut w.profile);
+    for (r, tag) in p.local.repositories.iter_mut().zip(tags) {
+        if !tag.is_empty() {
+            r.revision = format!("{tag} · {}", r.revision);
+        }
+    }
     p.local.folder = None;
     if !skipped.is_empty() {
         p.history_note.push_str(&format!(
@@ -550,6 +557,9 @@ pub fn remote(
         .trim_end_matches(".git")
         .to_string();
     let local = &mut std::sync::Arc::make_mut(&mut w.profile).local;
+    if let Some(r) = local.repositories.first_mut() {
+        r.name = source_title.clone();
+    }
     local.roots = vec![source_title.clone()];
     local.source_title = source_title;
     local.folder = None;
@@ -602,6 +612,13 @@ pub fn snapshot(
         root.file_name().unwrap_or_default().to_string_lossy()
     );
     let profile = std::sync::Arc::make_mut(&mut w.profile);
+    if let Some(r) = profile.local.repositories.first_mut() {
+        r.name = root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+    }
     profile.local.roots = vec![root.display().to_string()];
     histories(&[root.to_owned()], &mut w, opt, cancel)?;
     Ok(w)
@@ -825,6 +842,12 @@ fn collect_history(
             if let Some(header) = line.strip_prefix("CT-")
                 && let Some((id, time)) = header.split_once(' ')
             {
+                if rows.is_empty()
+                    && let Some(&scope) = p.local.root_repository.get(index)
+                {
+                    p.local.repositories[scope].revision =
+                        format!("Latest change {}", id.chars().take(10).collect::<String>());
+                }
                 rows.push(Change {
                     root: index,
                     id: id.to_owned(),
