@@ -79,6 +79,7 @@ pub struct Local {
     pub stream_names: [String; 4],
     // A profile is immutable after analysis. Avoid rerunning its edge
     // reduction for every tile, time sample and preview frame.
+    pub layout_stats: std::sync::OnceLock<crate::mapping::LayoutStats>,
     pub dependency_shape: std::sync::OnceLock<crate::live::Epoch>,
     pub direct_imports: HashSet<(usize, usize)>,
     pub branches: Vec<String>,

@@ -3,6 +3,7 @@ use super::*;
 #[serde(default)]
 pub(super) struct Preferences {
     pub locks: crate::locks::Locks,
+    pub lock_seconds: bool,
     pub paused: bool,
     pub autosave: bool,
     pub history: bool,
@@ -10,6 +11,7 @@ pub(super) struct Preferences {
     pub favourites: Vec<PathBuf>,
     pub recent: Vec<PathBuf>,
     pub keys: super::keys::Keys,
+    pub sidebar_width: f32,
     pub contrast: bool,
     pub reduced: bool,
     large: bool,
@@ -20,6 +22,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             locks: Default::default(),
+            lock_seconds: false,
             paused: true,
             autosave: false,
             history: false,
@@ -27,6 +30,7 @@ impl Default for Preferences {
             favourites: Vec::new(),
             recent: Vec::new(),
             keys: Default::default(),
+            sidebar_width: 0.,
             contrast: false,
             reduced: false,
             large: false,
@@ -42,21 +46,100 @@ impl Preferences {
     fn path() -> Option<PathBuf> {
         crate::data_path("preferences.json")
     }
-    pub fn read() -> Self {
-        Self::path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    pub fn read() -> (Self, Option<String>) {
+        let Some(path) = Self::path() else {
+            return (
+                Self::default(),
+                Some("Preferences directory unavailable.".into()),
+            );
+        };
+        Self::load_at(&path)
+    }
+    fn load_at(path: &std::path::Path) -> (Self, Option<String>) {
+        let error = match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(value) => return (value, None),
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => e.to_string(),
+        };
+        let backup = path.with_extension("previous.json");
+        if let Some(value) = std::fs::read(&backup)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+        {
+            (
+                value,
+                Some(format!(
+                    "Previous preferences recovered. Current file could not be read ({error})."
+                )),
+            )
+        } else {
+            (
+                Self::default(),
+                Some(format!(
+                    "Preferences could not be read ({error}). Using defaults."
+                )),
+            )
+        }
     }
     pub(super) fn write(&self) -> Result<(), String> {
         let path = Self::path().ok_or("Preferences directory unavailable")?;
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(path, serde_json::to_vec(self).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())
+        self.save_at(&path)
+            .map_err(|e| format!("Could not save preferences. {e}"))
+    }
+    fn save_at(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let replace = |dest: &std::path::Path, data: &[u8]| -> std::io::Result<()> {
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            temp.write_all(data)?;
+            temp.as_file().sync_all()?;
+            temp.persist(dest)?;
+            Ok(())
+        };
+        let data = serde_json::to_vec(self)?;
+        serde_json::from_slice::<Self>(&data)?;
+        match std::fs::read(path) {
+            Ok(previous) if previous == data => return Ok(()),
+            Ok(previous) => {
+                if let Ok(mut backup) = serde_json::from_slice::<Self>(&previous) {
+                    // Recovery must respect a later decision to stop storing scene paths.
+                    if !self.history {
+                        backup.history = false;
+                        backup.recent.clear();
+                    }
+                    if !self.restore {
+                        backup.restore = false;
+                        backup.last = None;
+                    }
+                    replace(
+                        &path.with_extension("previous.json"),
+                        &serde_json::to_vec(&backup)?,
+                    )?;
+                } else {
+                    replace(&path.with_extension("invalid.json"), &previous)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        replace(path, &data)
     }
     pub fn apply(&self, ctx: &Context) {
         ctx.global_style_mut(|s| {
             s.visuals.override_text_color = self.contrast.then_some(Color32::WHITE);
+            control_contrast(s, self.contrast);
+            let size = if self.large { 15. } else { 13. };
+            s.text_styles
+                .insert(TextStyle::Body, FontId::proportional(size));
+            s.text_styles
+                .insert(TextStyle::Button, FontId::proportional(size));
+            s.text_styles
+                .insert(TextStyle::Monospace, FontId::monospace(size));
+            s.spacing.interact_size.y = if self.large { 29. } else { 25. };
             s.animation_time = if self.reduced { 0. } else { 0.12 };
             s.text_styles.insert(
                 TextStyle::Small,
@@ -85,11 +168,20 @@ impl Studio {
     pub(super) fn stamp(&self) -> Stamp {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
+        if self.source_tab == 0 {
+            self.local_path.hash(&mut hash);
+        }
         if self.source_tab == 1 {
-            self.git_selection().hash(&mut hash);
+            self.git_stamp().hash(&mut hash);
         }
         if self.source_tab == 2 {
-            self.text.hash(&mut hash);
+            self.text_stamp
+                .get_or_init(|| {
+                    let mut contents = DefaultHasher::new();
+                    self.text.hash(&mut contents);
+                    contents.finish()
+                })
+                .hash(&mut hash);
         }
         Stamp(
             self.source_tab,
@@ -113,34 +205,34 @@ impl Studio {
         ctx: &Context,
         f: impl FnOnce(&AtomicU32, &AtomicBool) -> Result<ResultKind, String> + Send + 'static,
     ) {
-        self.pending = None;
-        self.stamp = Some(self.stamp());
-        self.refresh = false;
+        self.loading_stamp = Some(self.stamp());
+        self.loading_refresh = false;
         self.start(ctx, "Reading source", 0, f);
     }
     pub(super) fn preferences(&mut self, ui: &mut Ui) {
         ui.menu_button("Options",|ui|{
             let mut change=ui.checkbox(&mut self.prefs.paused,"Start paused").on_hover_text("Open on frame zero. Turn off to play on launch. Reduced motion always starts paused.").changed();
-            change|=ui.checkbox(&mut self.prefs.large,"Larger guidance text").changed();
+            change|=ui.checkbox(&mut self.prefs.large,"Larger interface text").changed();
             change|=ui.checkbox(&mut self.prefs.restore,"Reopen last saved scene").changed();
             ui.set_max_width(270.);
  change|=ui.checkbox(&mut self.prefs.history,"Remember recent scenes").changed();
  if !self.prefs.history{self.prefs.recent.clear();}
  change|=ui.checkbox(&mut self.prefs.autosave,"Auto-recover every 45 seconds").changed();
  ui.small("Keeps eight recent local snapshots with project and picture data in Library.");
- change|=ui.checkbox(&mut self.prefs.contrast,"High contrast text").changed();
+ change|=ui.checkbox(&mut self.prefs.contrast,"High contrast controls and text").changed();
  if ui.checkbox(&mut self.prefs.reduced,"Reduced motion").changed(){change=true;if self.prefs.reduced{self.playing=false;}}
  if ui.button("Check releases on GitHub").clicked()&&let Err(e)=std::process::Command::new("explorer.exe").arg("https://github.com/cantwalkwontrun/CodeThread/releases/latest").spawn(){self.note(Err(e.to_string()));}
  if ui.button("Keyboard shortcuts…").clicked(){self.page=9;ui.close();}
             ui.small("Reopening stores the scene path on this PC. Scenes may contain project data and images.");
+            change|=ui.checkbox(&mut self.prefs.lock_seconds,"Keep elapsed time when retiming").changed();
             if change{
                 self.prefs.apply(ui.ctx());
                 self.prefs.last=if self.prefs.restore {self.current_path.clone()}else{None};
                 if let Err(e)=self.prefs.write(){ self.note(Err(e)); }
             }
             ui.separator();
-            ui.checkbox(&mut self.lock_seconds,"Keep elapsed time when retiming");
-            ui.small("Use Tab and Shift+Tab to navigate. Right-click a slider to reset it.");
+
+            ui.small("Use Tab and Shift+Tab to navigate. Right-click a parameter slider or focus it and press Alt+Backspace to reset.");
         });
     }
     pub(super) fn remember(&mut self, p: PathBuf) {
@@ -149,15 +241,14 @@ impl Studio {
             self.prefs.recent.retain(|x| x != &p);
             self.prefs.recent.insert(0, p.clone());
             self.prefs.recent.truncate(10);
-            if let Err(e) = self.prefs.write() {
-                self.note(Err(e));
-            }
         }
         if self.prefs.restore {
             self.prefs.last = Some(p);
-            if let Err(e) = self.prefs.write() {
-                self.note(Err(e));
-            }
+        }
+        if (self.prefs.history || self.prefs.restore)
+            && let Err(e) = self.prefs.write()
+        {
+            self.note(Err(e));
         }
     }
     pub(super) fn loaded(&mut self, s: Scene, p: PathBuf) {
@@ -170,6 +261,7 @@ impl Studio {
         self.filter.clear();
         self.saved = None;
         self.pending = None;
+        self.resolved.get_mut().take();
         self.time = 0.;
         self.selected_event = 0;
         self.key_index = 0;
@@ -200,13 +292,18 @@ impl Studio {
         self.job.as_mut().unwrap().cancellable = false;
     }
     pub(super) fn save_scene(&mut self, ctx: &Context, action: Option<Action>) {
+        if !self.require_review() && (action.is_some() || !self.review_key()) {
+            self.save_choice(ctx, action, true);
+        }
+    }
+    fn save_choice(&mut self, ctx: &Context, action: Option<Action>, preview: bool) {
         if self.rate_error.is_some() {
             self.confirm = action;
             self.page = 3;
             return;
         }
         if let Some(path) = save_dialog("json", "Weave.json") {
-            if action.is_none() {
+            if preview {
                 self.edit_import();
             }
             self.resume = action;
@@ -223,6 +320,8 @@ impl Studio {
     }
     pub(super) fn dirty(&self) -> bool {
         self.recovered
+            || self.pending.is_some()
+            || self.desk.has_draft()
             || self.scene != self.baseline
             || self.take.is_some()
             || self.rate_error.is_some()
@@ -252,7 +351,26 @@ impl Studio {
     pub(super) fn dialogs(&mut self, ctx: &Context) {
         if self.confirm.is_some() {
             let m = Modal::new(Id::unique("unsaved")).show(ctx, |ui| {
+                ui.set_max_width(510.);
                 ui.heading("Unsaved changes");
+                let pending = self.pending.is_some();
+                if let Some(w) = &self.pending {
+                    ui.label(format!("Preview · {}", w.title()));
+                    ui.label(format!("Current · {}", self.scene.workflow.title()));
+                    ui.small("Save one scene and continue. Cancel to return and keep both.");
+                    if self.stale_import() {
+                        ui.colored_label(
+                            AMBER,
+                            "Source changed. Cancel to reload or discard the preview.",
+                        );
+                    }
+                }
+                if self.desk.has_draft() {
+                    ui.colored_label(
+                        AMBER,
+                        "An unset key is excluded from saves. Cancel to apply it.",
+                    );
+                }
                 if self.take.is_some() {
                     ui.label("Cancel to finish or discard your camera take before saving.");
                 } else if self.rate_error.is_some() {
@@ -260,13 +378,29 @@ impl Studio {
                         AMBER,
                         "Cancel and correct the frame rate in Output before saving.",
                     );
-                } else {
+                } else if !pending {
                     ui.label("Save your scene before continuing?");
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if pending
+                        && self.take.is_none()
+                        && ui
+                            .add_enabled(self.rate_error.is_none(), Button::new("Save current…"))
+                            .clicked()
+                    {
+                        let a = self.confirm.take();
+                        self.save_choice(ctx, a, false);
+                    }
                     if self.take.is_none()
                         && ui
-                            .add_enabled(self.rate_error.is_none(), Button::new("Save as…"))
+                            .add_enabled(
+                                self.rate_error.is_none() && !self.stale_import(),
+                                Button::new(if pending {
+                                    "Save preview…"
+                                } else {
+                                    "Save as…"
+                                }),
+                            )
                             .clicked()
                     {
                         let a = self.confirm.take();
@@ -308,13 +442,14 @@ impl Studio {
             }
         }
         if self.details_open && !self.cinema {
+            let source = self.render_scene();
             Window::new("Status details")
                 .open(&mut self.details_open)
                 .default_width(420.)
                 .vscroll(true)
                 .show(ctx, |ui| {
                     ui.label(&self.note);
-                    if let Err(e) = self.scene.video_ready() {
+                    if let Err(e) = source.video_ready() {
                         ui.colored_label(AMBER, e);
                     }
                     if let Some(e) = &self.preview_error {
@@ -410,7 +545,7 @@ impl Studio {
     pub(super) fn retime(&mut self, old: f64) {
         let new = self.scene.period();
         if new != old {
-            self.time = if self.lock_seconds {
+            self.time = if self.prefs.lock_seconds {
                 self.time
                     .min((self.scene.count() - 1) as f64 / self.scene.rate())
             } else {
@@ -430,7 +565,7 @@ impl Stamp {
     pub(super) fn matches_origin(&self, app: &Studio) -> bool {
         self.0 == app.source_tab
             && match self.0 {
-                0 => app.local_path.is_some(),
+                0 => app.local_path.is_some() && self.5 == app.stamp().5,
                 1 => self.2 == app.url && self.3 == app.auth && self.5 == app.stamp().5,
                 _ => false,
             }
@@ -459,4 +594,27 @@ impl Stamp {
             }
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recover_interrupted_preferences() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("preferences.json");
+    let first = Preferences {
+        lock_seconds: true,
+        ..Default::default()
+    };
+    first.save_at(&path).unwrap();
+    assert!(Preferences::load_at(&path).0.lock_seconds);
+    Preferences::default().save_at(&path).unwrap();
+    std::fs::write(&path, "{").unwrap();
+    let (recovered, warning) = Preferences::load_at(&path);
+    assert!(warning.is_some() && recovered.lock_seconds);
+    recovered.save_at(&path).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path.with_extension("invalid.json")).unwrap(),
+        "{"
+    );
+    assert!(Preferences::load_at(&path).1.is_none());
 }

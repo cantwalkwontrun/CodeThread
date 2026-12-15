@@ -38,6 +38,7 @@ struct RouteKey {
     fixed: bool,
     live: crate::live::Live,
 }
+#[derive(Clone, Copy)]
 struct Pass {
     phase: f64,
     lens: [f32; 2],
@@ -77,10 +78,26 @@ struct Shading {
     lines: RenderPipeline,
     down: RenderPipeline,
     combine: RenderPipeline,
+}
+struct Bindings {
     compute_bg: BindGroup,
     lines_bg: BindGroup,
 }
+struct Geometry {
+    capacity: u32,
+    original: Bindings,
+    cinema: Bindings,
+}
+pub(crate) fn vertex_capacity(points: u32) -> u32 {
+    points.next_power_of_two().min(4_000_000)
+}
+struct Prepared {
+    layout: Scene,
+    params: [[f32; 4]; 24],
+    spine: Vec<scene::Sample>,
+}
 pub struct Renderer {
+    geometry: Option<Geometry>,
     original: Shading,
     cinema: Shading,
     adapter: String,
@@ -212,10 +229,10 @@ impl Renderer {
             48 * 256 * std::mem::size_of::<scene::Sample>() as u64,
         );
         let strands = buffer(d, BufferUsages::STORAGE | BufferUsages::COPY_DST, 1024 * 16);
-        let vertices = buffer(d, BufferUsages::STORAGE, 32 * 4000000);
+
         // Compile the v0.4 shaders unchanged. Extra arithmetic in even a
         // disabled branch can change the driver's half-float rounding.
-        let shading = |weave: &ShaderModule, light: &ShaderModule, extended: bool| {
+        let shading = |weave: &ShaderModule, light: &ShaderModule| {
             let compute = d.create_compute_pipeline(&ComputePipelineDescriptor {
                 label: None,
                 layout: None,
@@ -242,6 +259,58 @@ impl Renderer {
                 false,
             );
 
+            Shading {
+                compute,
+                lines,
+                down,
+                combine,
+            }
+        };
+        let original = shading(
+            &module(include_str!("obsidian_weave.wgsl")),
+            &module(include_str!("obsidian_light.wgsl")),
+        );
+        let cinema = shading(&weave, &light);
+        Ok(Self {
+            geometry: None,
+            adapter: name.to_owned(),
+            bounds,
+            high,
+            png,
+            device,
+            queue,
+            original,
+            cinema,
+            params,
+            spine,
+            strands,
+
+            targets: None,
+            routes: None,
+        })
+    }
+    fn ensure_capacity(&mut self, points: u32) -> Result<(), String> {
+        if points > 4_000_000 {
+            return Err("Geometry exceeds the four million point limit.".into());
+        }
+        if self.geometry.as_ref().is_some_and(|g| g.capacity >= points) {
+            return Ok(());
+        }
+        // Drop both sets of bindings before growing. In-flight commands
+        // retain their buffers until completion through wgpu.
+        self.geometry = None;
+        let capacity = vertex_capacity(points);
+        let d = &self.device;
+        let vertices = buffer(d, BufferUsages::STORAGE, 32 * u64::from(capacity));
+        let bind = |shader: &Shading, extended: bool| {
+            let Self {
+                params,
+                spine,
+                strands,
+                bounds,
+                ..
+            } = &*self;
+            let Shading { compute, lines, .. } = shader;
             let mut resources = vec![
                 (0, params.as_entire_binding()),
                 (1, spine.as_entire_binding()),
@@ -258,37 +327,25 @@ impl Renderer {
             }
             let compute_bg = group(d, compute.get_bind_group_layout(0), &resources);
             let lines_bg = group(d, lines.get_bind_group_layout(0), &lines_resources);
-            Shading {
-                compute,
-                lines,
-                down,
-                combine,
+            Bindings {
                 compute_bg,
                 lines_bg,
             }
         };
-        let original = shading(
-            &module(include_str!("obsidian_weave.wgsl")),
-            &module(include_str!("obsidian_light.wgsl")),
-            false,
-        );
-        let cinema = shading(&weave, &light, true);
-        Ok(Self {
-            adapter: name.to_owned(),
-            bounds,
-            high,
-            png,
-            device,
-            queue,
-            original,
-            cinema,
-            params,
-            spine,
-            strands,
-
-            targets: None,
-            routes: None,
-        })
+        self.geometry = Some(Geometry {
+            capacity,
+            original: bind(&self.original, false),
+            cinema: bind(&self.cinema, true),
+        });
+        Ok(())
+    }
+    fn bindings(&self, output: Output) -> &Bindings {
+        let geometry = self.geometry.as_ref().expect("allocate before dispatch");
+        if output == Output::Original {
+            &geometry.original
+        } else {
+            &geometry.cinema
+        }
     }
     fn shading(&self, output: Output) -> &Shading {
         if output == Output::Original {
@@ -385,15 +442,17 @@ impl Renderer {
     // Input is validated before downsampling. Only the internal viewport may be
     // narrower than the minimum export size.
     pub fn draw_preview(&mut self, s: &Scene, frame: u32) -> Result<Vec<u8>, String> {
+        self.draw_cancellable_preview(s, frame, &AtomicBool::new(false))
+    }
+    pub fn draw_cancellable_preview(
+        &mut self,
+        s: &Scene,
+        frame: u32,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
         s.visual.validate()?;
         let mut bytes = Vec::new();
-        self.render(
-            s,
-            frame,
-            &mut bytes,
-            &AtomicBool::new(false),
-            Output::Standard,
-        )?;
+        self.render(s, frame, &mut bytes, cancel, Output::Standard)?;
         Ok(bytes)
     }
     pub fn stream(
@@ -469,30 +528,54 @@ impl Renderer {
         };
         let bpp = output.bytes();
         // Sample the animated shutter once at the centre of the exposure.
-        let centre = crate::animate::evaluate(s, s.phase(frame));
-        let centre = if centre.visual.shutter > 0. {
-            centre.layout(s.phase(frame) as f32)
-        } else {
-            centre
-        };
+        let mid = s.phase(frame);
+        let (centre, centre_events) = crate::animate::evaluate_with_events(s, mid);
         let optics = &centre.visual;
         let samples = optics.samples();
-        // Reuse projected geometry across tiles unless a lens or time
-        // integration pass needs new vertices. Tiles share a 64px mip grid.
-        let cached =
-            (samples == 1).then(|| self.prepare(s, Pass::new(s, optics, frame, 0, output)));
-        let mut draw = |rect: [u32; 4]| -> Result<Vec<u8>, String> {
-            if let Some(layout) = &cached {
-                return self.tile(layout, rect, output, true, true);
+        let spatial = optics.spatial_samples();
+        // A time sample shares its CPU spine across spatial jitter and tiles.
+        // Keep the centre evaluation for compositing and any exact centre pass.
+        let passes: Vec<_> = (0..samples)
+            .map(|i| Pass::new(s, optics, frame, i, output))
+            .collect();
+        let mut prepared = Vec::with_capacity((samples / spatial) as usize);
+        for &pass in passes.iter().step_by(spatial as usize) {
+            check()?;
+            let value = if pass.phase == mid {
+                Self::prepare(&centre, centre_events.as_deref(), &pass)
+            } else {
+                let (animated, events) = crate::animate::evaluate_with_events(s, pass.phase);
+                Self::prepare(&animated, events.as_deref(), &pass)
+            };
+            prepared.push(value);
+        }
+        let composite = if optics.shutter > 0. {
+            let middle = prepared.len() / 2;
+            if prepared.len() % 2 == 1 {
+                &prepared[middle].layout
+            } else {
+                &centre.layout(mid as f32)
             }
+        } else {
+            &centre
+        };
+        // Reuse GPU geometry too when no lens or time jitter is required.
+        if samples == 1 {
+            self.dispatch(&prepared[0], passes[0])?;
+        }
+        let mut draw = |rect: [u32; 4]| -> Result<Vec<u8>, String> {
             for i in 0..samples {
                 check()?;
-                let mut layout = self.prepare(s, Pass::new(s, optics, frame, i, output));
+                let sample = &prepared[(i / spatial) as usize];
+                if samples > 1 {
+                    self.dispatch(sample, passes[i as usize])?;
+                }
                 let end = i + 1 == samples;
+                let mut layout = &sample.layout;
                 if end && optics.shutter > 0. {
                     // Exposure integrates over time. Grade and composite once at the
                     // requested frame, not the last shutter sample.
-                    let light = [centre.exposure, centre.bloom];
+                    let light = [composite.exposure, composite.bloom];
                     self.queue
                         .write_buffer(&self.params, 3 * 16, bytemuck::cast_slice(&light));
                     self.queue.write_buffer(
@@ -503,10 +586,9 @@ impl Renderer {
                     let bg = centre.palette[0].map(|b| f32::from(b) / 255.);
                     self.queue
                         .write_buffer(&self.params, 4 * 16, bytemuck::cast_slice(&bg));
-                    layout.picture_opacity = centre.picture_opacity;
-                    layout.palette[0] = centre.palette[0];
+                    layout = composite;
                 }
-                let pixels = self.tile(&layout, rect, output, i == 0, end)?;
+                let pixels = self.tile(layout, rect, output, i == 0, end, cancel)?;
                 if end {
                     return Ok(pixels);
                 }
@@ -551,10 +633,8 @@ impl Renderer {
         }
         Ok(())
     }
-    fn prepare(&mut self, source: &Scene, pass: Pass) -> Scene {
-        let pass_output = pass.output;
+    fn prepare(s: &Scene, events: Option<&[crate::activity::Event]>, pass: &Pass) -> Prepared {
         let phase = pass.phase;
-        let s = &crate::animate::evaluate(source, phase);
         let (angles, spin) = s.movement(phase);
         let camera = s.camera.uniform(phase);
         let phase = phase as f32;
@@ -562,33 +642,12 @@ impl Renderer {
         let mut layout = s.layout(phase);
         layout.motion = angles[3];
         let s = &layout;
-        let fixed = s.mode == crate::mapping::Mode::Obsidian || s.fixed_weave;
-        if self.routes.as_ref().is_none_or(|k| {
-            k.filaments != s.filaments
-                || k.live != s.live
-                || k.fixed != fixed
-                || !std::sync::Arc::ptr_eq(&k.profile, &s.workflow.profile)
-        }) {
-            self.queue
-                .write_buffer(&self.strands, 0, bytemuck::cast_slice(&s.strands()));
-            self.routes = Some(RouteKey {
-                profile: s.workflow.profile.clone(),
-                filaments: s.filaments,
-                fixed,
-                live: s.live,
-            });
-        }
         let mut params = [[0f32; 4]; 24];
         let v = &s.visual;
         params[14][2] = pass.output as u8 as f32;
         params[16] = [v.taper, v.contrast, v.grade as f32, v.aperture];
-        params[17] = [pass.pixel[0], pass.pixel[1], pass.weight, v.focus];
-        params[18] = [
-            pass.lens[0],
-            pass.lens[1],
-            v.family as u8 as f32,
-            v.auto_frame as u8 as f32,
-        ];
+        params[17] = [0., 0., pass.weight, v.focus];
+        params[18] = [0., 0., v.family as u8 as f32, v.auto_frame as u8 as f32];
         params[19] = [v.winding[0] as f32, v.winding[1] as f32, 0., 0.];
         params[20] = v.frequency.map(|n| n as f32);
         params[21] = v.amplitude;
@@ -616,13 +675,49 @@ impl Renderer {
                 params[i + 4][j] = col[j] as f32 / 255.;
             }
         }
+        let generated;
+        let events = if let Some(events) = events.filter(|_| (0.0..1.0).contains(&pass.phase)) {
+            events
+        } else {
+            generated = s.traffic(phase);
+            &generated
+        };
+        let spine = scene::samples(s, phase, spin, &axes, events);
+        Prepared {
+            layout,
+            params,
+            spine,
+        }
+    }
+    fn dispatch(&mut self, sample: &Prepared, pass: Pass) -> Result<(), String> {
+        let s = &sample.layout;
+        self.ensure_capacity(s.steps() * s.filaments)?;
+        let v = &s.visual;
+        let pass_output = pass.output;
+        let fixed = s.mode == crate::mapping::Mode::Obsidian || s.fixed_weave;
+        if self.routes.as_ref().is_none_or(|k| {
+            k.filaments != s.filaments
+                || k.live != s.live
+                || k.fixed != fixed
+                || !std::sync::Arc::ptr_eq(&k.profile, &s.workflow.profile)
+        }) {
+            self.queue
+                .write_buffer(&self.strands, 0, bytemuck::cast_slice(&s.strands()));
+            self.routes = Some(RouteKey {
+                profile: s.workflow.profile.clone(),
+                filaments: s.filaments,
+                fixed,
+                live: s.live,
+            });
+        }
+
+        let mut params = sample.params;
+        params[17][..2].copy_from_slice(&pass.pixel);
+        params[18][..2].copy_from_slice(&pass.lens);
         self.queue
             .write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
-        self.queue.write_buffer(
-            &self.spine,
-            0,
-            bytemuck::cast_slice(&scene::samples(s, phase, spin, &axes)),
-        );
+        self.queue
+            .write_buffer(&self.spine, 0, bytemuck::cast_slice(&sample.spine));
         let mut enc = self.device.create_command_encoder(&Default::default());
         if v.auto_frame {
             enc.clear_buffer(&self.bounds, 0, None);
@@ -630,11 +725,11 @@ impl Renderer {
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.shading(pass_output).compute);
-            pass.set_bind_group(0, &self.shading(pass_output).compute_bg, &[]);
+            pass.set_bind_group(0, &self.bindings(pass_output).compute_bg, &[]);
             pass.dispatch_workgroups((s.steps() * s.filaments).div_ceil(128), 1, 1);
         }
         self.queue.submit([enc.finish()]);
-        layout
+        Ok(())
     }
     fn tile(
         &mut self,
@@ -643,6 +738,7 @@ impl Renderer {
         output: Output,
         first: bool,
         last: bool,
+        cancel: &AtomicBool,
     ) -> Result<Vec<u8>, String> {
         if self
             .targets
@@ -680,7 +776,7 @@ impl Renderer {
             });
             if i == 0 {
                 pass.set_pipeline(&self.shading(output).lines);
-                pass.set_bind_group(0, &self.shading(output).lines_bg, &[]);
+                pass.set_bind_group(0, &self.bindings(output).lines_bg, &[]);
                 pass.draw(0..(s.steps() + 1) * 2, 0..s.filaments);
             } else {
                 pass.set_pipeline(if i == 7 {
@@ -713,15 +809,19 @@ impl Renderer {
         target.read.map_async(MapMode::Read, .., move |r| {
             let _ = tx.send(r);
         });
-        self.device
-            .poll(PollType::Wait {
-                submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(60)),
-            })
-            .map_err(|e| e.to_string())?;
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = wait_for_readback(cancel, &rx, || {
+            self.device
+                .poll(PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(std::time::Duration::from_millis(20)),
+                })
+                .map(|_| ())
+        }) {
+            // Retire the pending map. A later export gets a fresh staging
+            // buffer even if this callback is still queued by the driver.
+            self.targets = None;
+            return Err(e);
+        }
         let mut data = Vec::with_capacity((w * h * output.bytes()) as usize);
         {
             let bytes = target
@@ -765,6 +865,84 @@ impl Renderer {
     }
 }
 
+fn wait_for_readback(
+    cancel: &AtomicBool,
+    rx: &std::sync::mpsc::Receiver<Result<(), BufferAsyncError>>,
+    mut poll: impl FnMut() -> Result<(), PollError>,
+) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(65);
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Export cancelled".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("GPU readback timed out".into());
+        }
+        match poll() {
+            Err(PollError::Timeout) => continue,
+            Err(e) => return Err(e.to_string()),
+            Ok(()) => {}
+        }
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(mapped) => return mapped.map_err(|e| e.to_string()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+#[test]
+fn readback_checks_cancellation_during_driver_waits() {
+    let cancel = AtomicBool::new(false);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut polls = 0;
+    let result = wait_for_readback(&cancel, &rx, || {
+        polls += 1;
+        assert!(polls <= 2);
+        if polls == 2 {
+            cancel.store(true, Ordering::Release);
+        }
+        Err(PollError::Timeout)
+    });
+    assert_eq!(result, Err("Export cancelled".to_owned()));
+}
+#[test]
+fn geometry_storage_grows_and_rebinds_both_shaders() {
+    let _guard = test_adapter();
+    let mut r = Renderer::new().unwrap();
+    assert!(r.geometry.is_none());
+    assert_eq!(vertex_capacity(4_000_000), 4_000_000);
+    assert!(r.ensure_capacity(4_000_001).is_err());
+    let mut s = Scene {
+        width: 320,
+        height: 180,
+        filaments: 32,
+        samples: 32,
+        ..Default::default()
+    };
+    let first = r.draw(&s, 0).unwrap();
+    let small = r.geometry.as_ref().unwrap().capacity;
+    s.visual.auto_frame = true;
+    s.filaments = 400;
+    let grown = r.draw(&s, 0).unwrap();
+    assert_ne!(grown, first);
+    assert!(r.geometry.as_ref().unwrap().capacity > small);
+    r.ensure_capacity(4_000_000).unwrap();
+    assert_eq!(r.geometry.as_ref().unwrap().capacity, 4_000_000);
+    assert_eq!(r.draw(&s, 0).unwrap(), grown);
+    let cancel = AtomicBool::new(true);
+    assert!(
+        r.tile(&s, [0, 0, 320, 180], Output::Standard, true, true, &cancel)
+            .is_err()
+    );
+    assert!(r.targets.is_none());
+    assert_eq!(r.draw(&s, 0).unwrap(), grown);
+    s.visual.auto_frame = false;
+    s.filaments = 32;
+    assert_eq!(r.draw(&s, 0).unwrap(), first);
+}
+
 fn blend16(pixel: &mut [u8], bg: &[u8], output: Output) {
     use half::f16;
     let alpha = u16::from_le_bytes([pixel[6], pixel[7]]);
@@ -800,7 +978,14 @@ fn tiles_align_with_full_frame() {
     };
     let full = r.draw(&s, 51).unwrap();
     let cut = r
-        .tile(&s, [384, 64, 1024, 960], Output::Original, true, true)
+        .tile(
+            &s,
+            [384, 64, 1024, 960],
+            Output::Original,
+            true,
+            true,
+            &AtomicBool::new(false),
+        )
         .unwrap();
     let mut err = 0u64;
     for y in 256..704 {

@@ -17,8 +17,81 @@ const ACTIONS: [(&str, &str); 16] = [
     ("Queue", "Ctrl+Q"),
     ("Shortcuts", "F1"),
 ];
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
-pub(super) struct Keys([String; 16]);
+// IDs are persisted independently of labels and command order.
+const IDS: [&str; ACTIONS.len()] = [
+    "play",
+    "stop",
+    "previous",
+    "next",
+    "cinema",
+    "undo",
+    "redo",
+    "find",
+    "focus",
+    "open",
+    "save_as",
+    "import",
+    "animate",
+    "library",
+    "queue",
+    "shortcuts",
+];
+#[derive(Clone)]
+pub(super) struct Keys([String; ACTIONS.len()]);
+impl serde::Serialize for Keys {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(IDS.into_iter().zip(&self.0))
+    }
+}
+impl<'de> serde::Deserialize<'de> for Keys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::Deserialize;
+        use std::collections::BTreeMap;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Named(BTreeMap<String, String>),
+            Legacy(Vec<String>),
+        }
+        let values = match Saved::deserialize(deserializer)? {
+            Saved::Named(values) => values,
+            Saved::Legacy(keys) => {
+                const ORIGINAL: [&str; 16] = [
+                    "play",
+                    "stop",
+                    "previous",
+                    "next",
+                    "cinema",
+                    "undo",
+                    "redo",
+                    "find",
+                    "focus",
+                    "open",
+                    "save_as",
+                    "import",
+                    "animate",
+                    "library",
+                    "queue",
+                    "shortcuts",
+                ];
+                ORIGINAL.into_iter().map(String::from).zip(keys).collect()
+            }
+        };
+        let mut result = Self::default();
+        for (idx, id) in IDS.iter().enumerate() {
+            if let Some(value) = values.get(*id) {
+                result.0[idx] = value.clone();
+            } else if IDS
+                .iter()
+                .filter_map(|id| values.get(*id))
+                .any(|k| k == &result.0[idx])
+            {
+                result.0[idx].clear();
+            }
+        }
+        Ok(result)
+    }
+}
 impl Default for Keys {
     fn default() -> Self {
         Self(ACTIONS.map(|(_, k)| k.to_owned()))
@@ -126,7 +199,10 @@ impl Studio {
                     self.note(Ok("Shortcut unchanged".into()));
                     return;
                 }
-                if matches!(k, Key::Tab | Key::Enter) || m.alt && k == Key::F4 || m.mac_cmd {
+                if matches!(k, Key::Tab | Key::Enter)
+                    || m.alt && matches!(k, Key::F4 | Key::Backspace)
+                    || m.mac_cmd
+                {
                     self.note(Err("Choose a different shortcut. This key is reserved for navigation or Windows.".into()));
                     return;
                 }
@@ -204,6 +280,18 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stable_commands_accept_legacy_and_missing_bindings() {
+        let old: Keys = serde_json::from_str(r#"["Home","Ctrl+J",""]"#).unwrap();
+        assert_eq!(old.name(0), "Home");
+        assert_eq!(old.name(2), "");
+        let saved = serde_json::to_value(&old).unwrap();
+        assert_eq!(saved["stop"], "Ctrl+J");
+        let named: Keys = serde_json::from_str(r#"{"future":"X","play":"F11"}"#).unwrap();
+        assert_eq!(named.name(0), "F11");
+        assert_eq!(named.name(4), "");
+        assert_eq!(named.name(1), "Home");
+    }
     #[test]
     fn conflicts_and_round_trip() {
         let mut k = Keys::default();

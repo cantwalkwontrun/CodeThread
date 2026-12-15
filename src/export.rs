@@ -392,7 +392,8 @@ pub fn estimate(s: &Scene) -> String {
     let w = u64::from(s.width.min(limit));
     let rows = (if s.width > 16384 { 1024 } else { 2048 }).min(limit - 512);
     let h = u64::from(if tiled { rows + 512 } else { s.height });
-    let gpu = (144 * 1048576 + 19 * w * h).div_ceil(1048576);
+    let vertices = u64::from(crate::gpu::vertex_capacity(points.min(4_000_000) as u32)) * 32;
+    let gpu = (22 * 1048576 + vertices + 19 * w * h).div_ceil(1048576);
     let strip = if tiled {
         4 * u64::from(s.width) * u64::from(s.height.min(rows))
     } else {
@@ -400,7 +401,7 @@ pub fn estimate(s: &Scene) -> String {
     };
     let cpu = (4 * w * h + strip).div_ceil(1048576);
     format!(
-        "{sections} sections × {strands} strands × {} samples\n{points} / 4,000,000 points\nRGBA8 estimate {gpu} MiB GPU · {cpu} MiB staging per renderer\n{:.1} MiB per raw frame before encoding",
+        "{sections} sections × {strands} strands × {} samples\n{points} / 4,000,000 points\nRGBA8 estimate {gpu} MiB GPU · {cpu} MiB staging per fresh renderer\n{:.1} MiB per raw frame before encoding",
         s.samples,
         s.width as f64 * s.height as f64 / 262144.
     )

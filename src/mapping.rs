@@ -44,6 +44,29 @@ impl Mode {
         }
     }
 }
+#[derive(Clone, Debug)]
+pub struct LayoutStats {
+    bins: [[f32; 5]; 12],
+    parallel: u64,
+}
+impl LayoutStats {
+    fn new(p: &Profile) -> Self {
+        let mut bins = [[0f32; 5]; 12];
+        let mut parallel = 0u64;
+        for (i, m) in p.modules.iter().enumerate() {
+            parallel += u64::from(m.parallel);
+            let k = i * 12 / p.modules.len();
+            let b = &mut bins[k];
+            b[0] += m.functions as f32 + m.classes as f32 + 1.;
+            b[1] += m.branches as f32;
+            b[2] += m.incoming as f32;
+            b[3] += m.parallel as f32 + m.recursive as f32;
+            b[4] += 1. + (m.bytes as f32).ln_1p() * 0.3;
+        }
+
+        Self { bins, parallel }
+    }
+}
 impl Scene {
     pub fn counts(&self) -> (u32, u32) {
         if self.mode == Mode::Obsidian || self.fixed_weave || !self.auto_detail {
@@ -80,16 +103,7 @@ impl Scene {
         s.scale *= 0.93;
         s.exposure *= (164. / s.filaments as f32).sqrt().clamp(0.5, 1.65);
         // The time-dependent geometry uses periodic coordinates only, even in history mode.
-        let mut bins = [[0f32; 5]; 12];
-        for (i, m) in p.modules.iter().enumerate() {
-            let k = i * 12 / p.modules.len();
-            let b = &mut bins[k];
-            b[0] += m.functions as f32 + m.classes as f32 + 1.;
-            b[1] += m.branches as f32;
-            b[2] += m.incoming as f32;
-            b[3] += m.parallel as f32 + m.recursive as f32;
-            b[4] += 1. + (m.bytes as f32).ln_1p() * 0.3;
-        }
+        let stats = p.local.layout_stats.get_or_init(|| LayoutStats::new(p));
         let mut activity = [0f32; 12];
         if self.mode == Mode::Evolution {
             for pulse in &p.commits {
@@ -103,7 +117,7 @@ impl Scene {
         }
         let off = (self.workflow.fingerprint % 65536) as f32 / 65536. * TAU;
         for (i, k) in s.knots.iter_mut().enumerate() {
-            let [size, branches, refs, threads, bytes] = bins[i];
+            let [size, branches, refs, threads, bytes] = stats.bins[i];
             let t = i as f32 * TAU / 12.;
             let growth = activity[i].tanh();
             if s.live.dependencies && self.mode == Mode::Architectural {
@@ -126,12 +140,7 @@ impl Scene {
             k[3] += 96. * (t * 2. + threads.ln_1p() + off).cos();
         }
         crate::live::shape(&mut s, p, phase);
-        s.split *= 0.4
-            + 0.6
-                * (p.modules.iter().map(|m| m.parallel as u64).sum::<u64>() as f32
-                    + p.threads as f32)
-                    .ln_1p()
-                    .min(1.5);
+        s.split *= 0.4 + 0.6 * (stats.parallel as f32 + p.threads as f32).ln_1p().min(1.5);
         s
     }
     pub fn strands(&self) -> Vec<[f32; 4]> {

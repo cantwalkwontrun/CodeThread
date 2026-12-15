@@ -36,6 +36,13 @@ pub(super) struct Repo {
     tag: String,
 }
 impl Repo {
+    fn missing_tag(&self) -> bool {
+        !self.tag.is_empty()
+            && self
+                .tags
+                .as_ref()
+                .is_none_or(|tags| !tags.contains(&self.tag))
+    }
     fn url(&self) -> String {
         format!("https://github.com/{}/{}", self.owner.login, self.name)
     }
@@ -168,8 +175,48 @@ pub(super) struct Picker {
     choice: Choice,
     one: Option<usize>,
     query: String,
+    stamp: std::cell::OnceCell<u64>,
+    removed: usize,
 }
 impl Picker {
+    fn reconcile(&mut self, owner: String, mut repos: Vec<Repo>) {
+        if self.owner != owner {
+            *self = Self {
+                owner,
+                repos,
+                open: true,
+                ..Default::default()
+            };
+            return;
+        }
+        let mut old: std::collections::HashMap<_, _> = self
+            .repos
+            .drain(..)
+            .enumerate()
+            .map(|(idx, r)| (r.name.to_ascii_lowercase(), (idx, r)))
+            .collect();
+        let mut one = None;
+        for (idx, r) in repos.iter_mut().enumerate() {
+            if let Some((old_idx, prior)) = old.remove(&r.name.to_ascii_lowercase()) {
+                if self.one == Some(old_idx) {
+                    one = Some(idx);
+                }
+                r.checked = prior.checked;
+                r.tag = prior.tag;
+            }
+        }
+        self.removed = old.len();
+        self.one = one;
+        self.open = true;
+        self.repos = repos;
+        self.stamp.take();
+    }
+    fn unavailable(&self) -> bool {
+        self.repos
+            .iter()
+            .enumerate()
+            .any(|(i, r)| self.selected(i) && r.missing_tag())
+    }
     fn selected(&self, idx: usize) -> bool {
         match self.choice {
             Choice::One => self.one == Some(idx),
@@ -190,6 +237,17 @@ impl Picker {
     }
     fn show(&mut self, ui: &mut Ui) -> Option<String> {
         let mut request = None;
+        let mut excluded = None;
+        let mut changed = false;
+        if self.removed > 0 {
+            ui.colored_label(
+                AMBER,
+                format!(
+                    "{} repositories no longer listed after refresh.",
+                    self.removed
+                ),
+            );
+        }
         if self.repos.is_empty() {
             ui.label("No public repositories found.");
             return None;
@@ -200,7 +258,22 @@ impl Picker {
                 (Choice::Several, "Several"),
                 (Choice::All, "All"),
             ] {
-                ui.selectable_value(&mut self.choice, m, label);
+                if ui.selectable_value(&mut self.choice, m, label).changed() {
+                    changed = true;
+                    if m == Choice::All {
+                        for r in &mut self.repos {
+                            r.checked = true;
+                        }
+                    }
+                }
+            }
+            if ui.button("Clear all").clicked() {
+                self.choice = Choice::Several;
+                self.one = None;
+                for r in &mut self.repos {
+                    r.checked = false;
+                }
+                changed = true;
             }
             let n = (0..self.repos.len()).filter(|&i| self.selected(i)).count();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -213,11 +286,19 @@ impl Picker {
                 .desired_width(f32::INFINITY),
         )
         .on_hover_text("Filter repositories");
-        if self.choice == Choice::All {
-            ui.small("All includes repositories hidden by the filter.");
-        }
         let query = self.query.trim().to_ascii_lowercase();
-        let height = (ui.ctx().content_rect().height() - 320.).clamp(110., 420.);
+        if !query.is_empty() {
+            let visible = |r: &Repo| r.name.to_ascii_lowercase().contains(&query);
+            let count = self.repos.iter().filter(|r| visible(r)).count();
+            let hidden = self
+                .repos
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| self.selected(*i) && !visible(r))
+                .count();
+            ui.small(format!("{count} visible · {hidden} selected outside this filter · All includes hidden repositories"));
+        }
+        let height = (ui.ctx().content_rect().height() - 405.).clamp(90., 420.);
         let name_width = ui.available_width() - 330.;
         let row = |ui: &mut Ui, width: f32, label: &str| {
             ui.allocate_ui_with_layout(
@@ -248,7 +329,7 @@ impl Picker {
                     .filter(|(_, r)| r.name.to_ascii_lowercase().contains(&query))
                 {
                     any = true;
-                    ui.push_id(&r.name, |ui| {
+                    ui.push_id(r.name.clone(), |ui| {
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
                                 vec2(name_width, 30.),
@@ -258,13 +339,19 @@ impl Picker {
                                     ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
                                     match self.choice {
                                         Choice::One => {
-                                            ui.radio_value(&mut self.one, Some(i), &r.name);
+                                            changed |= ui
+                                                .radio_value(&mut self.one, Some(i), &r.name)
+                                                .changed();
                                         }
                                         Choice::Several => {
-                                            ui.checkbox(&mut r.checked, &r.name);
+                                            changed |=
+                                                ui.checkbox(&mut r.checked, &r.name).changed();
                                         }
                                         Choice::All => {
-                                            ui.strong(&r.name);
+                                            let mut tick = true;
+                                            if ui.checkbox(&mut tick, &r.name).changed() {
+                                                excluded = Some(i);
+                                            }
                                         }
                                     }
                                 },
@@ -278,9 +365,10 @@ impl Picker {
                                     .unwrap_or("—"),
                             );
                             if let Some(tags) = &r.tags {
-                                if tags.is_empty() {
+                                if tags.is_empty() && r.tag.is_empty() {
                                     ui.small("No releases");
                                 } else {
+                                    let missing = r.missing_tag();
                                     ComboBox::from_id_salt("revision")
                                         .width(150.)
                                         .truncate()
@@ -290,20 +378,37 @@ impl Picker {
                                             &r.tag
                                         })
                                         .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut r.tag,
-                                                String::new(),
-                                                "Default branch",
-                                            );
+                                            changed |= ui
+                                                .selectable_value(
+                                                    &mut r.tag,
+                                                    String::new(),
+                                                    "Default branch",
+                                                )
+                                                .changed();
                                             for tag in tags {
-                                                ui.selectable_value(&mut r.tag, tag.clone(), tag);
+                                                changed |= ui
+                                                    .selectable_value(&mut r.tag, tag.clone(), tag)
+                                                    .changed();
                                             }
                                         })
                                         .response
-                                        .on_hover_text("Release source tag");
+                                        .on_hover_text(format!("Source for {}", r.name));
+                                    if missing {
+                                        ui.colored_label(AMBER, "!").on_hover_text(
+                                            "Release unavailable. Choose another source.",
+                                        );
+                                    }
                                 }
-                            } else if ui.small_button("Releases").clicked() {
-                                request = Some(r.name.clone());
+                            } else {
+                                let releases = ui
+                                    .add_sized([150., 30.], Button::new("Releases"))
+                                    .on_hover_text(format!("Load releases for {}", r.name));
+                                ui.ctx().accesskit_node_builder(releases.id, |n| {
+                                    n.set_label(format!("Releases for {}", r.name))
+                                });
+                                if releases.clicked() {
+                                    request = Some(r.name.clone());
+                                }
                             }
                         });
                         ui.separator();
@@ -313,20 +418,39 @@ impl Picker {
                     ui.colored_label(MUTED, "No repositories match this filter.");
                 }
             });
+        if let Some(index) = excluded {
+            for (i, r) in self.repos.iter_mut().enumerate() {
+                r.checked = i != index;
+            }
+            self.choice = Choice::Several;
+            changed = true;
+        }
+        if changed {
+            self.stamp.take();
+        }
         request
     }
 }
 impl Studio {
+    pub(super) fn git_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        if self.picker.owner.is_empty() {
+            return 0;
+        }
+        *self.picker.stamp.get_or_init(|| {
+            let mut sources = self.git_selection();
+            sources.sort_unstable();
+            let mut hash = std::hash::DefaultHasher::new();
+            sources.hash(&mut hash);
+            self.picker.unavailable().hash(&mut hash);
+            hash.finish()
+        })
+    }
     pub(super) fn github_result(&mut self, result: Discovery) {
         match result {
             Discovery::List(owner, repos) if profile(&self.url).as_ref() == Some(&owner) => {
                 let n = repos.len();
-                self.picker = Picker {
-                    open: true,
-                    owner,
-                    repos,
-                    ..Default::default()
-                };
+                self.picker.reconcile(owner, repos);
                 self.note(Ok(format!(
                     "{n} public repositories · select a source to import"
                 )));
@@ -347,12 +471,18 @@ impl Studio {
         }
     }
     pub(super) fn import_git(&mut self, ctx: &Context) {
+        if self.picker.unavailable() {
+            self.note(Err(
+                "Choose an available release or the default branch before importing.".into(),
+            ));
+            self.picker.open = true;
+            return;
+        }
         let selected = self.git_selection();
         let auth = self.auth && profile(&self.url).is_none();
         let opt = self.opt.clone();
-        self.pending = None;
-        self.stamp = Some(self.stamp());
-        self.refresh = false;
+        self.loading_stamp = Some(self.stamp());
+        self.loading_refresh = false;
         self.start(
             ctx,
             "Reading repositories",
@@ -393,12 +523,16 @@ impl Studio {
                 ui.add_enabled_ui(!busy, |ui| {
                     request = self.picker.show(ui);
                 });
-                let selection = self.git_selection();
+                let mut selected=self.picker.repos.iter().enumerate().filter(|(i,_)|self.picker.selected(*i));
+                let count=selected.clone().count();
                 let comparison =
                     !self.opt.branch.trim().is_empty() || !self.opt.range.trim().is_empty();
                 let conflict = comparison
-                    && (selection.len() > 1 || selection.iter().any(|(_, tag)| !tag.is_empty()));
-                if conflict {
+                    && (count>1 || selected.any(|(_,r)|!r.tag.is_empty()));
+                let missing=self.picker.unavailable();
+                if missing {
+                    ui.colored_label(AMBER,"A selected release is unavailable. Choose another source or deselect the repository.");
+                } else if conflict {
                     ui.colored_label(
                         AMBER,
                         "Clear Git comparison before importing multiple repositories or releases.",
@@ -416,7 +550,7 @@ impl Studio {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         import = ui
                             .add_enabled(
-                                !busy && !selection.is_empty() && !conflict,
+                                !busy && count>0 && !conflict && !missing,
                                 Button::new(RichText::new("Import selected").color(INK).strong())
                                     .fill(MINT),
                             )
@@ -448,7 +582,6 @@ impl Studio {
         let enter = url.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if url.changed() {
             self.picker = Picker::default();
-            self.pending = None;
         }
         if let Some(owner) = profile(&self.url) {
             let loaded = self.picker.owner == owner;
@@ -461,9 +594,28 @@ impl Studio {
                 .clicked()
                 || enter
             {
-                self.pending = None;
+                let pinned: std::collections::HashSet<_> = self
+                    .picker
+                    .repos
+                    .iter()
+                    .filter(|r| !r.tag.is_empty())
+                    .map(|r| r.name.to_ascii_lowercase())
+                    .collect();
                 self.start(ui.ctx(), "Listing repositories", 0, move |_, c| {
-                    list(owner, c).map(ResultKind::Discovery)
+                    let mut result = list(owner.clone(), c)?;
+                    if let Discovery::List(_, rows) = &mut result {
+                        for r in rows
+                            .iter_mut()
+                            .filter(|r| pinned.contains(&r.name.to_ascii_lowercase()))
+                        {
+                            if let Discovery::Tags(_, _, tags) =
+                                releases(owner.clone(), r.name.clone(), c)?
+                            {
+                                r.tags = Some(tags);
+                            }
+                        }
+                    }
+                    Ok(ResultKind::Discovery(result))
                 });
                 return;
             }
@@ -471,7 +623,9 @@ impl Studio {
                 if ui.button("Choose repositories…").clicked() {
                     self.picker.open = true;
                 }
-                let n = self.git_selection().len();
+                let n = (0..self.picker.repos.len())
+                    .filter(|&i| self.picker.selected(i))
+                    .count();
                 ui.small(format!("{n} of {} selected", self.picker.repos.len()));
             } else {
                 ui.small("List public repositories owned by this account.");
@@ -537,6 +691,7 @@ mod tests {
         app.picker.repos[0].checked = true;
         app.picker.repos[4].checked = true;
         app.picker.repos[4].tag = "v1".into();
+        app.picker.stamp.take();
         assert!(!stamp.matches_origin(&app));
         assert_eq!(app.git_selection().len(), 2);
         assert_eq!(app.git_selection()[1].1, "v1");
@@ -547,6 +702,39 @@ mod tests {
         assert!(app.git_selection().is_empty());
         app.url = "https://github.com/demo/api".into();
         assert_eq!(app.git_selection(), vec![(app.url.clone(), String::new())]);
+    }
+    #[test]
+    fn reconcile_keeps_selection_by_name() {
+        let mut app = Studio::new().unwrap();
+        app.url = "https://github.com/demo".into();
+        app.source_tab = 1;
+        app.github_result(Discovery::List(
+            "demo".into(),
+            vec![row("demo", "api"), row("demo", "ui")],
+        ));
+        app.picker.one = Some(1);
+        app.picker.repos[1].tag = "v1".into();
+        app.picker.repos[1].tags = Some(vec!["v1".into()]);
+        app.picker.query = "ui".into();
+        let old = app.git_stamp();
+        let mut fresh = row("demo", "ui");
+        fresh.tags = Some(vec!["v1".into()]);
+        app.github_result(Discovery::List(
+            "demo".into(),
+            vec![fresh, row("demo", "api")],
+        ));
+        assert_eq!(app.git_stamp(), old);
+        assert_eq!(app.picker.one, Some(0));
+        assert_eq!(app.picker.query, "ui");
+        assert!(!app.picker.unavailable());
+        let mut missing = row("demo", "ui");
+        missing.tags = Some(vec![]);
+        app.github_result(Discovery::List("demo".into(), vec![missing]));
+        assert_eq!(app.picker.removed, 1);
+        assert!(app.picker.unavailable());
+        app.github_result(Discovery::List("demo".into(), vec![row("demo", "api")]));
+        assert!(app.git_selection().is_empty());
+        assert_ne!(app.git_stamp(), old);
     }
     #[test]
     fn picker_layout() {
@@ -600,6 +788,23 @@ mod tests {
         h.run();
         assert!(h.state().picker.open);
         assert_eq!(h.state().git_selection().len(), 3);
+        let all = h.state().git_stamp();
+        h.state_mut().picker.query = "engine".into();
+        h.run();
+        h.get_by_label("Releases for engine");
+        h.get_by_label("engine").click();
+        h.run();
+        assert_eq!(h.state().git_selection().len(), 2);
+        assert_ne!(all, h.state().git_stamp());
+        assert!(
+            h.state()
+                .git_selection()
+                .iter()
+                .all(|r| !r.0.ends_with("/engine"))
+        );
+        h.get_by_label("Clear all").click();
+        h.run();
+        assert!(h.state().git_selection().is_empty());
         h.key_press(Key::Escape);
         h.run();
         assert!(!h.state().picker.open);

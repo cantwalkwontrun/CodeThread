@@ -38,6 +38,29 @@ const PANEL: Color32 = Color32::from_rgb(16, 23, 31);
 const MINT: Color32 = Color32::from_rgb(86, 228, 193);
 const MUTED: Color32 = Color32::from_rgb(151, 169, 185);
 const AMBER: Color32 = Color32::from_rgb(250, 203, 137);
+fn control_contrast(s: &mut Style, strong: bool) {
+    let stroke = Stroke::new(
+        if strong { 1.5 } else { 1. },
+        if strong {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(103, 128, 148)
+        },
+    );
+    s.visuals.widgets.inactive.bg_stroke = stroke;
+    s.visuals.widgets.hovered.bg_stroke = Stroke::new(if strong { 2. } else { 1.5 }, MINT);
+    s.visuals.widgets.active.bg_stroke =
+        Stroke::new(2., if strong { Color32::WHITE } else { MINT });
+    s.visuals.selection.stroke = Stroke::new(
+        if strong { 2. } else { 1. },
+        if strong { Color32::WHITE } else { MINT },
+    );
+    s.visuals.selection.bg_fill = if strong {
+        Color32::from_rgb(18, 99, 90)
+    } else {
+        Color32::from_rgb(26, 77, 72)
+    };
+}
 fn theme(ctx: &Context) {
     ctx.set_visuals(Visuals::dark());
     ctx.global_style_mut(|s| {
@@ -59,6 +82,7 @@ fn theme(ctx: &Context) {
         s.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(211, 222, 232);
         s.visuals.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(37, 50, 62);
         s.visuals.hyperlink_color = MINT;
+        control_contrast(s, false);
     });
 }
 pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String> {
@@ -80,7 +104,11 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
                 Ok(tray) => studio.tray = Some(tray),
                 Err(e) => studio.note(Err(format!("Tray icon unavailable. {e}"))),
             }
-            studio.prefs = Preferences::read();
+            let (preferences, warning) = Preferences::read();
+            studio.prefs = preferences;
+            if let Some(message) = warning {
+                studio.note(Err(message));
+            }
             studio.prefs.apply(&cc.egui_ctx);
             studio.playing = studio.prefs.autoplay();
             if input.is_none()
@@ -143,27 +171,43 @@ struct Job {
     total: u32,
     label: &'static str,
 }
+type FrameResult = Result<ColorImage, String>;
+type ThumbnailRequest = (mpsc::Sender<FrameResult>, Arc<AtomicBool>);
+type FrameRequest = (Scene, u32, Context, Option<ThumbnailRequest>);
 struct PreviewWorker {
-    tx: mpsc::Sender<(Scene, u32, Context)>,
-    rx: mpsc::Receiver<Result<ColorImage, String>>,
+    tx: mpsc::Sender<FrameRequest>,
+    rx: mpsc::Receiver<(FrameResult, Duration)>,
     busy: bool,
+    #[cfg(test)]
+    synchronous: bool,
 }
 impl PreviewWorker {
     fn new() -> Self {
-        let (tx, req) = mpsc::channel::<(Scene, u32, Context)>();
+        let (tx, req) = mpsc::channel::<FrameRequest>();
         let (reply, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut renderer = None;
-            while let Ok((scene, frame, ctx)) = req.recv() {
+            while let Ok((scene, frame, ctx, thumbnail)) = req.recv() {
+                let normal = AtomicBool::new(false);
+                let cancel = thumbnail
+                    .as_ref()
+                    .map_or(&normal, |(_, flag)| flag.as_ref());
+                if cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let start = Instant::now();
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         match renderer.get_or_insert_with(Renderer::new) {
-                            Ok(r) => r.draw_preview(&scene, frame).map(|data| {
-                                ColorImage::from_rgba_unmultiplied(
-                                    [scene.width as usize, scene.height as usize],
-                                    &data,
-                                )
-                            }),
+                            Ok(r) => {
+                                r.draw_cancellable_preview(&scene, frame, cancel)
+                                    .map(|data| {
+                                        ColorImage::from_rgba_unmultiplied(
+                                            [scene.width as usize, scene.height as usize],
+                                            &data,
+                                        )
+                                    })
+                            }
                             Err(e) => Err(e.clone()),
                         }
                     }))
@@ -171,7 +215,9 @@ impl PreviewWorker {
                         renderer = None;
                         Err("Preview renderer stopped unexpectedly. Retry preview.".into())
                     });
-                if reply.send(result).is_err() {
+                if let Some((out, _)) = thumbnail {
+                    let _ = out.send(result);
+                } else if reply.send((result, start.elapsed())).is_err() {
                     break;
                 }
                 ctx.request_repaint();
@@ -181,23 +227,27 @@ impl PreviewWorker {
             tx,
             rx,
             busy: false,
+            #[cfg(test)]
+            synchronous: true,
         }
     }
-    fn poll(&mut self) -> Option<Result<ColorImage, String>> {
+    fn poll(&mut self) -> Option<(FrameResult, Duration)> {
         if !self.busy {
             return None;
         }
         #[cfg(test)]
-        let response = self
-            .rx
-            .recv_timeout(Duration::from_secs(20))
-            .map_err(|_| "Preview timeout".into())
-            .and_then(|r| r);
-        #[cfg(not(test))]
+        if self.synchronous {
+            self.busy = false;
+            return Some(
+                self.rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap_or_else(|_| (Err("Preview timeout".into()), Duration::ZERO)),
+            );
+        }
         let response = match self.rx.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return None,
-            Err(_) => Err("Preview worker stopped".into()),
+            Err(_) => (Err("Preview worker stopped".into()), Duration::ZERO),
         };
         self.busy = false;
         Some(response)
@@ -235,6 +285,10 @@ struct Studio {
     prefs: Preferences,
     committed_exit: bool,
     stamp: Option<Stamp>,
+    loading_stamp: Option<Stamp>,
+    loading_refresh: bool,
+    text_stamp: std::cell::OnceCell<u64>,
+    resolved: std::cell::RefCell<Option<(Scene, Scene)>>,
     local_path: Option<PathBuf>,
     refresh: bool,
     checks: [Option<(Scene, String)>; 2],
@@ -243,11 +297,11 @@ struct Studio {
     saved: Option<PathBuf>,
     details_open: bool,
     reveal: bool,
-    lock_seconds: bool,
     trace_offer: Option<PathBuf>,
     loading: Option<PathBuf>,
     preview_size: Vec2,
     preview_pixels: Vec2,
+    drag_preview: bool,
     playing: bool,
     preview_rate: f64,
     cinema: bool,
@@ -273,13 +327,60 @@ struct Studio {
     filter: String,
     error: bool,
 }
+// Control labels are shared with the settings index to keep Find in sync.
+pub(crate) mod controls_index {
+    macro_rules! controls {
+        ($($id:ident : $name:literal, $page:literal, $group:literal;)+) => {
+            $(pub const $id:&str=$name;)+
+            pub const ALL:&[(&str,usize,&str)]=&[$(($id,$page,$group)),+];
+        }
+    }
+    controls! {
+        SEED:"Seed",0,"Shape"; FILAMENTS:"Filaments",0,"Shape"; SECTIONS:"Sections",0,"Shape";
+        SAMPLES:"Samples",0,"Shape"; STRAIGHT:"Straightness",0,"Shape"; SQUARE:"Squareness",0,"Shape";
+        BUNDLE:"Square bundle",0,"Shape"; SCALE:"Scale",0,"Shape"; VOLUME:"Volume",0,"Shape";
+        FACETS:"Faceting",0,"Shape"; TWIST:"Twist",0,"Shape"; SPLIT:"Stream split",0,"Shape";
+        POINT:"Point",0,"Control points"; FAMILY:"Geometry family",0,"Lens";
+        TAPER:"Taper",0,"Lens"; CONTRAST:"Contrast",0,"Lens"; APERTURE:"Aperture",0,"Lens";
+        FOCUS:"Focus depth",0,"Lens"; SHUTTER:"Shutter °",0,"Lens"; AA:"Supersampling",0,"Lens";
+        BUDGET:"MiB per renderer",0,"GPU"; FIT:"Fit projected strands inside frame",0,"Lens";
+        THREAD:"Thread width",1,"Light"; LIGHT:"Exposure",1,"Light"; BLOOM:"Bloom",1,"Light"; ENERGY:"Pulse energy",1,"Light";
+        CAMERA:"Camera view",4,"Motion"; CAMERA_AUTO:"Automate camera",4,"Motion";
+        DRIFT:"Drift",4,"Motion"; SPIN:"Bundle spin",4,"Motion"; SPEED:"Export speed",4,"Motion"; REVERSE:"Reverse",4,"Motion";
+        FPS:"FPS",3,"Output"; QUALITY:"Quality (CRF)",3,"Output"; SECONDS:"Seconds",3,"Output"; LOOPS:"Export loops",3,"Output";
+        WIDTH:"Width",3,"Output"; HEIGHT:"Height",3,"Output";
+    }
+    pub const SOURCES: [&str; 5] = ["Local", "Git", "Text", "Trace", "IDEs"];
+}
+fn target(ui: &Ui) -> Option<&'static str> {
+    ui.data(|d| d.get_temp(Id::unique("settings-target")))
+}
+pub(crate) fn reveal(r: &Response, name: &str) {
+    if r.ctx
+        .data(|d| d.get_temp::<&'static str>(Id::unique("settings-target")))
+        == Some(name)
+    {
+        r.request_focus();
+        r.scroll_to_me(Some(Align::Center));
+        r.clone().highlight();
+        r.ctx
+            .data_mut(|d| d.remove::<&'static str>(Id::unique("settings-target")));
+    }
+}
+pub(crate) fn find_group(ui: &Ui, group: &str) -> Option<bool> {
+    let name = target(ui)?;
+    controls_index::ALL
+        .iter()
+        .any(|&(n, _, g)| n == name && (g == group || group == "Lens" && g == "GPU"))
+        .then_some(true)
+}
 fn title(ui: &mut Ui, t: &str) {
     ui.add_space(6.);
-    ui.label(RichText::new(t).color(MINT).size(12.).strong());
+    ui.label(RichText::new(t).color(MINT).small().strong());
 }
 static ORIGINAL: std::sync::LazyLock<Scene> = std::sync::LazyLock::new(Scene::default);
 impl Locks {
-    fn slider<T: egui::emath::Numeric>(
+    pub(crate) fn slider<T: egui::emath::Numeric>(
         &mut self,
         ui: &mut Ui,
         field: Field,
@@ -295,35 +396,54 @@ impl Locks {
         });
     }
 }
-fn value_reset<T: egui::emath::Numeric>(
+pub(crate) fn value_reset<T: egui::emath::Numeric>(
     ui: &mut Ui,
     name: &str,
     v: &mut T,
     range: std::ops::RangeInclusive<T>,
     default: T,
-) {
-    ui.horizontal(|ui| {
+) -> bool {
+    let old = *v;
+    let compact = ui.available_width() < 265.
+        || (ui.text_style_height(&TextStyle::Body) > 16. && ui.available_width() < 308.);
+    let row = |ui: &mut Ui| {
+        let label_width = if compact {
+            ui.available_width()
+        } else {
+            (ui.available_width() * 0.34).clamp(104., 150.)
+        };
         let caption = ui
             .allocate_ui_with_layout(
-                vec2(108., 25.),
+                vec2(label_width, 22.),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.set_min_width(108.);
+                    ui.set_width(label_width);
                     ui.add(Label::new(name).truncate()).on_hover_text(name)
                 },
             )
             .inner;
-        ui.spacing_mut().slider_width = (ui.available_width() - 85.).clamp(85., 136.);
-        let response = ui
+        ui.spacing_mut().slider_width = (ui.available_width() - 92.).max(65.);
+        let r = ui
             .add(Slider::new(v, range).clamping(SliderClamping::Edits))
-            .labelled_by(caption.id);
-        response.context_menu(|ui| {
+            .labelled_by(caption.id)
+            .on_hover_text(format!("{name} · Alt+Backspace or right-click to reset"));
+        reveal(&r, name);
+        if r.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::Backspace)) {
+            *v = default;
+        }
+        r.context_menu(|ui| {
             if ui.button(format!("Reset {name}")).clicked() {
                 *v = default;
                 ui.close();
             }
         });
-    });
+    };
+    if compact {
+        ui.vertical(row);
+    } else {
+        ui.horizontal(row);
+    }
+    *v != old
 }
 fn save_dialog(suffix: &str, filename: &str) -> Option<PathBuf> {
     let mut out = rfd::FileDialog::new()
@@ -369,6 +489,10 @@ impl Studio {
             prefs: Preferences::default(),
             committed_exit: false,
             stamp: None,
+            loading_stamp: None,
+            loading_refresh: false,
+            text_stamp: Default::default(),
+            resolved: Default::default(),
             local_path: None,
             refresh: false,
             checks: [None, None],
@@ -377,11 +501,11 @@ impl Studio {
             saved: None,
             details_open: false,
             reveal: false,
-            lock_seconds: false,
             trace_offer: None,
             loading: None,
             preview_size: Vec2::ZERO,
             preview_pixels: vec2(1280., 720.),
+            drag_preview: false,
             playing: false,
             preview_rate: 1.,
             cinema: false,
@@ -471,14 +595,34 @@ impl Studio {
         }
     }
     fn preview_import(&self) -> Option<&Workflow> {
-        self.pending
-            .as_ref()
-            .filter(|_| self.take.is_none() && self.stamp.as_ref() == Some(&self.stamp()))
+        self.pending.as_ref().filter(|_| self.take.is_none())
+    }
+    fn stale_import(&self) -> bool {
+        self.pending.is_some() && self.stamp.as_ref() != Some(&self.stamp())
+    }
+    fn discard_import(&mut self) {
+        self.pending = None;
+        self.resolved.get_mut().take();
+        self.selected_event = 0;
+        self.inspect = false;
+        self.note(Ok("Preview discarded".into()));
+    }
+    fn require_review(&mut self) -> bool {
+        if !self.stale_import() {
+            return false;
+        }
+        self.page = 2;
+        self.desk.focus = false;
+        self.note(Err(
+            "Source changed. Import the new source or discard the preview in Activity.".into(),
+        ));
+        true
     }
     // Transfer the reviewed source once, before controls read or edit the scene.
     // Reapplying the mapping each frame would overwrite subsequent edits.
     fn edit_import(&mut self) {
-        if self.preview_import().is_some()
+        if !self.require_review()
+            && self.preview_import().is_some()
             && let Some(w) = self.pending.take()
         {
             self.apply_workflow(w);
@@ -486,6 +630,9 @@ impl Studio {
     }
     fn apply_workflow(&mut self, w: Workflow) {
         self.pending = None;
+        self.resolved.get_mut().take();
+        self.desk.source_changed();
+        self.inspect = false;
         self.selected_event = 0;
         self.note(Ok(if w.profile.recorded > 0 {
             format!(
@@ -577,6 +724,11 @@ impl Studio {
                 }
                 Ok(Ok(ResultKind::Discovery(result))) => self.github_result(result),
                 Ok(Ok(ResultKind::Preview(w))) => {
+                    self.stamp = self.loading_stamp.take();
+                    self.refresh = self.loading_refresh;
+                    self.resolved.get_mut().take();
+                    self.inspect = false;
+                    self.selected_event = 0;
                     self.pending = Some(w);
                     self.page = 2;
                     self.note(Ok(
@@ -608,7 +760,21 @@ impl Studio {
             }
         }
     }
+    fn review_key(&mut self) -> bool {
+        if !self.desk.has_draft() {
+            return false;
+        }
+        self.page = 5;
+        self.desk.focus = false;
+        self.note(Err(
+            "Apply or cancel the key in Animate before saving or exporting.".into(),
+        ));
+        true
+    }
     fn render(&mut self, ctx: &Context, movie: bool) {
+        if self.review_key() || self.require_review() {
+            return;
+        }
         let s = self.render_scene();
         if let Err(e) = s.validate() {
             self.note(Err(e));
@@ -687,7 +853,7 @@ impl Studio {
                 self.preferences(ui);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(self.job.is_none(), |ui| {
+                ui.add_enabled_ui(self.job.is_none() && !self.stale_import(), |ui| {
                     let source = self.render_scene();
                     if ui
                         .add_enabled(
@@ -755,11 +921,17 @@ impl Studio {
         let s = &mut self.scene;
         if s.mode != Mode::Obsidian && !s.fixed_weave {
             let (sections, filaments) = s.counts();
-            if ui
-                .checkbox(&mut s.auto_detail, "Size weave from project")
-                .changed()
-                && !s.auto_detail
+            let toggle = ui.checkbox(&mut s.auto_detail, "Size weave from project");
+            if s.auto_detail
+                && let Some(
+                    name @ (crate::studio::controls_index::SECTIONS
+                    | crate::studio::controls_index::FILAMENTS),
+                ) = target(ui)
             {
+                reveal(&toggle, name);
+                self.note = "Switch off project sizing to adjust sections or filaments.".into();
+            }
+            if toggle.changed() && !s.auto_detail {
                 s.sections = sections;
                 s.filaments = filaments;
             }
@@ -771,7 +943,7 @@ impl Studio {
             self.prefs.locks.slider(
                 ui,
                 Field::Filaments,
-                "Filaments",
+                crate::studio::controls_index::FILAMENTS,
                 &mut s.filaments,
                 4..=1024,
                 ORIGINAL.filaments,
@@ -779,7 +951,7 @@ impl Studio {
             self.prefs.locks.slider(
                 ui,
                 Field::Sections,
-                "Sections",
+                crate::studio::controls_index::SECTIONS,
                 &mut s.sections,
                 3..=48,
                 ORIGINAL.sections,
@@ -788,7 +960,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Samples,
-            "Samples",
+            crate::studio::controls_index::SAMPLES,
             &mut s.samples,
             24..=256,
             ORIGINAL.samples,
@@ -835,7 +1007,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Straight,
-            "Straightness",
+            crate::studio::controls_index::STRAIGHT,
             &mut s.straight,
             0.0..=1.,
             ORIGINAL.straight,
@@ -843,7 +1015,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Square,
-            "Squareness",
+            crate::studio::controls_index::SQUARE,
             &mut s.square,
             0.0..=1.,
             ORIGINAL.square,
@@ -851,7 +1023,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Profile,
-            "Square bundle",
+            crate::studio::controls_index::BUNDLE,
             &mut s.profile_square,
             0.0..=1.,
             ORIGINAL.profile_square,
@@ -859,7 +1031,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Scale,
-            "Scale",
+            crate::studio::controls_index::SCALE,
             &mut s.scale,
             0.3..=1.5,
             ORIGINAL.scale,
@@ -867,7 +1039,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Volume,
-            "Volume",
+            crate::studio::controls_index::VOLUME,
             &mut s.volume,
             0.1..=2.5,
             ORIGINAL.volume,
@@ -875,7 +1047,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Facets,
-            "Faceting",
+            crate::studio::controls_index::FACETS,
             &mut s.facets,
             0.0..=1.,
             ORIGINAL.facets,
@@ -883,7 +1055,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Twist,
-            "Twist",
+            crate::studio::controls_index::TWIST,
             &mut s.twist,
             -64..=64,
             ORIGINAL.twist,
@@ -891,17 +1063,22 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Split,
-            "Stream split",
+            crate::studio::controls_index::SPLIT,
             &mut s.split,
             0.0..=2.,
             ORIGINAL.split,
         );
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
-            self.prefs.locks.icon(ui, Field::Seed, "Seed");
-            let caption = ui.label("Seed");
-            ui.add(DragValue::new(&mut s.seed).range(0..=u32::MAX))
-                .labelled_by(caption.id);
+            self.prefs
+                .locks
+                .icon(ui, Field::Seed, crate::studio::controls_index::SEED);
+            let caption = ui.label(crate::studio::controls_index::SEED);
+            reveal(
+                &ui.add(DragValue::new(&mut s.seed).range(0..=u32::MAX))
+                    .labelled_by(caption.id),
+                crate::studio::controls_index::SEED,
+            );
             if ui
                 .button("Reset seed")
                 .on_hover_text("Restore the original seed (7389)")
@@ -911,28 +1088,36 @@ impl Studio {
             }
         });
         ui.separator();
-        ui.collapsing("Edit control points", |ui| {
-            value_reset(ui, "Point", &mut self.knot, 0..=11, 0);
-            let original = &*ORIGINAL;
-            for (i, axis) in ["X", "Y", "Z", "W"].iter().enumerate() {
+        CollapsingHeader::new("Edit control points")
+            .open(find_group(ui, "Control points"))
+            .show(ui, |ui| {
+                value_reset(
+                    ui,
+                    crate::studio::controls_index::POINT,
+                    &mut self.knot,
+                    0..=11,
+                    0,
+                );
+                let original = &*ORIGINAL;
+                for (i, axis) in ["X", "Y", "Z", "W"].iter().enumerate() {
+                    self.prefs.locks.slider(
+                        ui,
+                        Field::Point(self.knot, i),
+                        axis,
+                        &mut s.knots[self.knot][i],
+                        -900.0..=900.,
+                        original.knots[self.knot][i],
+                    );
+                }
                 self.prefs.locks.slider(
                     ui,
-                    Field::Point(self.knot, i),
-                    axis,
-                    &mut s.knots[self.knot][i],
-                    -900.0..=900.,
-                    original.knots[self.knot][i],
+                    Field::Radius(self.knot),
+                    "Radius",
+                    &mut s.radii[self.knot],
+                    1.0..=240.,
+                    original.radii[self.knot],
                 );
-            }
-            self.prefs.locks.slider(
-                ui,
-                Field::Radius(self.knot),
-                "Radius",
-                &mut s.radii[self.knot],
-                1.0..=240.,
-                original.radii[self.knot],
-            );
-        });
+            });
     }
     fn light(&mut self, ui: &mut Ui) {
         let s = &mut self.scene;
@@ -945,7 +1130,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Thread,
-            "Thread width",
+            crate::studio::controls_index::THREAD,
             &mut s.thread,
             0.2..=3.,
             ORIGINAL.thread,
@@ -953,7 +1138,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Exposure,
-            "Exposure",
+            crate::studio::controls_index::LIGHT,
             &mut s.exposure,
             0.1..=3.,
             ORIGINAL.exposure,
@@ -961,7 +1146,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Bloom,
-            "Bloom",
+            crate::studio::controls_index::BLOOM,
             &mut s.bloom,
             0.0..=3.,
             ORIGINAL.bloom,
@@ -969,7 +1154,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Energy,
-            "Pulse energy",
+            crate::studio::controls_index::ENERGY,
             &mut s.energy,
             0.0..=4.,
             ORIGINAL.energy,
@@ -998,8 +1183,8 @@ impl Studio {
             .truncate(),
         );
         ui.horizontal(|ui| {
-            for (i, label) in ["Local", "Git", "Text", "Trace", "IDEs"].iter().enumerate() {
-                ui.selectable_value(&mut self.source_tab, i, *label);
+            for (i, label) in controls_index::SOURCES.iter().enumerate() {
+                reveal(&ui.selectable_value(&mut self.source_tab, i, *label), label);
             }
         });
         if self.source_tab <= 1 {
@@ -1070,13 +1255,18 @@ impl Studio {
                     .id_salt("paste")
                     .max_height(120.)
                     .show(ui, |ui| {
-                        ui.add(
-                            TextEdit::multiline(&mut self.text)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(4)
-                                .hint_text("Paste text, Markdown or code..."),
-                        )
-                        .on_hover_text("Text or source code");
+                        if ui
+                            .add(
+                                TextEdit::multiline(&mut self.text)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(4)
+                                    .hint_text("Paste text, Markdown or code..."),
+                            )
+                            .on_hover_text("Text or source code")
+                            .changed()
+                        {
+                            self.text_stamp.take();
+                        }
                     });
                 const LANGS: [(&str, &str); 13] = [
                     ("Auto", ""),
@@ -1350,7 +1540,7 @@ impl Studio {
             self.take_panel(ui);
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().button_padding.x = 7.;
             ui.spacing_mut().item_spacing.x = 4.;
             for (id, name) in [
@@ -1364,6 +1554,9 @@ impl Studio {
             }
         });
         ui.add_enabled_ui(self.job.is_none(), |ui| self.tools_row(ui));
+        if self.page != 2 && self.stale_import() {
+            self.require_review();
+        }
         if matches!(self.page, 0 | 1 | 4 | 5 | 6) {
             self.edit_import();
         }
@@ -1377,9 +1570,11 @@ impl Studio {
                 .auto_shrink([false, false])
                 .show(ui, |ui| match self.page {
                     0 => {
-                        ui.collapsing("Geometry family, lens and GPU", |ui| {
-                            crate::visual::panel(ui, &mut self.scene, &mut self.prefs.locks)
-                        });
+                        CollapsingHeader::new("Geometry family, lens and GPU")
+                            .open(find_group(ui, "Lens"))
+                            .show(ui, |ui| {
+                                crate::visual::panel(ui, &mut self.scene, &mut self.prefs.locks)
+                            });
                         self.shape(ui)
                     }
                     5 => self.timeline(ui),
@@ -1392,16 +1587,30 @@ impl Studio {
                                 "Correct the frame rate in Output before queueing.",
                             );
                         }
-                        ui.add_enabled_ui(self.rate_error.is_none() || self.batch.active(), |ui| {
-                            let source = self.render_scene();
-                            self.batch.panel(ui, &source, f)
-                        });
+                        if self.desk.has_draft() {
+                            ui.colored_label(
+                                AMBER,
+                                "Apply or cancel the key in Animate before queueing.",
+                            );
+                        }
+                        ui.add_enabled_ui(
+                            (self.rate_error.is_none() && !self.desk.has_draft())
+                                || self.batch.active(),
+                            |ui| {
+                                let source = self.render_scene();
+                                self.batch.panel(ui, &source, f)
+                            },
+                        );
                     }
                     8 => self.find_settings(ui),
                     9 => self.shortcuts(ui),
                     1 => self.light(ui),
                     2 => {
-                        self.live_ui.panel(ui, &mut self.scene);
+                        if self.pending.is_none() {
+                            self.live_ui.panel(ui, &mut self.scene);
+                        } else {
+                            ui.small("Live updates pause while reviewing an import.");
+                        }
                         self.flow(ui)
                     }
                     4 => self.motion(ui),
@@ -1436,10 +1645,20 @@ impl Studio {
     // exactly four adjacent texels, even at fractional desktop DPI scales.
     // Resolve the source before applying viewport-only scaling.
     fn render_scene(&self) -> Scene {
-        let mut scene = self.scene.clone();
-        if let Some(w) = self.preview_import() {
-            Self::map_import(&mut scene, w.clone(), self.refresh);
+        let Some(w) = self.preview_import() else {
+            return self.scene.clone();
+        };
+        let mut cache = self.resolved.borrow_mut();
+        if let Some((base, rendered)) = cache.as_ref()
+            && Arc::ptr_eq(&base.workflow.profile, &self.scene.workflow.profile)
+            && Arc::ptr_eq(&rendered.workflow.profile, &w.profile)
+            && base == &self.scene
+        {
+            return rendered.clone();
         }
+        let mut scene = self.scene.clone();
+        Self::map_import(&mut scene, w.clone(), self.refresh);
+        *cache = Some((self.scene.clone(), scene.clone()));
         scene
     }
     fn preview_scene(&self) -> Scene {
@@ -1464,7 +1683,41 @@ impl Studio {
         scene.height = (target.y.round() as u32).max(1);
         scene
     }
+    fn poll_visible(&mut self, target: &Scene, frame: u32) -> Option<FrameResult> {
+        let (reply, elapsed) = self.preview_worker.poll()?;
+        let (issued, index) = self.cache.as_ref()?;
+        // A playing preview may trail the transport. A paused seek or a
+        // source change must never present the previous request as current.
+        if !Arc::ptr_eq(&issued.workflow.profile, &target.workflow.profile)
+            || (issued != target && !self.drag_preview)
+            || (!self.playing && *index != frame)
+        {
+            self.cache = None;
+            return None;
+        }
+        if reply.is_ok() {
+            self.presented = Some(issued.clone());
+            if self.desk.adaptive
+                && self.take.is_none()
+                && self.playing
+                && !self.cinema
+                && !self.batch.active()
+            {
+                self.desk.observe_preview(elapsed);
+            }
+        }
+        Some(reply)
+    }
     fn preview(&mut self, ui: &mut Ui) {
+        let source = self.render_scene();
+        if self
+            .presented
+            .as_ref()
+            .is_some_and(|old| !Arc::ptr_eq(&old.workflow.profile, &source.workflow.profile))
+        {
+            self.texture = None;
+            self.presented = None;
+        }
         if self.desk.suspend && !ui.ctx().input(|i| i.focused) && self.take.is_none() {
             self.draw_texture(ui);
             return;
@@ -1477,7 +1730,6 @@ impl Studio {
             return;
         }
 
-        let source = self.render_scene();
         if source.validate().is_err() {
             if self.cinema {
                 self.toggle(ui.ctx());
@@ -1490,52 +1742,28 @@ impl Studio {
         self.preview_pixels = ui.max_rect().size() * ui.ctx().pixels_per_point();
         let s = self.resize_preview(source);
         let frame = self.frame();
-        let result = self.preview_worker.poll();
-        if result.is_some()
-            && let Some(issued) = self.desk.issued.take()
-            && self.desk.adaptive
-            && self.take.is_none()
-            && self.playing
-            && !self.cinema
-        {
-            let ms = issued.elapsed().as_millis();
-            if ms > 70 {
-                self.desk.limit = self.desk.limit.saturating_sub(160).max(480);
-            } else if ms < 20 {
-                self.desk.limit = (self.desk.limit + 160).min(1280);
-            }
-        }
-        if matches!(result, Some(Ok(_))) {
-            self.presented = self.cache.as_ref().map(|(s, _)| s.clone());
-        }
+        self.drag_preview = ui.ctx().dragged_id().is_some();
+        let result = self.poll_visible(&s, frame);
         if !self.preview_worker.busy
-            && self
-                .cache
-                .as_ref()
-                .is_none_or(|(old, i)| old != &s || frame != *i)
+            && self.cache.as_ref().is_none_or(|(old, i)| {
+                !Arc::ptr_eq(&old.workflow.profile, &s.workflow.profile) || old != &s || frame != *i
+            })
         {
             if self
                 .preview_worker
                 .tx
-                .send((s.clone(), frame, ui.ctx().clone()))
+                .send((s.clone(), frame, ui.ctx().clone(), None))
                 .is_ok()
             {
-                self.desk.issued = Some(Instant::now());
                 self.preview_worker.busy = true;
-                self.cache = Some((s, frame));
+                self.cache = Some((s.clone(), frame));
             } else {
                 self.preview_error = Some("GPU preview unavailable".into());
                 self.playing = false;
             }
         }
         #[cfg(test)]
-        let result = result.or_else(|| {
-            let next = self.preview_worker.poll();
-            if matches!(next, Some(Ok(_))) {
-                self.presented = self.cache.as_ref().map(|(s, _)| s.clone());
-            }
-            next
-        });
+        let result = result.or_else(|| self.poll_visible(&s, frame));
         if let Some(reply) = result {
             match reply {
                 Ok(image) => {
@@ -1613,11 +1841,19 @@ impl Studio {
         #[cfg(not(test))]
         let previous_locks = self.prefs.locks.clone();
         self.paint_content(ui);
+        if self.desk.expire_draft(self.scene.phase(self.frame())) {
+            self.note(Ok("Unset key cleared after moving the playhead.".into()));
+        }
         #[cfg(not(test))]
         if self.prefs.locks != previous_locks
             && let Err(error) = self.prefs.write()
         {
             self.note(Err(format!("Could not save randomisation locks: {error}")));
+        }
+        if !Arc::ptr_eq(&before.workflow.profile, &self.scene.workflow.profile) {
+            self.desk.source_changed();
+            self.selected_event = 0;
+            self.inspect = false;
         }
         if !take && self.take.is_none() {
             self.desk.log(
@@ -1645,6 +1881,7 @@ impl Studio {
             self.key_event(&ctx);
             if self.job.is_none()
                 && self.confirm.is_none()
+                && self.pending.is_none()
                 && self.live_ui.tick(&ctx, &mut self.scene)
             {
                 self.selected_event = 0;
@@ -1653,13 +1890,16 @@ impl Studio {
         if free
             && self.job.is_none()
             && self.take.is_none()
+            && self.pending.is_none()
             && let Some(frame) = self.live_ui.follow_frame(&self.scene)
         {
             self.selected_event = self.scene.workflow.profile.trace.len().saturating_sub(1);
             self.time = frame as f64 / self.scene.rate();
             self.last = None;
         }
-        self.autosave(&ctx);
+        if self.pending.is_none() {
+            self.autosave(&ctx);
+        }
         if free && self.take.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.discard_take();
         }
@@ -1694,7 +1934,7 @@ impl Studio {
             .replace(now)
             .map_or(0., |prev| (now - prev).as_secs_f64());
         let suspended = self.desk.suspend && !ctx.input(|i| i.focused) && self.take.is_none();
-        if !suspended {
+        if !suspended && free && !self.picker.open {
             self.advance_clock(dt);
         } else {
             self.last = None;
@@ -1738,7 +1978,7 @@ impl Studio {
                 };
                 Ok(ResultKind::Preview(w))
             });
-            self.refresh = true;
+            self.loading_refresh = true;
         }
         if !self.cinema {
             if !self.desk.focus {
@@ -1750,11 +1990,34 @@ impl Studio {
                             .inner_margin(Margin::symmetric(18, 12)),
                     )
                     .show(ui, |ui| self.top(ui));
-                Panel::right("settings")
-                    .exact_size(382.)
-                    .resizable(false)
-                    .frame(Frame::new().fill(PANEL).inner_margin(16))
-                    .show(ui, |ui| self.side(ui));
+                let max_width = (ui.available_width() - 510.).clamp(382., 640.);
+                let initial = if self.prefs.sidebar_width > 0. {
+                    self.prefs.sidebar_width
+                } else {
+                    (ui.available_width() * 0.33).clamp(382., 460.)
+                };
+                let response = Panel::right("settings")
+                    .size_range(362.0..=max_width)
+                    .default_size(initial.clamp(362., max_width))
+                    .resizable(true)
+                    .frame(Frame::new().fill(PANEL).inner_margin(12))
+                    .show(ui, |ui| self.side(ui))
+                    .response;
+                if ui.ctx().input(|i| {
+                    i.pointer.any_released()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|pos| (pos.x - response.rect.left()).abs() < 8.)
+                }) {
+                    let width = response.rect.width();
+                    if (self.prefs.sidebar_width - width).abs() > 1. {
+                        self.prefs.sidebar_width = width;
+                        #[cfg(not(test))]
+                        if let Err(e) = self.prefs.write() {
+                            self.note(Err(e));
+                        }
+                    }
+                }
                 if let Some(target) = self.prefs.locks.pending.take() {
                     match desk::fresh_seed(self.scene.seed) {
                         Ok(seed) => {
@@ -1791,7 +2054,9 @@ impl Studio {
                     let status = if self.dirty() { "  ·  Unsaved" } else { "" };
                     ui.add(
                         Label::new(
-                            RichText::new(if let Some(w) = self.preview_import() {
+                            RichText::new(if self.stale_import() {
+                                "   Previous preview    /    Source changed · Reimport or discard in Activity".to_owned()
+                            } else if let Some(w) = self.preview_import() {
                                 format!(
                                     "   Import preview    /    {}    ·    Open an editing tab to keep this import",
                                     w.title()
@@ -1849,6 +2114,68 @@ impl eframe::App for Studio {
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
+    #[test]
+    fn delayed_preview_never_replaces_a_new_source_or_seek() {
+        let mut a = Studio::new().unwrap();
+        let (reply, rx) = mpsc::channel();
+        a.preview_worker.rx = rx;
+        a.preview_worker.synchronous = false;
+        let scene = a.scene.clone();
+        let push = |a: &mut Studio, frame| {
+            a.cache = Some((scene.clone(), frame));
+            a.preview_worker.busy = true;
+            assert!(a.poll_visible(&scene, frame).is_none());
+            reply
+                .send((
+                    Ok(ColorImage::filled([1, 1], Color32::WHITE)),
+                    Duration::from_millis(10),
+                ))
+                .unwrap();
+        };
+        push(&mut a, 0);
+        let mut identical = scene.clone();
+        Arc::make_mut(&mut identical.workflow.profile);
+        assert_eq!(scene, identical);
+        assert!(a.poll_visible(&identical, 0).is_none());
+        assert!(a.cache.is_none());
+        push(&mut a, 0);
+        let mut b = scene.clone();
+        b.workflow = activity::from_text("changed").unwrap();
+        assert!(a.poll_visible(&b, 0).is_none());
+        assert!(a.presented.is_none());
+        push(&mut a, 0);
+        assert!(a.poll_visible(&scene, 1).is_none());
+        push(&mut a, 1);
+        assert!(a.poll_visible(&scene, 1).unwrap().is_ok());
+        assert_eq!(a.presented, Some(scene));
+    }
+    #[test]
+    fn pending_undo_and_modal_clock() {
+        let _guard = crate::gpu::test_adapter();
+        let mut a = Studio::new().unwrap();
+        a.page = 2;
+        let original = a.scene.clone();
+        a.scene.workflow = activity::from_text("A").unwrap();
+        a.desk.log(original, &a.scene, false);
+        let committed = a.scene.clone();
+        a.pending = Some(activity::from_text("B").unwrap());
+        a.stamp = Some(a.stamp());
+        assert!(a.dirty());
+        a.history(false);
+        assert!(a.pending.is_none());
+        assert_eq!(a.scene, committed);
+        a.playing = true;
+        a.picker.open = true;
+        let mut h = Harness::builder()
+            .with_size(vec2(1320., 810.))
+            .with_context_setup(theme)
+            .build_ui_state(|ui, a: &mut Studio| a.paint(ui), a);
+        h.run();
+        let time = h.state().time;
+        h.state_mut().last = Some(Instant::now() - Duration::from_secs(5));
+        h.step();
+        assert_eq!(h.state().time, time);
+    }
     #[test]
     fn physical_preview_size_and_budget() {
         let mut a = Studio::new().unwrap();
@@ -2002,7 +2329,8 @@ mod tests {
         assert!(a.stamp.as_ref() != Some(&a.stamp()));
         a.import(&ctx, |_, _| Err("Failed comparison".into()));
         poll(&mut a);
-        assert!(a.pending.is_none());
+        assert!(a.pending.is_some());
+        assert!(a.stale_import());
         assert!(a.error);
     }
     #[test]
@@ -2090,7 +2418,11 @@ mod tests {
             assert_eq!(app.preview_scene().workflow, snapshot.workflow);
         }
         app.url.push('2');
-        assert_eq!(app.render_scene(), original);
+        assert!(app.stale_import());
+        assert_eq!(app.render_scene(), snapshot);
+        app.edit_import();
+        assert_eq!(app.page, 2);
+        assert_eq!(app.scene, original);
         app.url.pop();
         app.pending = None;
         assert_eq!(app.render_scene(), original);

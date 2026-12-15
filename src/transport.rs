@@ -183,7 +183,8 @@ impl Studio {
             ui.painter().galley(rect.min, end, MUTED);
         });
         ui.horizontal(|ui| {
-            let wing = (ui.available_width() - (4. * 36. + 40. + 6. * 6.)) / 2.;
+            let wing = ((ui.available_width() - (4. * 36. + 40. + 6. * 6.)) / 2.)
+                .min((ui.available_width() - 420.).max(94.));
             ui.allocate_ui_with_layout(
                 vec2(wing, 40.),
                 Layout::left_to_right(Align::Center),
@@ -227,8 +228,8 @@ impl Studio {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.checkbox(&mut self.looping, "Loop");
                 ComboBox::from_id_salt("preview_rate")
-                    .width(66.)
-                    .selected_text(format!("{}×", self.preview_rate))
+                    .width(109.)
+                    .selected_text(format!("Preview {}×", self.preview_rate))
                     .show_ui(ui, |ui| {
                         ui.label("Preview speed");
                         for speed in [0.25, 0.5, 1., 1.5, 2.] {

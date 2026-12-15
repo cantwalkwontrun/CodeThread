@@ -61,15 +61,17 @@ fn view_sliders(ui: &mut Ui, view: &mut [f32; 3]) {
 }
 pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
     ui.horizontal(|ui| {
-        let label = ui.label("Loop speed");
-        ui.spacing_mut().slider_width = 124.;
-        ui.add(
-            Slider::new(&mut s.speed, 0.125..=32.)
-                .logarithmic(true)
-                .suffix("×")
-                .max_decimals(3),
-        )
-        .labelled_by(label.id);
+        let label = ui.label(crate::studio::controls_index::SPEED);
+        ui.spacing_mut().slider_width = (ui.available_width() - 155.).clamp(85., 230.);
+        let speed = ui
+            .add(
+                Slider::new(&mut s.speed, 0.125..=32.)
+                    .logarithmic(true)
+                    .suffix("×")
+                    .max_decimals(3),
+            )
+            .labelled_by(label.id);
+        reveal(&speed, crate::studio::controls_index::SPEED);
         if ui
             .button("1×")
             .on_hover_text("Restore normal speed")
@@ -79,7 +81,10 @@ pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
         }
     });
     ui.horizontal(|ui| {
-        ui.checkbox(&mut s.reverse, "Reverse");
+        reveal(
+            &ui.checkbox(&mut s.reverse, crate::studio::controls_index::REVERSE),
+            crate::studio::controls_index::REVERSE,
+        );
         ui.label(format!(
             "{:.3} s  ·  {} frames per loop",
             s.period(),
@@ -426,7 +431,10 @@ impl Studio {
         if !c.replay {
             view_sliders(ui, &mut c.view);
         }
-        ui.checkbox(&mut c.automate, "Automate camera");
+        reveal(
+            &ui.checkbox(&mut c.automate, crate::studio::controls_index::CAMERA_AUTO),
+            crate::studio::controls_index::CAMERA_AUTO,
+        );
         if c.automate {
             ui.small("The sweep adds to the selected view.");
             value_reset(
@@ -558,7 +566,14 @@ impl Studio {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.motion_tab, 0, "Geometry");
-            ui.selectable_value(&mut self.motion_tab, 1, "Camera view");
+            reveal(
+                &ui.selectable_value(
+                    &mut self.motion_tab,
+                    1,
+                    crate::studio::controls_index::CAMERA,
+                ),
+                crate::studio::controls_index::CAMERA,
+            );
         });
         if self.motion_tab == 1 {
             self.camera_panel(ui);
@@ -647,7 +662,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Drift,
-            "Drift",
+            crate::studio::controls_index::DRIFT,
             &mut s.motion,
             0.0..=8.,
             ORIGINAL.motion,
@@ -655,7 +670,7 @@ impl Studio {
         self.prefs.locks.slider(
             ui,
             Field::Spin,
-            "Bundle spin",
+            crate::studio::controls_index::SPIN,
             &mut s.spin,
             -128..=128,
             ORIGINAL.spin,

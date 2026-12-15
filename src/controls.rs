@@ -254,7 +254,10 @@ impl Studio {
             }
             let fresh = self.stamp.as_ref() == Some(&self.stamp());
             if !fresh {
-                ui.colored_label(AMBER, "Source or settings changed. Reload before applying.");
+                ui.colored_label(
+                    AMBER,
+                    "Source changed. Import again or discard this preview.",
+                );
             }
             let (accept, discard) = ui
                 .horizontal_wrapped(|ui| {
@@ -273,6 +276,7 @@ impl Studio {
                 Self::details(ui, w, &mut self.filter);
             }
             if rerun {
+                let refresh = self.refresh;
                 if self.source_tab == 1 {
                     self.import_git(ui.ctx());
                 } else if let Some(path) =
@@ -284,14 +288,14 @@ impl Studio {
                 {
                     self.scan_local(ui.ctx(), path);
                 }
+                self.loading_refresh = refresh;
                 return;
             }
             if accept && let Some(w) = self.pending.take() {
                 self.apply_workflow(w);
             }
             if discard {
-                self.pending = None;
-                self.note(Ok("Preview discarded".into()));
+                self.discard_import();
             }
         }
     }
@@ -352,15 +356,15 @@ impl Studio {
     }
     pub(super) fn inspector(&mut self, ctx: &Context) {
         let mut open = true;
-        Window::new("Event inspector").open(&mut open).default_pos(pos2(18.,76.)).default_height(350.).default_width(397.).vscroll(true).max_height(500.).show(ctx,|ui|{
+        Window::new("Event inspector").open(&mut open).default_pos(pos2((ctx.content_rect().right()-434.).max(8.),84.)).default_height(350.).default_width(397.).vscroll(true).max_height(500.).show(ctx,|ui|{
         if ui.button(if self.playing{"Freeze"}else{"Resume"}).clicked(){self.toggle_playback();}
-        let s=&self.scene;
+        let s=&self.render_scene();
         let p=&s.workflow.profile;
 
         let period=s.period();
         let (pulses,names)=if s.mode==Mode::Evolution{(&p.commits,&p.local.commits)}else{(&p.trace,&p.local.trace)};
         ui.horizontal(|ui|{
-            ui.label(format!("{}   ·   {:.3} s",s.mode.label(),self.time));
+            ui.label(format!("{}   ·   Loop position {:.3} s",s.mode.label(),self.time));
             ui.label(match s.mode{Mode::Obsidian=>"Simulated", Mode::Architectural=>"Inferred",Mode::Execution=>"Recorded sample",Mode::Evolution=>"Git history"});
         });
         if matches!(s.mode,Mode::Execution|Mode::Evolution)&& !pulses.is_empty(){
@@ -376,8 +380,13 @@ impl Studio {
             });
             let x=&pulses[self.selected_event];
             if seek{self.time=crate::mapping::locate(x,s) as f64/s.rate();self.last=None;self.playing=false;}
-            if let Some(name)=names.get(self.selected_event){ui.label(name);}
-            ui.label(format!("Lane {} · source start {:.3} s · source duration {:.3} s",x.lane+1,x.start as f64*period,x.duration as f64*period));
+            if let Some(name)=names.get(self.selected_event){
+                if s.mode==Mode::Execution && let Some((label,meta))=name.rsplit_once("   ·   PID:TID ") {
+                    ui.label(label);
+                    ui.collapsing("Recorded timing and identifiers",|ui|{ui.label(format!("PID:TID {meta}"));});
+                } else {ui.label(name);}
+            }
+            ui.label(format!("Lane {} · Mapped start {:.3} s · mapped duration {:.3} s",x.lane+1,x.start as f64*period,x.duration as f64*period));
             ui.small(format!("Visual duration {:.3} s. Short pulses span at least two frames. Up to 40 active pulses are shown, prioritising distinct threads.",crate::mapping::visual_duration(x,s) as f64*period));
         }
         ui.separator();
@@ -385,16 +394,17 @@ impl Studio {
         if matches!(s.mode,Mode::Execution|Mode::Evolution) && events.len()>=40 && !events.iter().any(|e|e.source==self.selected_event){
             ui.colored_label(AMBER,"The selected event is outside the 40 displayed pulses at this frame.");
         }
-        ui.label(format!("{} active pulses · frame {}",events.len(),s.frame_at(self.time)));
+        ui.label(format!("{} active {} · frame {}",events.len(),if events.len()==1 {"pulse"}else{"pulses"},s.frame_at(self.time)));
         for e in &events{
             let desc=match s.mode{
                 Mode::Obsidian=>format!("{} · {}",s.workflow.stage(e.source%12),e.status),
                 Mode::Architectural=>format!("{} → {} · {}",p.local.paths.get(e.source).cloned().unwrap_or_else(||format!("Module {}",e.source+1)),p.local.paths.get(e.target).cloned().unwrap_or_else(||format!("Module {}",e.target+1)),e.status),
                 _=>names.get(e.source).cloned().unwrap_or_else(||format!("Event {} · module {}",e.source+1,e.target+1)),
             };
+            let desc=desc.rsplit_once("   ·   PID:TID ").map_or(desc.as_str(),|(label,_)|label);
             if ui.selectable_label(false,desc).clicked(){self.playing=false;self.selected_event=e.source;}
             let lane=if (s.mode==Mode::Obsidian&&(7.0..=9.).contains(&e.position)) || (s.mode==Mode::Architectural && !p.source_lanes.is_empty()){s.workflow.stream(e.lane).to_owned()}else{format!("Lane {}",e.lane+1)};
-            ui.small(format!("{lane} · {} · source {:.3} s · visible {:.3} s",if e.reverse!=s.reverse{"return"}else{"forward"},e.start as f64*period,e.duration as f64*period));
+            ui.small(format!("{lane} · {} · mapped start {:.3} s · visible {:.3} s",if e.reverse!=s.reverse{"return"}else{"forward"},e.start as f64*period,e.duration as f64*period));
         }
     });
         self.inspect = open;
@@ -425,13 +435,19 @@ impl Studio {
                 }
             }
         });
-        ui.horizontal(|ui| {
-            let l = ui.label("Width");
-            ui.add(DragValue::new(&mut s.width).range(64..=32768).speed(2.))
-                .labelled_by(l.id);
-            let l = ui.label("Height");
-            ui.add(DragValue::new(&mut s.height).range(64..=32768).speed(2.))
-                .labelled_by(l.id);
+        ui.horizontal_wrapped(|ui| {
+            let l = ui.label(crate::studio::controls_index::WIDTH);
+            reveal(
+                &ui.add(DragValue::new(&mut s.width).range(64..=32768).speed(2.))
+                    .labelled_by(l.id),
+                crate::studio::controls_index::WIDTH,
+            );
+            let l = ui.label(crate::studio::controls_index::HEIGHT);
+            reveal(
+                &ui.add(DragValue::new(&mut s.height).range(64..=32768).speed(2.))
+                    .labelled_by(l.id),
+                crate::studio::controls_index::HEIGHT,
+            );
             if ui.button("Swap").clicked() {
                 std::mem::swap(&mut s.width, &mut s.height);
             }
@@ -445,10 +461,16 @@ impl Studio {
         }
         title(ui, "LOOP TIMING");
         ui.horizontal(|ui| {
-            let l = ui.label("FPS");
+            let l = ui.label(crate::studio::controls_index::FPS);
+            ui.spacing_mut().item_spacing.x = 3.;
+            let edit = ui
+                .add(TextEdit::singleline(&mut self.rate).desired_width(116.))
+                .labelled_by(l.id)
+                .on_hover_text("Enter a rate or fraction such as 30000/1001");
+            reveal(&edit, crate::studio::controls_index::FPS);
             ComboBox::from_id_salt("rates")
-                .width(100.)
-                .selected_text(s.rate_name())
+                .width(38.)
+                .selected_text("")
                 .show_ui(ui, |ui| {
                     for r in [
                         "24",
@@ -483,9 +505,7 @@ impl Studio {
                 })
                 .response
                 .labelled_by(l.id);
-            let edit = ui
-                .add(TextEdit::singleline(&mut self.rate).desired_width(85.))
-                .on_hover_text("Custom frame rate");
+
             if edit.changed() {
                 self.rate_error = Some("Apply the new frame rate.".into());
             }
@@ -496,26 +516,36 @@ impl Studio {
         if let Some(e) = &self.rate_error {
             ui.colored_label(AMBER, e);
         }
-        ui.horizontal(|ui| {
-            let l = ui.label("Seconds");
-            ui.add(DragValue::new(&mut s.seconds).range(1..=3600))
-                .labelled_by(l.id);
-            let l = ui.label("Export loops");
-            ui.add(DragValue::new(&mut s.repeats).range(1..=100))
-                .labelled_by(l.id);
+        ui.horizontal_wrapped(|ui| {
+            let l = ui.label(crate::studio::controls_index::SECONDS);
+            reveal(
+                &ui.add(DragValue::new(&mut s.seconds).range(1..=3600))
+                    .labelled_by(l.id),
+                crate::studio::controls_index::SECONDS,
+            );
+            let l = ui.label(crate::studio::controls_index::LOOPS);
+            reveal(
+                &ui.add(DragValue::new(&mut s.repeats).range(1..=100))
+                    .labelled_by(l.id),
+                crate::studio::controls_index::LOOPS,
+            );
         });
         motion::speed(ui, s);
-        ui.label(
-            RichText::new(format!(
-                "{} frames · {:.3} s · {:.3} fps",
+        if s.repeats > 1 {
+            ui.label(format!(
+                "Total export  ·  {} frames  ·  {:.3} s",
                 s.total(),
-                s.period() * s.repeats as f64,
-                s.rate()
-            ))
-            .color(AMBER),
-        );
+                s.period() * s.repeats as f64
+            ));
+        }
         if s.background != crate::Background::Transparent {
-            value_reset(ui, "Quality (CRF)", &mut s.crf, 0..=51, ORIGINAL.crf);
+            value_reset(
+                ui,
+                crate::studio::controls_index::QUALITY,
+                &mut s.crf,
+                0..=51,
+                ORIGINAL.crf,
+            );
             ui.small("CodeThread.mp4 · H.264 · lower CRF gives higher quality");
         } else {
             ui.small("CodeThread.mov · ProRes 4444 preserves transparency.");

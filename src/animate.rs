@@ -238,7 +238,12 @@ fn write(s: &mut Scene, i: usize, v: f32) {
     }
 }
 pub fn evaluate(source: &Scene, phase: impl Into<f64>) -> Scene {
-    let phase = phase.into();
+    evaluate_with_events(source, phase.into()).0
+}
+pub(crate) fn evaluate_with_events(
+    source: &Scene,
+    phase: f64,
+) -> (Scene, Option<Vec<crate::activity::Event>>) {
     let mut s = source.clone();
     let a = &source.animation;
     let p = phase.rem_euclid(1.);
@@ -274,18 +279,15 @@ pub fn evaluate(source: &Scene, phase: impl Into<f64>) -> Scene {
         s.volume *= 1. + 0.12 * k * (t * 2.).sin();
         s.rotation[1] += 14. * k * (t + 1.).sin();
     }
-    if a.react > 0. {
-        let power = s
-            .traffic(phase)
-            .iter()
-            .map(|e| e.strength.max(0.))
-            .sum::<f32>();
+    let events = (a.react > 0.).then(|| s.traffic(phase));
+    if let Some(events) = &events {
+        let power = events.iter().map(|e| e.strength.max(0.)).sum::<f32>();
         let level = a.react * (power * 0.15).tanh();
         s.volume *= 1. + 0.16 * level;
         s.exposure *= 1. + 0.2 * level;
         s.rotation[0] += level * 12.;
     }
-    s
+    (s, events)
 }
 
 #[cfg(test)]

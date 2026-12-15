@@ -146,14 +146,15 @@ fn named(response: egui::Response, axis: &str, name: &str) {
 }
 
 pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
+    let original = Visual::default();
     let v = &mut s.visual;
     let family_label = ui
         .horizontal(|ui| {
-            locks.icon(ui, Field::Family, "Geometry family");
-            ui.label("Geometry family")
+            locks.icon(ui, Field::Family, crate::studio::controls_index::FAMILY);
+            ui.label(crate::studio::controls_index::FAMILY)
         })
         .inner;
-    egui::ComboBox::from_id_salt("family")
+    let family = egui::ComboBox::from_id_salt("family")
         .selected_text(v.family.name())
         .show_ui(ui, |ui| {
             for f in Family::ALL {
@@ -162,15 +163,24 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
         })
         .response
         .labelled_by(family_label.id);
+    crate::studio::reveal(&family, crate::studio::controls_index::FAMILY);
     if v.family == Family::Torus {
-        ui.horizontal(|ui| {
-            locks.icon(ui, Field::Winding(0), "Outer turns");
-            ui.add(egui::Slider::new(&mut v.winding[0], 1..=12).text("Outer turns"));
-        });
-        ui.horizontal(|ui| {
-            locks.icon(ui, Field::Winding(1), "Inner turns");
-            ui.add(egui::Slider::new(&mut v.winding[1], 1..=12).text("Inner turns"));
-        });
+        locks.slider(
+            ui,
+            Field::Winding(0),
+            "Outer turns",
+            &mut v.winding[0],
+            1..=12,
+            original.winding[0],
+        );
+        locks.slider(
+            ui,
+            Field::Winding(1),
+            "Inner turns",
+            &mut v.winding[1],
+            1..=12,
+            original.winding[1],
+        );
         let [a, b] = v.winding;
         if (2..=a.min(b)).any(|i| a % i == 0 && b % i == 0) {
             ui.small("Choose coprime turn counts to avoid retracing the knot.");
@@ -208,19 +218,29 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
     }
     ui.horizontal(|ui| {
         locks.icon(ui, Field::Fit, "Fit projected strands");
-        ui.checkbox(&mut v.auto_frame, "Fit projected strands inside frame")
+        let fit = ui
+            .checkbox(&mut v.auto_frame, crate::studio::controls_index::FIT)
             .on_hover_text("Reduces magnification only where necessary. Can vary during playback.");
+        crate::studio::reveal(&fit, crate::studio::controls_index::FIT);
     });
     ui.separator();
     ui.label("Lens and grade");
-    ui.horizontal(|ui| {
-        locks.icon(ui, Field::Taper, "Taper");
-        ui.add(egui::Slider::new(&mut v.taper, 0.0..=1.).text("Taper"));
-    });
-    ui.horizontal(|ui| {
-        locks.icon(ui, Field::Contrast, "Contrast");
-        ui.add(egui::Slider::new(&mut v.contrast, 0.25..=3.).text("Contrast"));
-    });
+    locks.slider(
+        ui,
+        Field::Taper,
+        crate::studio::controls_index::TAPER,
+        &mut v.taper,
+        0.0..=1.,
+        original.taper,
+    );
+    locks.slider(
+        ui,
+        Field::Contrast,
+        crate::studio::controls_index::CONTRAST,
+        &mut v.contrast,
+        0.25..=3.,
+        original.contrast,
+    );
     ui.horizontal(|ui| {
         locks.icon(ui, Field::Grade, "Grade");
         egui::ComboBox::from_label("Grade")
@@ -231,13 +251,43 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
                 }
             });
     });
-    ui.add(egui::Slider::new(&mut v.aperture, 0.0..=8.).text("Aperture"));
-    ui.add(egui::Slider::new(&mut v.focus, -1000.0..=1000.).text("Focus depth"));
-    ui.add(egui::Slider::new(&mut v.shutter, 0.0..=360.).text("Shutter °"));
+    crate::studio::value_reset(
+        ui,
+        crate::studio::controls_index::APERTURE,
+        &mut v.aperture,
+        0.0..=8.,
+        original.aperture,
+    );
+    crate::studio::value_reset(
+        ui,
+        crate::studio::controls_index::FOCUS,
+        &mut v.focus,
+        -1000.0..=1000.,
+        original.focus,
+    );
+    crate::studio::value_reset(
+        ui,
+        crate::studio::controls_index::SHUTTER,
+        &mut v.shutter,
+        0.0..=360.,
+        original.shutter,
+    );
     if v.shutter > 0. {
-        ui.add(egui::Slider::new(&mut v.temporal, 2..=16).text("Time samples"));
+        crate::studio::value_reset(
+            ui,
+            "Time samples",
+            &mut v.temporal,
+            2..=16,
+            original.temporal,
+        );
     }
-    ui.add(egui::Slider::new(&mut v.spatial, 1..=8).text("Supersampling"));
+    crate::studio::value_reset(
+        ui,
+        crate::studio::controls_index::AA,
+        &mut v.spatial,
+        1..=8,
+        original.spatial,
+    );
     if v.aperture > 0. && v.samples() < 4 {
         ui.small("Use at least four samples for a smoother depth of field.");
     }
@@ -245,12 +295,12 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
         "{} passes per frame. Higher counts slow previews and exports.",
         v.samples()
     ));
-    ui.collapsing("GPU and memory", |ui|{
+    egui::CollapsingHeader::new("GPU and memory").open(crate::studio::find_group(ui,"GPU")).show(ui, |ui|{
         egui::ComboBox::from_label("Graphics adapter").selected_text(if v.gpu.is_empty(){"Automatic"}else{&v.gpu}).show_ui(ui, |ui| {
             ui.selectable_value(&mut v.gpu,String::new(),"Automatic");
             for name in crate::gpu::adapters(){ui.selectable_value(&mut v.gpu,name.clone(),name);}
         });
-        ui.add(egui::Slider::new(&mut v.budget,192..=4096).text("MiB per renderer"));
+        crate::studio::value_reset(ui,crate::studio::controls_index::BUDGET,&mut v.budget,192..=4096,original.budget);
         ui.small(format!("Up to {} px per tile. The budget covers render buffers only. Preview and export use separate allocations.",v.tile_limit()));
     });
 }

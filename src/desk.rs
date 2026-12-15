@@ -10,13 +10,16 @@ pub(super) struct Desk {
     travel: bool,
     channel: usize,
     key: usize,
-    edit: Option<(usize, f64)>,
+    edit: Option<(usize, f64, f64)>,
     find: String,
     lookup: String,
     pub adaptive: bool,
     pub smooth_playback: bool,
     pub limit: u32,
-    pub issued: Option<Instant>,
+    mean_ms: Option<f64>,
+    fast: u8,
+    slow: u8,
+    cooldown: u8,
     pub suspend: bool,
     pub focus: bool,
     gallery: Vec<Card>,
@@ -270,6 +273,34 @@ impl Desk {
             ..Default::default()
         }
     }
+    pub(super) fn observe_preview(&mut self, elapsed: Duration) {
+        // Only worker time contributes. An isolated spike cannot change resolution.
+        let ms = elapsed.as_secs_f64() * 1000.;
+        let mean = self.mean_ms.map_or(ms, |v| v * 0.8 + ms * 0.2);
+        self.mean_ms = Some(mean);
+        self.cooldown = self.cooldown.saturating_sub(1);
+        self.slow = if mean > 70. && ms > 50. {
+            self.slow.saturating_add(1)
+        } else {
+            0
+        };
+        self.fast = if mean < 18. && ms < 25. && self.cooldown == 0 {
+            self.fast.saturating_add(1)
+        } else {
+            0
+        };
+        if self.slow >= 3 || self.fast >= 18 {
+            if self.slow >= 3 {
+                self.limit = self.limit.saturating_sub(160).max(480);
+                self.cooldown = 90;
+            } else {
+                self.limit = (self.limit + 160).min(1280);
+            }
+            self.mean_ms = None;
+            self.fast = 0;
+            self.slow = 0;
+        }
+    }
     pub fn clear(&mut self) {
         self.gallery.clear();
         self.compare = false;
@@ -283,6 +314,26 @@ impl Desk {
         self.merging = false;
         self.travel = true;
         self.edit = None;
+    }
+    pub(super) fn source_changed(&mut self) {
+        self.leave_gallery();
+        self.compare = false;
+        self.gallery.clear();
+        self.edit = None;
+        self.key = 0;
+    }
+    pub(super) fn has_draft(&self) -> bool {
+        self.edit.is_some()
+    }
+    pub(super) fn expire_draft(&mut self, phase: f64) -> bool {
+        if self
+            .edit
+            .is_some_and(|(ch, _, t)| ch != self.channel || (t - phase).abs() > 1e-9)
+        {
+            self.edit = None;
+            return true;
+        }
+        false
     }
     pub fn leave_gallery(&mut self) {
         self.worker = None;
@@ -332,6 +383,18 @@ impl Studio {
         self.inspect = false;
     }
     pub(super) fn history(&mut self, redo: bool) {
+        if self.pending.is_some() {
+            if !redo {
+                self.discard_import();
+            }
+            return;
+        }
+        if self.desk.has_draft() {
+            if !redo {
+                self.desk.edit = None;
+            }
+            return;
+        }
         let d = &mut self.desk;
         let next = if redo {
             d.future
@@ -350,7 +413,7 @@ impl Studio {
         }
     }
     pub(super) fn tools_row(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().button_padding.x = 5.;
             ui.spacing_mut().item_spacing.x = 3.;
             for (i, name) in [(5, "Animate"), (6, "Library"), (7, "Queue"), (8, "Find")] {
@@ -358,13 +421,21 @@ impl Studio {
             }
             ui.separator();
             if ui
-                .add_enabled(!self.desk.past.is_empty(), Button::new("Undo"))
+                .add_enabled(
+                    self.pending.is_some() || self.desk.has_draft() || !self.desk.past.is_empty(),
+                    Button::new("Undo"),
+                )
                 .clicked()
             {
                 self.history(false)
             }
             if ui
-                .add_enabled(!self.desk.future.is_empty(), Button::new("Redo"))
+                .add_enabled(
+                    self.pending.is_none()
+                        && !self.desk.has_draft()
+                        && !self.desk.future.is_empty(),
+                    Button::new("Redo"),
+                )
                 .clicked()
             {
                 self.history(true)
@@ -375,6 +446,9 @@ impl Studio {
     pub(super) fn timeline(&mut self, ui: &mut Ui) {
         title(ui, "Motion director");
         let phase = self.scene.phase(self.frame());
+        if self.desk.expire_draft(phase) {
+            self.note(Ok("Unset key cleared after moving the playhead.".into()));
+        }
         let s = &mut self.scene;
         ui.add(Slider::new(&mut s.animation.pilot, 0.0..=1.).text("Autopilot"));
         ui.add(Slider::new(&mut s.animation.react, 0.0..=1.).text("Follow pulses"));
@@ -439,9 +513,22 @@ impl Studio {
         let active = s.animation.tracks.iter().find(|t| t.channel == ch);
         let sample = active.map_or(base, |t| t.sample(phase));
         let mut v = d.edit.filter(|e| e.0 == ch).map_or(sample, |e| e.1);
-        if ui.add(Slider::new(&mut v, min..=max).text(&name)).changed() {
-            d.edit = Some((ch, v));
+        if value_reset(ui, &name, &mut v, min..=max, base) {
+            d.edit = Some((ch, v, phase));
             self.playing = false;
+        }
+        if d.has_draft() {
+            ui.colored_label(
+                AMBER,
+                format!(
+                    "Unset key at {:.2}% · Apply before moving or exporting.",
+                    phase * 100.
+                ),
+            );
+            if ui.button("Cancel key edit").clicked() {
+                d.edit = None;
+                return;
+            }
         }
         let limit = active.is_some_and(|tr| tr.keys.len() >= 4096)
             || s.animation
@@ -457,7 +544,11 @@ impl Studio {
         let add = ui
             .add_enabled(
                 !limit || update,
-                Button::new(format!("Set key at {:.2}% of source", phase * 100.)),
+                Button::new(if d.has_draft() {
+                    "Apply key".to_owned()
+                } else {
+                    format!("Set key at {:.2}% of source", phase * 100.)
+                }),
             )
             .clicked();
         if ch == 4 {
@@ -641,8 +732,17 @@ impl Studio {
                 .clicked()
             {
                 self.desk.gallery = vec![
-                    Card::new(self.desk.pinned.clone().unwrap(), "A".into()),
-                    Card::new(self.scene.clone(), "B".into()),
+                    Card::new(
+                        self.desk.pinned.clone().unwrap(),
+                        format!(
+                            "A · {}",
+                            self.desk.pinned.as_ref().unwrap().workflow.title()
+                        ),
+                    ),
+                    Card::new(
+                        self.scene.clone(),
+                        format!("B · {}", self.scene.workflow.title()),
+                    ),
                 ];
                 self.desk.cursor = 0;
                 self.desk.worker = None;
@@ -687,19 +787,29 @@ impl Studio {
                     );
                 } else if ui.small_button(format!("Preview {name}")).clicked() {
                     let path = p.clone();
+                    let worker = self.preview_worker.tx.clone();
+                    let ctx = ui.ctx().clone();
                     self.start(ui.ctx(), "Reading thumbnail", 0, move |_, stop| {
                         let scene = export::load(&path)?.preview(212);
                         if stop.load(Ordering::Relaxed) {
                             return Err("Cancelled".into());
                         }
-                        let raw = Renderer::new()?.draw_preview(&scene, 0)?;
-                        Ok(ResultKind::Thumb(
-                            path,
-                            ColorImage::from_rgba_unmultiplied(
-                                [scene.width as usize, scene.height as usize],
-                                &raw,
-                            ),
-                        ))
+                        let (tx, rx) = mpsc::channel();
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        worker
+                            .send((scene, 0, ctx, Some((tx, cancel.clone()))))
+                            .map_err(|_| "Preview unavailable")?;
+                        loop {
+                            if stop.load(Ordering::Relaxed) {
+                                cancel.store(true, Ordering::Relaxed);
+                                return Err("Cancelled".into());
+                            }
+                            match rx.recv_timeout(Duration::from_millis(80)) {
+                                Ok(image) => return Ok(ResultKind::Thumb(path, image?)),
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(_) => return Err("Preview worker stopped".into()),
+                            }
+                        }
                     });
                 }
 
@@ -757,6 +867,10 @@ impl Studio {
                 .collect();
         }
         if !d.gallery.is_empty() {
+            ui.small(format!(
+                "Toolbar exports the current scene · {}",
+                self.scene.workflow.title()
+            ));
             ui.checkbox(&mut d.compare, "Show animated previews");
         }
     }
@@ -767,7 +881,7 @@ impl Studio {
             return;
         }
         let w = d.worker.get_or_insert_with(PreviewWorker::new);
-        if let Some(result) = w.poll() {
+        if let Some((result, _)) = w.poll() {
             match result {
                 Ok(image) => {
                     let card = &mut d.gallery[d.cursor];
@@ -803,7 +917,7 @@ impl Studio {
             small.visual.temporal = 2;
             small.visual.spatial = 1;
             let f = small.frame_at(d.stamp.unwrap_or(self.time));
-            w.busy = w.tx.send((small, f, ui.ctx().clone())).is_ok();
+            w.busy = w.tx.send((small, f, ui.ctx().clone(), None)).is_ok();
         }
         let cols = if n == 2 {
             2
@@ -881,34 +995,53 @@ impl Studio {
             self.page = 9;
         }
         let label = ui.label("Search settings");
-        ui.add(
-            TextEdit::singleline(&mut self.desk.lookup).hint_text("Try camera, trace or colour"),
-        )
-        .labelled_by(label.id);
-        for (page, label) in [
-            (0, "Shape · geometry, filaments, square, points, twist"),
-            (
-                0,
-                "Shape · family, torus, GPU, HDR look, focus, contrast, shutter, antialiasing",
-            ),
-            (4, "Motion · camera, recording, speed, reverse, spin"),
-            (5, "Animate · curves, keyframes, ramp, autopilot"),
-            (1, "Light · colour, palette, exposure, background"),
-            (2, "Activity · Git, trace, live, IDE, workflow"),
-            (3, "Output · dimensions, fps, duration, check loop"),
-            (7, "Queue · batch, encoder, HDR, recovery, estimates"),
-            (
-                6,
-                "Library · favourites, variations, compare A/B, presets, autosaves",
-            ),
-        ] {
-            if label
-                .to_lowercase()
-                .contains(&self.desk.lookup.to_lowercase())
-                && ui.button(label).clicked()
-            {
-                self.page = page;
+        let search = ui
+            .add(TextEdit::singleline(&mut self.desk.lookup).hint_text("Try bloom, seed or camera"))
+            .labelled_by(label.id);
+        let enter = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let query = self.desk.lookup.trim().to_lowercase();
+        let mut count = 0;
+        let sections = [
+            ("Keyframes and curves", 5, "Animate"),
+            ("Batch and HDR", 7, "Queue"),
+            ("Favourites and variations", 6, "Library"),
+            ("Palette and background", 1, "Light"),
+        ];
+        for (name, page, group) in controls_index::ALL
+            .iter()
+            .copied()
+            .chain(
+                controls_index::SOURCES
+                    .into_iter()
+                    .map(|n| (n, 2, "Activity")),
+            )
+            .chain(sections)
+        {
+            let label = format!("{group} · {name}");
+            if !label.to_lowercase().contains(&query) {
+                continue;
             }
+            if ui.button(label).clicked() || (enter && count == 0) {
+                self.page = page;
+                if page == 4 {
+                    self.motion_tab = usize::from(name.contains("camera") || name == "Camera view");
+                }
+                if page == 2 {
+                    self.source_tab = controls_index::SOURCES
+                        .iter()
+                        .position(|n| *n == name)
+                        .unwrap_or_default();
+                }
+                if !sections.iter().any(|entry| entry.0 == name) {
+                    ui.data_mut(|d| d.insert_temp(Id::unique("settings-target"), name));
+                }
+                ui.ctx().request_repaint();
+                break;
+            }
+            count += 1;
+        }
+        if count == 0 && self.page == 8 {
+            ui.small("No matching controls.");
         }
         ui.separator();
         if ui.button("Focus mode   ·   Esc to exit").clicked() {
@@ -1003,6 +1136,61 @@ fn snapshot(dir: PathBuf, s: &Scene) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn find_routes_controls_and_reveals_lens_settings() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut app = Studio::new().unwrap();
+        app.page = 8;
+        let mut h = Harness::builder()
+            .with_size(vec2(420., 570.))
+            .with_context_setup(theme)
+            .build_ui_state(|ui, a: &mut Studio| a.side(ui), app);
+        for (query, label, page) in [
+            ("camera", "Motion · Camera view", 4),
+            ("seed", "Shape · Seed", 0),
+            ("bloom", "Light · Bloom", 1),
+            ("sections", "Shape · Sections", 0),
+            ("aperture", "Lens · Aperture", 0),
+        ] {
+            h.state_mut().page = 8;
+            h.state_mut().desk.lookup = query.to_owned();
+            h.run();
+            h.get_by_label(label).click();
+            h.run();
+            assert_eq!(h.state().page, page);
+            if page == 4 {
+                assert_eq!(h.state().motion_tab, 1);
+            }
+        }
+        assert!(h.query_all_by_label("Aperture").next().is_some());
+    }
+    #[test]
+    fn draft_and_gallery_invalidation_and_preview_hysteresis() {
+        let mut d = Desk::new();
+        d.edit = Some((d.channel, 0.2, 0.5));
+        assert!(!d.expire_draft(0.5));
+        assert!(d.expire_draft(0.6));
+        d.pinned = Some(Scene::default());
+        d.gallery
+            .push(Card::new(Scene::default(), "old".to_owned()));
+        d.compare = true;
+        d.source_changed();
+        assert!(d.pinned.is_some() && d.gallery.is_empty() && !d.compare);
+        d.observe_preview(Duration::from_millis(95));
+        assert_eq!(d.limit, 1280);
+        for _ in 0..2 {
+            d.observe_preview(Duration::from_millis(95));
+        }
+        assert_eq!(d.limit, 1120);
+        for _ in 0..60 {
+            d.observe_preview(Duration::from_millis(10));
+        }
+        assert_eq!(d.limit, 1120);
+        for _ in 0..60 {
+            d.observe_preview(Duration::from_millis(10));
+        }
+        assert_eq!(d.limit, 1280);
+    }
     #[test]
     fn thread_randomisation_is_bounded_and_repeatable() {
         let mut base = original();

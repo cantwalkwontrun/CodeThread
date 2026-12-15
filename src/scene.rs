@@ -419,9 +419,14 @@ fn spine(s: &Scene, axes: &[bool; 12], u: f32) -> [f32; 4] {
         base + s.square * (k(0)[d] + delta * right - base)
     })
 }
-pub fn samples(s: &Scene, phase: f32, bundle_spin: f32, axes: &[bool; 12]) -> Vec<Sample> {
+pub fn samples(
+    s: &Scene,
+    phase: f32,
+    bundle_spin: f32,
+    axes: &[bool; 12],
+    events: &[crate::activity::Event],
+) -> Vec<Sample> {
     let spine = |u| spine(s, axes, u);
-    let events = s.traffic(phase);
     let time = phase * TAU;
     (0..s.steps())
         .map(|i| {
@@ -463,7 +468,7 @@ pub fn samples(s: &Scene, phase: f32, bundle_spin: f32, axes: &[bool; 12]) -> Ve
                 .powf(0.85);
             let mut forward = [0f32; 4];
             let mut back = [0f32; 4];
-            for e in &events {
+            for e in events {
                 let path_position = if s.mode == crate::mapping::Mode::Obsidian {
                     progress
                 } else {
