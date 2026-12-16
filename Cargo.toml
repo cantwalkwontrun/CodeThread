@@ -1,6 +1,6 @@
 [package]
 name = "codethread"
-version = "0.8.0"
+version = "0.8.5"
 license = "MIT"
 repository = "https://github.com/cantwalkwontrun/CodeThread"
 edition = "2024"

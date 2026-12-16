@@ -20,9 +20,37 @@ pub struct Effects {
     pub enabled: bool,
     pub mix: f32,
     pub grain_hold: u32,
-    pub levels: [f32; 7],
+    #[serde(deserialize_with = "read_levels", serialize_with = "write_levels")]
+    pub levels: [f32; 15],
+    pub weights: [f32; LOOKS.len()],
+    pub overrides: u16,
 }
-pub const CONTROLS: [&str; 7] = [
+fn write_levels<S: serde::Serializer>(levels: &[f32; 15], s: S) -> Result<S::Ok, S::Error> {
+    if levels[7..].iter().all(|v| *v == 0.) {
+        levels[..7].serialize(s)
+    } else {
+        levels.serialize(s)
+    }
+}
+// Older scenes have only the original seven channels, in the same order.
+fn read_levels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f32; 15], D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Levels {
+        Original([f32; 7]),
+        Current([f32; 15]),
+    }
+    Ok(match Levels::deserialize(d)? {
+        Levels::Original(old) => recipe(old, [0.; 8]),
+        Levels::Current(current) => current,
+    })
+}
+const fn recipe(a: [f32; 7], b: [f32; 8]) -> [f32; 15] {
+    [
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]
+}
+pub const CONTROLS: [&str; 15] = [
     "Scanlines",
     "Phosphor mask",
     "RGB separation",
@@ -30,15 +58,79 @@ pub const CONTROLS: [&str; 7] = [
     "Halation",
     "Film grain",
     "Edge falloff",
+    "Dot matrix",
+    "Rolling scan",
+    "Tape jitter",
+    "Signal echo",
+    "Diffusion",
+    "Monochrome",
+    "Split tone",
+    "Posterise",
 ];
-pub const LOOKS: [(&str, [f32; 7]); 6] = [
-    ("CRT monitor", [0.63, 0.68, 0.32, 0., 0.12, 0.12, 0.53]),
-    ("Scan display", [0.87, 0., 0.08, 0., 0., 0.21, 0.3]),
-    ("Anamorphic", [0., 0., 0.21, 0.84, 0.38, 0.08, 0.36]),
-    ("Soft film", [0., 0., 0.05, 0., 0.65, 0.48, 0.4]),
-    ("Prism", [0., 0., 0.92, 0.35, 0.06, 0., 0.12]),
-    ("Clean", [0.; 7]),
+// Append only. Scene files store strengths in this order.
+#[rustfmt::skip]
+pub const LOOKS: [(&str, [f32; 15]); 12] = [
+    ("CRT monitor", recipe([0.63, 0.68, 0.32, 0., 0.12, 0.12, 0.53],[0.;8])),
+    ("Scan display", recipe([0.87, 0., 0.08, 0., 0., 0.21, 0.3],[0.;8])),
+    ("Anamorphic", recipe([0., 0., 0.21, 0.84, 0.38, 0.08, 0.36],[0.;8])),
+    ("Soft film", recipe([0., 0., 0.05, 0., 0.65, 0.48, 0.4],[0.;8])),
+    ("Prism", recipe([0., 0., 0.92, 0.35, 0.06, 0., 0.12],[0.;8])),
+    ("VHS", recipe([0.38,0.,0.6,0.,0.,0.35,0.25],[0.,0.34,0.88,0.42,0.,0.,0.,0.])),
+    ("Arcade", recipe([0.2,0.4,0.,0.,0.1,0.,0.3],[0.9,0.,0.,0.,0.,0.,0.,0.38])),
+    ("Radar", recipe([0.45,0.,0.,0.,0.,0.,0.5],[0.2,1.,0.,0.27,0.,0.,0.,0.])),
+    ("Silver print", recipe([0.,0.,0.,0.,0.,0.32,0.48],[0.,0.,0.,0.,0.12,1.,0.,0.])),
+    ("Dream glow", recipe([0.,0.,0.,0.23,0.56,0.,0.18],[0.,0.,0.,0.,0.95,0.,0.,0.])),
+    ("Cine colour", recipe([0.,0.,0.,0.,0.12,0.14,0.3],[0.,0.,0.,0.,0.,0.,0.95,0.])),
+    ("Screen print", recipe([0.,0.,0.18,0.,0.,0.,0.1],[0.42,0.,0.,0.,0.,0.,0.44,1.])),
 ];
+#[test]
+fn looks_stack_reversibly_and_keep_manual_edits() {
+    let mut f = Effects::default();
+    f.set_weight(2, 1.);
+    assert_eq!(f.levels, LOOKS[2].1);
+    f.set_weight(5, 0.65);
+    assert!(f.levels[2] > LOOKS[2].1[2] && f.levels[9] > 0.);
+    let saved = serde_json::to_string(&f).unwrap();
+    assert_eq!(serde_json::from_str::<Effects>(&saved).unwrap(), f);
+    f.set_weight(5, 0.);
+    assert_eq!(f.levels, LOOKS[2].1);
+    f.set_level(2, 0.);
+    for i in 0..LOOKS.len() {
+        f.set_weight(i, 1.);
+    }
+    assert_eq!(f.levels[2], 0.);
+    assert!(f.levels.iter().all(|v| (0.0..=1.).contains(v)));
+    f.overrides = 0;
+    f.rebuild();
+    assert!(f.levels[2] > 0.);
+    for i in 0..LOOKS.len() {
+        f.set_weight(i, 0.);
+    }
+    assert!(!f.active());
+}
+#[test]
+fn original_effects_load_and_extend() {
+    let mut manual = Effects::default();
+    manual.set_level(9, 0.7);
+    assert_eq!(manual.levels.iter().sum::<f32>(), 0.7);
+    assert_eq!(manual.stack(), [0.; LOOKS.len()]);
+    let mut scene = Scene::default();
+    scene.finish.fx.set_weight(5, 0.6);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("stack.json");
+    crate::export::save(&file, &scene).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(doc["version"], 3);
+    assert_eq!(crate::export::load(&file).unwrap().finish, scene.finish);
+    let mut f: Effects =
+        serde_json::from_str(r#"{"enabled":true,"levels":[0,0,0.21,0.84,0.38,0.08,0.36]}"#)
+            .unwrap();
+    assert_eq!(f.levels, LOOKS[2].1);
+    f.set_weight(6, 1.);
+    assert_eq!(f.weights[2], 1.);
+    assert!(f.levels[7] > 0.);
+    assert!(serde_json::from_str::<Effects>(r#"{"levels":[1,1]}"#).is_err());
+}
 impl Default for Effects {
     fn default() -> Self {
         Self {
@@ -46,10 +138,73 @@ impl Default for Effects {
             mix: 0.8,
             grain_hold: 1,
             levels: LOOKS[0].1,
+            weights: [0.; LOOKS.len()],
+            overrides: 0,
         }
     }
 }
 impl Effects {
+    // Recognise old single-look scenes without changing them just by opening the panel.
+    pub fn stack(&self) -> [f32; LOOKS.len()] {
+        let mut weights = self.weights;
+        if self.overrides == 0
+            && weights == [0.; LOOKS.len()]
+            && (self.enabled || self.levels != LOOKS[0].1)
+            && let Some(i) = LOOKS.iter().position(|(_, v)| *v == self.levels)
+        {
+            weights[i] = 1.;
+        }
+        weights
+    }
+    fn capture_stack(&mut self) {
+        self.weights = self.stack();
+        if self.weights == [0.; LOOKS.len()] && self.levels != LOOKS[0].1 {
+            for (i, v) in self.levels.iter().enumerate() {
+                if *v > 0. {
+                    self.overrides |= 1 << i;
+                }
+            }
+        }
+    }
+    pub fn dormant(&self) -> bool {
+        !self.enabled
+            && self.overrides == 0
+            && self.levels == LOOKS[0].1
+            && self.weights == [0.; LOOKS.len()]
+    }
+    pub fn set_level(&mut self, index: usize, level: f32) {
+        let dormant = self.dormant();
+        self.capture_stack();
+        if dormant {
+            self.levels.fill(0.);
+        }
+        self.enabled = true;
+        self.levels[index] = level;
+        self.overrides |= 1 << index;
+    }
+    pub fn set_weight(&mut self, index: usize, weight: f32) {
+        self.capture_stack();
+        self.weights[index] = weight;
+        self.rebuild();
+        if weight > 0. {
+            self.enabled = true;
+            if self.mix == 0. {
+                self.mix = 0.8;
+            }
+        }
+    }
+    // Screen-blend from scratch so removing a look restores the exact prior mix.
+    pub fn rebuild(&mut self) {
+        for (i, v) in self.levels.iter_mut().enumerate() {
+            if self.overrides & (1 << i) == 0 {
+                *v = self
+                    .weights
+                    .iter()
+                    .zip(&LOOKS)
+                    .fold(0., |sum, (w, (_, look))| sum + (1. - sum) * (w * look[i]));
+            }
+        }
+    }
     pub fn active(&self) -> bool {
         self.enabled && self.mix > 0. && self.levels.iter().any(|v| *v > 0.)
     }
@@ -120,8 +275,10 @@ impl Finish {
             .fx
             .levels
             .iter()
+            .chain(&self.fx.weights)
             .chain([&self.fx.mix, &l.plate])
             .all(|v| (0.0..=1.).contains(v))
+            || self.fx.overrides >> CONTROLS.len() != 0
             || !(1..=120).contains(&self.fx.grain_hold)
             || !(12.0..=44.).contains(&l.size)
             || !(0.5..=4.).contains(&l.weight)
@@ -782,7 +939,7 @@ fn projected_pin_and_effects() {
     for (_, look) in LOOKS {
         s.finish.fx.levels = look;
         let rendered = renderer.draw(&s, 0).unwrap();
-        assert_eq!(base == rendered, look == [0.; 7]);
+        assert_eq!(base == rendered, look == [0.; 15]);
     }
     s.finish.fx.enabled = false;
     let w = crate::activity::from_buffer(

@@ -102,7 +102,7 @@ impl Animation {
         (a + b) * 0.5
     }
 }
-pub const CHANNELS: usize = 152;
+pub const CHANNELS: usize = 145 + crate::finish::CONTROLS.len();
 pub fn param(s: &Scene, i: usize) -> (String, f64, f64, f64) {
     let (name, a, b, v) = match i {
         0 => ("Scale".into(), 0.3f64, 1.5f64, f64::from(s.scale)),
@@ -180,7 +180,7 @@ pub fn param(s: &Scene, i: usize) -> (String, f64, f64, f64) {
             s.workflow.weights[i - 116] as f64,
         ),
         144 => ("Effects · Mix".into(), 0., 1., s.finish.fx.mix as f64),
-        145..=151 => (
+        145..=159 => (
             format!("Effects · {}", crate::finish::CONTROLS[i - 145]),
             0.,
             1.,
@@ -250,7 +250,7 @@ fn write(s: &mut Scene, i: usize, v: f32) {
         136..=139 => s.visual.offset[i - 136] = v,
         140..=143 => s.visual.harmonic[i - 140] = v,
         144 => s.finish.fx.mix = v.clamp(0., 1.),
-        145..=151 => s.finish.fx.levels[i - 145] = v.clamp(0., 1.),
+        145..=159 => s.finish.fx.levels[i - 145] = v.clamp(0., 1.),
         _ => s.workflow.lanes[i - 128] = v,
     }
 }
@@ -340,9 +340,10 @@ mod tests {
         let mut s = Scene::default();
         s.animation.tracks = Arc::new((0..CHANNELS).map(|i| key(i, param(&s, i).3)).collect());
         s.validate().unwrap();
-        s.animation.tracks = Arc::new(vec![key(144, 0.4), key(151, 0.6)]);
+        s.animation.tracks = Arc::new(vec![key(144, 0.4), key(151, 0.6), key(159, 0.75)]);
         let mix = evaluate(&s, 0.).finish.fx;
         assert!(!mix.enabled);
+        assert_eq!(mix.levels[14], 0.75);
         assert_eq!((mix.mix, mix.levels[6]), (0.4, 0.6));
         s.animation.tracks = Arc::new(vec![key(132, -33.), key(137, 17.), key(143, 123.)]);
         let v = evaluate(&s, 0.).visual;

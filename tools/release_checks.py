@@ -81,7 +81,9 @@ def verified_notices(root, notices):
                 if text not in data:
                     data += f"\n\n{label} / {filename}\n\n{text}\n"
                 elif text in licence_sources and label != licence_sources[text]:
-                    data += f"\n{label} uses the same licence as {licence_sources[text]}.\n"
+                    line = f"{label} uses the same licence as {licence_sources[text]}."
+                    if line not in data:
+                        data += f"\n{line}\n"
                 licence_sources.setdefault(text, label)
     return data
 
@@ -135,6 +137,10 @@ def verify_vsix(archive, source, version):
     if len(names) != len({n.replace(chr(92), "/").casefold() for n in names}):
         raise ValueError("Duplicate VSIX entries")
     required = {"extension/package.json", "extension/extension.js", "extension.vsixmanifest"}
+    allowed = required | {"[Content_Types].xml", "extension/icon.png",
+                          "extension/LICENSE.txt", "extension/readme.md"}
+    if set(names) - allowed:
+        raise ValueError("Unexpected VSIX entries")
     if not required.issubset(names) or archive.testzip():
         raise ValueError("Missing or damaged VSIX entries")
     expected = json.loads((source / "package.json").read_text(encoding="utf8"))

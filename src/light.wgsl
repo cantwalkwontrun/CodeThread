@@ -4,7 +4,7 @@ struct Params {
     jitter:vec4f, // pixel offset, normalization, focus depth
     lens:vec4f, // aperture offset, family, auto framing
     winding:vec4f, frequency:vec4f, amplitude:vec4f, phase:vec4f, harmonic:vec4f,
-    monitor:vec4f, film:vec4f,
+    monitor:vec4f, film:vec4f, signal:vec4f, grade:vec4f, clock:vec4f,
 }
 @group(0) @binding(0) var<uniform> p:Params;
 @group(0) @binding(1) var smp:sampler;
@@ -42,11 +42,23 @@ fn composite(v:V)->vec4f{
     if p.film.w>0. {
         let amount=p.film.w;
         let step=vec2f(p.view.z)/vec2f(textureDimensions(raw));
-        let sep=step*vec2f(7.*p.monitor.z,0.);
-        if p.monitor.z>0. {
-            let red=textureSampleLevel(raw,smp,uv+sep,0.).r;
-            let blue=textureSampleLevel(raw,smp,uv-sep,0.).b;
-            light=max(vec3f(0.),light+amount*p.light.x*(vec3f(red,base.g,blue)-base));
+        let raster=pixel/max(p.view.z,0.75);
+        if p.signal.z>0. || p.monitor.z>0. {
+            var centre=uv;
+            if p.signal.z>0. {
+                let turn=p.clock.x*6.2831853;
+                let row=floor(raster.y/5.);
+                let drift=sin(row*0.087+turn*7.)*sin(row*0.52-turn*3.);
+                centre+=step*vec2f(6.*drift*p.signal.z,0.);
+            }
+            let sep=step*vec2f(7.*p.monitor.z,0.);
+            var displaced=base;
+            if p.signal.z>0. {displaced=textureSampleLevel(raw,smp,centre,0.).rgb;}
+            if p.monitor.z>0. {
+                displaced.r=textureSampleLevel(raw,smp,centre+sep,0.).r;
+                displaced.b=textureSampleLevel(raw,smp,centre-sep,0.).b;
+            }
+            light=max(vec3f(0.),light+amount*p.light.x*(min(displaced,vec3f(65504.))-base));
         }
         if p.monitor.w>0. {
             var streak=vec3f(0.);
@@ -57,13 +69,35 @@ fn composite(v:V)->vec4f{
             light+=streak*amount*p.light.x*p.monitor.w*vec3f(0.065,0.10,0.16);
         }
         light+=p.film.x*amount*vec3f(0.95,0.27,0.11)*dot(min(halo,vec3f(65504.)),vec3f(0.25,0.65,0.1))*p.light.x;
-        // Limit monitor frequency below Nyquist for compact previews.
-        let raster=pixel/max(p.view.z,0.75);
+        if p.signal.w>0. {
+            let ghost=textureSampleLevel(raw,smp,uv-step*vec2f(10.,1.),0.).rgb;
+            light+=amount*p.signal.w*p.light.x*vec3f(0.21,0.58,0.76)*ghost;
+        }
+        if p.grade.x>0. {
+            let d=step*1.6;
+            let e=d*vec2f(1.,-1.);
+            let spread=textureSampleLevel(raw,smp,uv+d,0.).rgb+textureSampleLevel(raw,smp,uv-d,0.).rgb+
+                textureSampleLevel(raw,smp,uv+e,0.).rgb+textureSampleLevel(raw,smp,uv-e,0.).rgb;
+            light=mix(light,0.48*light+0.22*p.light.x*spread,amount*p.grade.x);
+        }
+        if p.signal.x>0. {
+            let cell=fract(raster/5.)-0.5;
+            light*=1.-amount*p.signal.x*0.94*smoothstep(0.22,0.56,length(cell));
+        }
+        if p.signal.y>0. {
+            let band=abs(fract(pixel.y/p.view.y-3.*p.clock.x+0.5)-0.5);
+            light*=1.+amount*p.signal.y*(1.65*(1.-smoothstep(0.,0.09,band))-0.18);
+        }
+        var screen=vec3f(1.);
+        if p.monitor.x>0. || p.monitor.y>0. {
         // Integrate the carrier across each pixel to suppress aliasing.
         let halfPhase=0.78539816/max(p.view.z,0.75);
         let carrier=0.5*sin(halfPhase)/halfPhase;
-        let scan=0.5+carrier*cos(raster.y*1.5707963);
-        let mask=vec3f(0.5)+carrier*cos(vec3f(raster.x*1.5707963)+vec3f(0.,2.0944,4.18879));
+        if p.monitor.x>0. {let scan=0.5+carrier*cos(raster.y*1.5707963);
+        screen*=1.-0.72*p.monitor.x*scan;}
+        if p.monitor.y>0. {let mask=vec3f(0.5)+carrier*cos(vec3f(raster.x*1.5707963)+vec3f(0.,2.0944,4.18879));
+        screen*=1.-0.53*p.monitor.y*mask;}
+        }
         var grain=0.;
         if p.film.y>0. {
             let cell=vec2u(floor(raster));
@@ -72,9 +106,20 @@ fn composite(v:V)->vec4f{
             state=(state^(state>>15u))*0x846ca68bu;
             grain=f32(state^(state>>16u))/4294967296.-0.5;
         }
-        let screen=(1.-0.72*p.monitor.x*scan)*(1.-0.53*p.monitor.y*mask);
         light*=mix(vec3f(1.),screen*(1.+grain*p.film.y*1.38)*(1.-p.film.z*smoothstep(0.2,1.,r)),amount);
         light=clamp(light,vec3f(0.),vec3f(65504.));
+        let luma=dot(light,vec3f(0.2126,0.7152,0.0722));
+        light=mix(light,vec3f(luma),amount*p.grade.y);
+        if p.grade.z>0. {
+            let tint=mix(vec3f(0.36,1.09,1.68),vec3f(1.55,0.88,0.42),smoothstep(0.04,0.86,luma));
+            light=mix(light,tint*luma,amount*p.grade.z);
+        }
+        if p.grade.w>0. {
+            // Quantise in log space to retain faint strands and HDR highlights.
+            let bands=round(log2(1.+64.*light)*1.5);
+            light=mix(light,(exp2(bands/1.5)-1.)/64.,amount*p.grade.w);
+        }
+        light=min(light,vec3f(65504.));
     }
     if p.optics.z==1. {light*=vec3f(1.17,0.96,0.74);}
     if p.optics.z==2. {light*=vec3f(0.76,1.04,1.23);}

@@ -602,6 +602,9 @@ impl Studio {
             return;
         }
         let ch = d.channel;
+        if ch >= 144 && !s.finish.fx.enabled {
+            ui.small("Effects are bypassed. Press Ctrl+E to enable them.");
+        }
         let active = s.animation.tracks.iter().find(|t| t.channel == ch);
         let sample = active.map_or(base, |t| t.sample(phase));
         let mut v = d.edit.filter(|e| e.0 == ch).map_or(sample, |e| e.1);
@@ -1331,6 +1334,8 @@ impl Studio {
                     .into_iter()
                     .map(|n| (n, Page::Activity, "Activity")),
             )
+            .chain(crate::finish::LOOKS.map(|(name, _)| (name, Page::Effects, "Effects")))
+            .chain([("Grain hold (frames)", Page::Effects, "Effects")])
             .chain(crate::finish::CONTROLS.map(|name| (name, Page::Effects, "Effects")))
             .chain(sections)
         {

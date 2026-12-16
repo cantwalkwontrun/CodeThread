@@ -99,7 +99,8 @@ fn cropped_strands_share_the_same_outer_edges_across_budgets() {
     };
     s.finish.fx.enabled = true;
     s.finish.fx.mix = 1.;
-    s.finish.fx.levels = [0., 0., 1., 1., 0., 0., 0.];
+    s.finish.fx.levels.fill(0.);
+    s.finish.fx.levels[..7].copy_from_slice(&[0., 0., 1., 1., 0., 0., 0.]);
     let full = r.draw(&s, 15).unwrap();
     s.visual.budget = 192;
     let tiled = r.draw(&s, 15).unwrap();
@@ -133,6 +134,13 @@ fn tiled_effects_match_and_loop() {
     s.visual.auto_frame = true;
     s.finish.fx.enabled = true;
     s.finish.labels.pulse = true;
+    s.finish.fx.levels.fill(0.);
+    let clean = r.draw(&s, 0).unwrap();
+    for (i, name) in crate::finish::CONTROLS.iter().enumerate() {
+        s.finish.fx.levels[i] = 1.;
+        assert!(r.draw(&s, 0).unwrap() != clean, "{name} had no effect");
+        s.finish.fx.levels[i] = 0.;
+    }
     for (name, levels) in LOOKS {
         s.finish.fx.levels = levels;
         assert!(
@@ -143,7 +151,7 @@ fn tiled_effects_match_and_loop() {
     s.width = 1792;
     s.height = 1024;
     s.visual.budget = 1024;
-    s.finish.fx.levels = [0.6; 7];
+    s.finish.fx.levels = [0.6; 15];
     s.visual.shutter = 180.;
     s.visual.temporal = 2;
     s.visual.spatial = 1;
@@ -227,7 +235,7 @@ fn effects_resolution_matrix() {
     let mut r = Renderer::new().unwrap();
     let mut scene = Scene::default();
     scene.finish.fx.enabled = true;
-    scene.finish.fx.levels = [0.65; 7];
+    scene.finish.fx.levels = [0.65; 15];
     scene.finish.fx.mix = 0.;
     scene.animation.tracks = std::sync::Arc::new(vec![crate::animate::Track {
         channel: 144,
@@ -272,7 +280,8 @@ fn proof_matches_output_and_grain_holds_across_frames() {
     };
     s.visual.budget = 192;
     s.finish.fx.enabled = true;
-    s.finish.fx.levels = [0., 0., 0., 0., 0., 1., 0.];
+    s.finish.fx.levels.fill(0.);
+    s.finish.fx.levels[..7].copy_from_slice(&[0., 0., 0., 0., 0., 1., 0.]);
     s.finish.fx.grain_hold = 2;
     let cancel = AtomicBool::new(false);
     assert!(work_estimate(&s).contains("4 tiles"));
@@ -283,6 +292,7 @@ fn proof_matches_output_and_grain_holds_across_frames() {
     add_pin(&mut s);
     for halation in [0., 0.5] {
         s.finish.fx.levels[4] = halation;
+        s.finish.fx.levels[7..].fill(halation);
         let full = r.draw(&s, 3).unwrap();
         for [x, y] in [[0, 0], [900, 700], [1520, 1100]] {
             let region = r.proof(&s, 3, &cancel, [x, y, 512, 320]).unwrap();
@@ -323,7 +333,8 @@ fn direct_composite_matches_negligible_bloom() {
     };
     for enabled in [false, true] {
         s.finish.fx.enabled = enabled;
-        s.finish.fx.levels = [0.5, 0., 0., 0., 0., 0., 0.];
+        s.finish.fx.levels.fill(0.);
+        s.finish.fx.levels[..7].copy_from_slice(&[0.5, 0., 0., 0., 0., 0., 0.]);
         s.bloom = 0.;
         let direct = r.draw(&s, 5).unwrap();
         s.bloom = 1e-20;

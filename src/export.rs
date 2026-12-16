@@ -77,7 +77,13 @@ pub(crate) fn save_with(
             &mut buf,
             &Document {
                 format: "CodeThread",
-                version: if s.finish.is_default() && s.workflow.edited_weights == 0 {
+                version: if s.finish.fx.weights.iter().any(|w| *w > 0.)
+                    || s.finish.fx.overrides != 0
+                    || s.finish.fx.levels[7..].iter().any(|v| *v > 0.)
+                    || s.animation.tracks.iter().any(|t| t.channel >= 152)
+                {
+                    3
+                } else if s.finish.is_default() && s.workflow.edited_weights == 0 {
                     1
                 } else {
                     2
@@ -138,7 +144,7 @@ pub(crate) fn load_reader(input: impl Read + Seek) -> Result<Scene, String> {
             }
             if !matches!(
                 (format.as_deref(), version),
-                (None, None) | (Some("CodeThread"), Some(1 | 2))
+                (None, None) | (Some("CodeThread"), Some(1..=3))
             ) {
                 return Err(A::Error::custom("Unrecognised scene format or version."));
             }

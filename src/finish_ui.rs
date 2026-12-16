@@ -118,54 +118,121 @@ impl Studio {
         let f = &mut self.scene.finish.fx;
         ui.checkbox(&mut f.enabled, "Enable effects")
             .on_hover_text("Bypass all effects without losing the mix.");
-        title(ui, "LOOK");
-        ui.small(if LOOKS.iter().any(|(_, v)| v == &f.levels) {
-            "Choose a starting mix or adjust the controls below."
-        } else {
-            "Custom mix · select a look to replace these values."
-        });
-        for row in LOOKS.chunks(2) {
+        value_reset(ui, "Mix", &mut f.mix, 0.0..=1., 0.8);
+        let keyed = self
+            .scene
+            .animation
+            .tracks
+            .iter()
+            .filter_map(|track| match track.channel {
+                144 => Some("Mix"),
+                145.. => CONTROLS.get(track.channel - 145).copied(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !keyed.is_empty() {
+            ui.small(format!(
+                "Animation keys take priority for {}. Edit in Animate or bypass with Ctrl+E.",
+                keyed.join(", ")
+            ));
+        }
+        title(ui, "STACK LOOKS");
+        ui.small("Choose multiple looks. Select again to remove.");
+        let weights = f.stack();
+        for (row, pair) in LOOKS.chunks(2).enumerate() {
             ui.columns(2, |cols| {
-                for (col, (name, levels)) in cols.iter_mut().zip(row) {
-                    if col
+                for (j, (col, (name, levels))) in cols.iter_mut().zip(pair).enumerate() {
+                    let i = row * 2 + j;
+                    let selected = weights[i] > 0.;
+                    let response = col
                         .add_sized(
-                            [col.available_width(), 32.],
-                            Button::selectable(f.enabled && f.levels == *levels, *name),
+                            [col.available_width(), 30.],
+                            Button::selectable(selected, *name),
                         )
-                        .on_hover_text(match *name {
-                            "CRT monitor" => {
-                                "Combine scanlines, phosphor pattern and colour fringing."
-                            }
-                            "Scan display" => {
-                                "Use strong horizontal scanlines with a subtle display pattern."
-                            }
-                            "Anamorphic" => "Stretch highlights into horizontal light streaks.",
-                            "Soft film" => "Blend warm halation, grain and darkened edges.",
-                            "Prism" => "Separate red, green and blue around bright edges.",
-                            _ => "Set all seven effect levels to zero.",
-                        })
-                        .clicked()
-                    {
-                        f.levels = *levels;
-                        f.enabled = true;
-                        if f.mix == 0. {
-                            f.mix = 0.8;
-                        }
+                        .on_hover_ui(|ui| {
+                            ui.strong(if selected {
+                                "Remove this look"
+                            } else {
+                                "Add this look"
+                            });
+                            ui.label(
+                                CONTROLS
+                                    .iter()
+                                    .zip(levels)
+                                    .filter_map(|(name, v)| (*v > 0.).then_some(*name))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            );
+                        });
+                    reveal(&response, name);
+                    if response.clicked() {
+                        f.set_weight(i, if selected { 0. } else { 1. });
                     }
                 }
             });
         }
-        value_reset(ui, "Mix", &mut f.mix, 0.0..=1., 0.8);
-        for (i, (level, name)) in f.levels.iter_mut().zip(CONTROLS).enumerate() {
+        for (i, mut weight) in f.stack().into_iter().enumerate() {
+            if weight > 0.
+                && ui
+                    .scope_builder(
+                        UiBuilder::new().scope_id(Id::unique("fx-weight").with(i)),
+                        |ui| {
+                            value_reset(
+                                ui,
+                                &format!("{} strength", LOOKS[i].0),
+                                &mut weight,
+                                0.0..=1.,
+                                1.,
+                            )
+                        },
+                    )
+                    .inner
+            {
+                f.set_weight(i, weight);
+            }
+        }
+        ui.small("Individual edits stay fixed when you change looks.");
+        for (i, name) in CONTROLS.into_iter().enumerate() {
             match i {
                 0 => title(ui, "MONITOR"),
                 3 => title(ui, "LENS & FILM"),
+                7 => title(ui, "DISPLAY & TAPE"),
+                11 => title(ui, "SOFTNESS & COLOUR"),
                 _ => {}
             }
-            value_reset(ui, name, level, 0.0..=1., 0.);
+            let mut level = if f.dormant() { 0. } else { f.levels[i] };
+            if ui
+                .scope_builder(
+                    UiBuilder::new().scope_id(Id::unique("fx-level").with(i)),
+                    |ui| value_reset(ui, name, &mut level, 0.0..=1., 0.),
+                )
+                .inner
+            {
+                f.set_level(i, level);
+            }
         }
         ui.separator();
         value_reset(ui, "Grain hold (frames)", &mut f.grain_hold, 1..=120, 1);
+        ui.horizontal_wrapped(|ui|{
+            if ui.button("Clear all").on_hover_text("Remove looks and zero all individual effects. Animation keys are kept.").clicked(){
+                f.weights.fill(0.);
+                f.overrides=0;
+                f.levels.fill(0.);
+            }
+            if f.overrides!=0 && f.weights.iter().any(|w|*w>0.) && ui.button("Use look values").on_hover_text("Release manual adjustments and recalculate all effects from the selected looks.").clicked(){
+                f.overrides=0;
+                f.rebuild();
+            }
+        });
+        if f.overrides != 0 {
+            let names = CONTROLS
+                .iter()
+                .enumerate()
+                .filter_map(|(i, name)| (f.overrides & (1 << i) != 0).then_some(*name))
+                .collect::<Vec<_>>();
+            ui.small(format!("Manual · {}", names.join(", ")));
+        }
+
         ui.small("Animate can keyframe the mix and each effect. Labels and background pictures stay clear.");
     }
     pub(super) fn labels(&mut self, ui: &mut Ui) {
@@ -596,6 +663,7 @@ fn draw(){}",
     h.run();
     for name in [
         "Effects",
+        "VHS",
         "Anamorphic",
         "Labels",
         "draw · line 2  /  canvas.rs",
@@ -617,6 +685,17 @@ fn draw(){}",
         }
     }
     assert!(h.state().scene.finish.fx.enabled);
+    assert_eq!(
+        h.state()
+            .scene
+            .finish
+            .fx
+            .weights
+            .iter()
+            .filter(|v| **v > 0.)
+            .count(),
+        2
+    );
     let l = &h.state().scene.finish.labels;
     assert!(l.enabled);
     assert_eq!(l.pins[0].caption, "draw");

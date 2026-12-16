@@ -96,7 +96,7 @@ pub(crate) fn vertex_capacity(points: u32) -> u32 {
 }
 struct Prepared {
     layout: Scene,
-    params: [[f32; 4]; 26],
+    params: [[f32; 4]; 29],
     spine: Vec<scene::Sample>,
 }
 pub struct Renderer {
@@ -285,7 +285,7 @@ impl Renderer {
         let light = module(include_str!("light.wgsl"));
         let high = pipeline(d, &light, "full", "combine", Output::Hdr.format(), false);
         let png = pipeline(d, &light, "full", "png16", Output::Png16.format(), false);
-        let params = buffer(d, BufferUsages::UNIFORM | BufferUsages::COPY_DST, 26 * 16);
+        let params = buffer(d, BufferUsages::UNIFORM | BufferUsages::COPY_DST, 29 * 16);
         let bounds = buffer(
             d,
             BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
@@ -672,7 +672,10 @@ impl Renderer {
         let fx = &centre.finish.fx;
         if fx.active() {
             params[24].copy_from_slice(&fx.levels[..4]);
-            params[25][..3].copy_from_slice(&fx.levels[4..]);
+            params[25][..3].copy_from_slice(&fx.levels[4..7]);
+            params[26].copy_from_slice(&fx.levels[7..11]);
+            params[27].copy_from_slice(&fx.levels[11..]);
+            params[28][0] = mid as f32;
             params[25][3] = fx.mix;
             // Use the output frame rather than warped source time, including for shutter samples.
             // Pack the index into normal f32 bits. A numeric cast aliases
@@ -907,7 +910,7 @@ impl Renderer {
         let mut layout = s.layout(phase);
         layout.motion = angles[3];
         let s = &layout;
-        let mut params = [[0f32; 4]; 26];
+        let mut params = [[0f32; 4]; 29];
         let v = &s.visual;
         params[14][2] = pass.output as u8 as f32;
         params[16] = [v.taper, v.contrast, v.grade as f32, v.aperture];

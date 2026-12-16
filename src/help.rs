@@ -93,6 +93,17 @@ pub(super) fn setting(name: &str) -> &'static str {
         "Halation" => "Add a warm glow around bright details.",
         "Grain hold (frames)" => "Choose how many frames share each film grain pattern.",
         "Film grain" => "Add a fine noise pattern to the image.",
+        "Dot matrix" => "Recreate a grid of soft display dots across the strands.",
+        "Rolling scan" => "Sweep a bright band down the image three times per loop.",
+        "Tape jitter" => "Shift narrow rows sideways like unstable analogue tape.",
+        "Signal echo" => "Add a faint blue-green copy offset to the right.",
+        "Diffusion" => "Scatter light around nearby strands for a softer lens.",
+        "Monochrome" => "Blend strand colours towards neutral greyscale.",
+        "Split tone" => "Tint dim threads blue and bright highlights amber.",
+        "Posterise" => "Reduce smooth gradients to distinct bands of brightness.",
+        n if n.ends_with(" strength") => {
+            "Adjust this look's contribution to the mix. Set to zero to remove it."
+        }
         "Edge falloff" => "Darken the edges of the frame.",
         "Vertical %" => "Move this label vertically by a percentage of the image height.",
         "Text size" => "Change the size of exported label text.",
