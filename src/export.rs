@@ -77,7 +77,8 @@ pub(crate) fn save_with(
             &mut buf,
             &Document {
                 format: "CodeThread",
-                version: if s.finish.fx.weights.iter().any(|w| *w > 0.)
+                version: if s.finish.fx.foundation.iter().any(|v| *v > 0.)
+                    || s.finish.fx.weights.iter().any(|w| *w > 0.)
                     || s.finish.fx.overrides != 0
                     || s.finish.fx.levels[7..].iter().any(|v| *v > 0.)
                     || s.animation.tracks.iter().any(|t| t.channel >= 152)

@@ -118,6 +118,56 @@ fn cropped_strands_share_the_same_outer_edges_across_budgets() {
 }
 
 #[test]
+fn every_look_changes_the_frame_and_can_be_removed() {
+    let _guard = test_adapter();
+    let mut r = Renderer::new().unwrap();
+    let mut s = Scene {
+        width: 1920,
+        height: 1080,
+        ..Default::default()
+    };
+    let frame = 116;
+    let clean = r.draw(&s, frame).unwrap();
+    let save = |name: &str, data: &[u8]| {
+        if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
+            image::save_buffer(
+                std::path::PathBuf::from(dir).join(format!("{name}.png")),
+                data,
+                1920,
+                1080,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
+    };
+    save("Clean", &clean);
+    for (i, (name, _)) in LOOKS.iter().enumerate() {
+        s.finish.fx.set_weight(i, 1.);
+        let shot = r.draw(&s, frame).unwrap();
+        let changed = |a: &[u8], b: &[u8]| {
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<4>().0.iter())
+                .filter(|(x, y)| x[..3].iter().zip(&y[..3]).any(|(c, d)| c.abs_diff(*d) >= 8))
+                .count()
+        };
+        let pixels = changed(&clean, &shot);
+        println!("{name} {pixels} changed pixels");
+        assert!(pixels > 100, "{name}");
+        if *name == "Prism" {
+            save("Prism", &shot);
+            let mut no_sep = s.clone();
+            no_sep.finish.fx.set_level(2, 0.);
+            let delta = changed(&shot, &r.draw(&no_sep, frame).unwrap());
+            println!("Prism RGB separation alone {delta} changed pixels");
+            assert!(delta > 100);
+        }
+        s.finish.fx.set_weight(i, 0.);
+        assert!(r.draw(&s, frame).unwrap() == clean, "{name} did not clear");
+    }
+}
+#[test]
 fn tiled_effects_match_and_loop() {
     let _guard = test_adapter();
     let mut r = Renderer::new().unwrap();

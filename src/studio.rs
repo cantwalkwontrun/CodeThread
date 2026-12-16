@@ -498,6 +498,8 @@ pub(crate) fn value_reset<T: egui::emath::Numeric>(
     let row = |ui: &mut Ui| {
         let label_width = if compact {
             ui.available_width()
+        } else if name.ends_with(" strength") || name == "Grain hold (frames)" {
+            (ui.available_width() - 166.).clamp(104., 150.)
         } else {
             (ui.available_width() * 0.34).clamp(104., 150.)
         };

@@ -37,7 +37,8 @@ def package(stage, temp):
     app = elem(doc,"Package", Name=product, Manufacturer=product, Version=version,
                UpgradeCode=str(upgrade), Scope="perUser", Language="1033", InstallerVersion="500")
     elem(app,"MajorUpgrade", Schedule="afterInstallInitialize",
-         AllowSameVersionUpgrades="no",
+         # The refreshed 0.8.5 MSI also replaces its original public build.
+         AllowSameVersionUpgrades="yes" if version == "0.8.5" else "no",
          DowngradeErrorMessage="A more recent version of CodeThread is installed.")
     elem(app,"MediaTemplate", EmbedCab="yes", CompressionLevel="high")
     elem(app,"Icon",Id="app.ico",SourceFile=str(stage/"assets/CodeThread.ico"))

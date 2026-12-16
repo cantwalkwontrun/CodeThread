@@ -135,6 +135,62 @@ pub(super) fn randomise_threads(s: &mut Scene, seed: u32, locks: &Locks) {
     s.auto_cycles = 1 + (rand() * 4.) as u32;
     s.mute_motion = false;
     locks.restore(s, &old);
+    if s.finish.fx.enabled {
+        roll_effects(&mut s.finish.fx, locks, seed, None);
+    }
+}
+fn roll_effects(f: &mut crate::finish::Effects, locks: &Locks, seed: u32, one: Option<Field>) {
+    use Field::*;
+    let mut rand = random_sequence(seed ^ 0x6d92_536f);
+    let roll = |field| one.map_or_else(|| !locks.locked(field), |target| target == field);
+    if let Some(FxLevel(i)) = one {
+        f.set_level(i, 0.08 + rand() * 0.92);
+        return;
+    }
+    if roll(FxMix) {
+        f.mix = 0.55 + rand() * 0.45;
+    }
+    if roll(FxHold) {
+        let next = 1 + (rand() * 8.) as u32;
+        f.grain_hold = if one.is_some() && next == f.grain_hold {
+            next % 8 + 1
+        } else {
+            next
+        };
+    }
+    let mut weights = f.stack();
+    let mut changed = false;
+    for (i, w) in weights.iter_mut().enumerate() {
+        if *w > 0. && roll(FxLook(i)) {
+            *w = 0.22 + rand() * 0.78;
+            changed = true;
+        }
+    }
+    let mut levels = f.levels;
+    if f.dormant() {
+        levels.fill(0.);
+    }
+    for i in 0..f.levels.len() {
+        if roll(FxLevel(i)) {
+            // Favour restrained effects with a few stronger accents.
+            f.foundation[i] = 0.015 + 0.78 * rand().powi(3);
+            f.overrides &= !(1 << i);
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    // Keep custom levels from older scenes when rolling a subset.
+    f.weights = weights;
+    f.rebuild();
+    for (i, old) in levels.into_iter().enumerate() {
+        if !roll(FxLevel(i)) && (one.is_none() || locks.locked(FxLevel(i))) && old != f.levels[i] {
+            f.levels[i] = old;
+            f.overrides |= 1 << i;
+        }
+    }
+    f.enabled = true;
 }
 // A single roll is a direct edit. Never mutate the user's lock preferences.
 pub(super) fn roll_one(scene: &mut Scene, target: crate::locks::Roll, locks: &Locks, seed: u32) {
@@ -153,6 +209,12 @@ pub(super) fn roll_one(scene: &mut Scene, target: crate::locks::Roll, locks: &Lo
         pick + u32::from(skip && pick >= old)
     };
     match target {
+        Roll::Section(crate::locks::Section::Effects) => {
+            return roll_effects(&mut scene.finish.fx, locks, seed, None);
+        }
+        Roll::One(key) if key.section() == crate::locks::Section::Effects => {
+            return roll_effects(&mut scene.finish.fx, locks, seed, Some(key));
+        }
         Roll::Section(section) => mask = locks.scoped(section),
         Roll::Palette => {
             for i in 1..9 {
@@ -1813,6 +1875,55 @@ mod tests {
             randomise_threads(&mut a, seed, &Locks::default());
             assert_eq!(a, b);
         }
+    }
+    #[test]
+    fn effects_rolls_respect_locks_and_leave_looks_editable() {
+        use crate::locks::{Field::*, Roll, Section};
+        let mut scene = original();
+        let mut locks = Locks::default();
+        for key in [FxMix, FxLevel(2), FxLook(4), FxHold] {
+            locks.set(key, true);
+        }
+        scene.finish.fx.set_weight(4, 0.75);
+        scene.finish.fx.set_weight(5, 0.25);
+        let original = scene.clone();
+        let section = Roll::Section(Section::Effects);
+        roll_one(&mut scene, section, &locks, 71);
+        scene.validate().unwrap();
+        let f = &mut scene.finish.fx;
+        assert_eq!(f.mix, original.finish.fx.mix);
+        assert_eq!(f.grain_hold, 1);
+        assert_eq!(f.weights[4], 0.75);
+        assert_ne!(f.weights[5], 0.25);
+        assert_eq!(f.levels[2], original.finish.fx.levels[2]);
+        let before = f.levels;
+        f.set_weight(4, 0.);
+        assert_ne!(before[3], f.levels[3]);
+        scene.finish.fx = original.finish.fx.clone();
+        assert_eq!(scene, original);
+        locks.set_all(true);
+        roll_one(&mut scene, section, &locks, 72);
+        assert_eq!(scene, original);
+        for i in 0..crate::finish::CONTROLS.len() {
+            let old = scene.finish.fx.levels;
+            roll_one(&mut scene, Roll::One(FxLevel(i)), &locks, 73);
+            for (j, v) in old.iter().enumerate() {
+                assert_eq!(i == j, *v != scene.finish.fx.levels[j]);
+            }
+        }
+        let mut clean = Scene::default();
+        locks.set_all(false);
+        locks.set(FxLevel(0), true);
+        roll_one(&mut clean, section, &locks, 74);
+        assert!(clean.finish.fx.active());
+        assert_eq!(clean.finish.fx.levels[0], 0.);
+        assert!(clean.finish.fx.levels[1..].iter().all(|v| *v > 0.));
+        let mut loaded: Scene =
+            serde_json::from_str(&serde_json::to_string(&clean).unwrap()).unwrap();
+        loaded.finish.fx.set_weight(4, 1.);
+        assert!(loaded.finish.fx.levels[2] > clean.finish.fx.levels[2]);
+        loaded.finish.fx.set_weight(4, 0.);
+        assert_eq!(loaded.finish.fx.levels, clean.finish.fx.levels);
     }
     #[test]
     fn section_rolls_respect_locks_and_other_sections() {

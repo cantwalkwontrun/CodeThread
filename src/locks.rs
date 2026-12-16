@@ -44,15 +44,20 @@ pub enum Field {
     Automate,
     Strength,
     Cycles,
+    FxMix,
+    FxHold,
+    FxLevel(usize),
+    FxLook(usize),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Shape,
     Motion,
     Light,
+    Effects,
 }
 impl Field {
-    fn section(self) -> Section {
+    pub(crate) fn section(self) -> Section {
         use Field::*;
         match self {
             Rotation(_) | Orbit(_) | Swing(_) | Drift | Spin | Automate | Strength | Cycles => {
@@ -61,6 +66,7 @@ impl Field {
             Taper | Contrast | Grade | Colour(_) | Thread | Exposure | Bloom | Energy => {
                 Section::Light
             }
+            FxMix | FxHold | FxLevel(_) | FxLook(_) => Section::Effects,
             _ => Section::Shape,
         }
     }
@@ -136,6 +142,11 @@ impl Locks {
                 "Randomise shape",
                 "Geometry, strand count, control points and seed",
             ),
+            Page::Effects => (
+                Section::Effects,
+                "Randomise effects",
+                "Vary effect levels, mix, grain hold and active look strengths. Keeps animation keys.",
+            ),
             Page::Light => (
                 Section::Light,
                 "Randomise light",
@@ -149,7 +160,12 @@ impl Locks {
             _ => return,
         };
         if ui
-            .add_enabled(!self.all_locked(), Button::new(label))
+            .add_enabled(
+                !self.all_locked()
+                    && (!self.default_locked
+                        || self.exceptions.iter().any(|key| key.section() == section)),
+                Button::new(label),
+            )
             .on_hover_text(format!("{hint} · Respects locks"))
             .clicked()
         {
@@ -324,6 +340,6 @@ fn button(ui: &mut Ui, locked: bool, name: &str) -> bool {
     }
     p.add(Shape::line(arch, stroke));
     p.circle_filled(body.center(), 1.25, colour);
-    r.on_hover_text(format!("{label} for Randomise all"))
+    r.on_hover_text(format!("{label} for section rolls and Randomise all"))
         .clicked()
 }

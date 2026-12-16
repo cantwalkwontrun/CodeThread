@@ -115,10 +115,11 @@ impl Studio {
     }
 
     pub(super) fn effects(&mut self, ui: &mut Ui) {
+        let locks = &mut self.prefs.locks;
         let f = &mut self.scene.finish.fx;
         ui.checkbox(&mut f.enabled, "Enable effects")
             .on_hover_text("Bypass all effects without losing the mix.");
-        value_reset(ui, "Mix", &mut f.mix, 0.0..=1., 0.8);
+        locks.slider(ui, Field::FxMix, "Mix", &mut f.mix, 0.0..=1., 0.8);
         let keyed = self
             .scene
             .animation
@@ -177,13 +178,15 @@ impl Studio {
                     .scope_builder(
                         UiBuilder::new().scope_id(Id::unique("fx-weight").with(i)),
                         |ui| {
-                            value_reset(
+                            locks.slider(
                                 ui,
+                                Field::FxLook(i),
                                 &format!("{} strength", LOOKS[i].0),
                                 &mut weight,
                                 0.0..=1.,
                                 1.,
-                            )
+                            );
+                            weight != f.stack()[i]
                         },
                     )
                     .inner
@@ -204,7 +207,11 @@ impl Studio {
             if ui
                 .scope_builder(
                     UiBuilder::new().scope_id(Id::unique("fx-level").with(i)),
-                    |ui| value_reset(ui, name, &mut level, 0.0..=1., 0.),
+                    |ui| {
+                        let old = level;
+                        locks.slider(ui, Field::FxLevel(i), name, &mut level, 0.0..=1., 0.);
+                        level != old
+                    },
                 )
                 .inner
             {
@@ -212,15 +219,24 @@ impl Studio {
             }
         }
         ui.separator();
-        value_reset(ui, "Grain hold (frames)", &mut f.grain_hold, 1..=120, 1);
+        locks.slider(
+            ui,
+            Field::FxHold,
+            "Grain hold (frames)",
+            &mut f.grain_hold,
+            1..=120,
+            1,
+        );
         ui.horizontal_wrapped(|ui|{
             if ui.button("Clear all").on_hover_text("Remove looks and zero all individual effects. Animation keys are kept.").clicked(){
                 f.weights.fill(0.);
                 f.overrides=0;
                 f.levels.fill(0.);
+                f.foundation.fill(0.);
             }
-            if f.overrides!=0 && f.weights.iter().any(|w|*w>0.) && ui.button("Use look values").on_hover_text("Release manual adjustments and recalculate all effects from the selected looks.").clicked(){
+            if (f.overrides!=0 || f.foundation!=[0.;15]) && f.weights.iter().any(|w|*w>0.) && ui.button("Use look values").on_hover_text("Release manual adjustments and recalculate all effects from the selected looks.").clicked(){
                 f.overrides=0;
+                f.foundation.fill(0.);
                 f.rebuild();
             }
         });
@@ -670,6 +686,21 @@ fn draw(){}",
     ] {
         h.get_by_label(name).click();
         h.run();
+        if name == "Anamorphic" {
+            let before = h.state().scene.finish.fx.clone();
+            h.get_by_label("Lock Mix").click();
+            h.run();
+            h.get_by_label("Randomise effects").click();
+            h.run();
+            let rolled = &h.state().scene.finish.fx;
+            assert_eq!(rolled.mix, before.mix);
+            assert_ne!(rolled.levels, before.levels);
+            h.get_by_label("Undo").click();
+            h.run();
+            assert_eq!(h.state().scene.finish.fx, before);
+            h.get_by_label("Unlock Mix").click();
+            h.run();
+        }
         if matches!(name, "Anamorphic" | "draw · line 2  /  canvas.rs")
             && let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES")
         {

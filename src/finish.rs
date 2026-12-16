@@ -24,6 +24,8 @@ pub struct Effects {
     pub levels: [f32; 15],
     pub weights: [f32; LOOKS.len()],
     pub overrides: u16,
+    // Randomised levels underneath the stack, independent of manual overrides.
+    pub foundation: [f32; 15],
 }
 fn write_levels<S: serde::Serializer>(levels: &[f32; 15], s: S) -> Result<S::Ok, S::Error> {
     if levels[7..].iter().all(|v| *v == 0.) {
@@ -140,6 +142,7 @@ impl Default for Effects {
             levels: LOOKS[0].1,
             weights: [0.; LOOKS.len()],
             overrides: 0,
+            foundation: [0.; 15],
         }
     }
 }
@@ -147,7 +150,8 @@ impl Effects {
     // Recognise old single-look scenes without changing them just by opening the panel.
     pub fn stack(&self) -> [f32; LOOKS.len()] {
         let mut weights = self.weights;
-        if self.overrides == 0
+        if self.foundation == [0.; 15]
+            && self.overrides == 0
             && weights == [0.; LOOKS.len()]
             && (self.enabled || self.levels != LOOKS[0].1)
             && let Some(i) = LOOKS.iter().position(|(_, v)| *v == self.levels)
@@ -158,7 +162,10 @@ impl Effects {
     }
     fn capture_stack(&mut self) {
         self.weights = self.stack();
-        if self.weights == [0.; LOOKS.len()] && self.levels != LOOKS[0].1 {
+        if self.foundation == [0.; 15]
+            && self.weights == [0.; LOOKS.len()]
+            && self.levels != LOOKS[0].1
+        {
             for (i, v) in self.levels.iter().enumerate() {
                 if *v > 0. {
                     self.overrides |= 1 << i;
@@ -169,6 +176,7 @@ impl Effects {
     pub fn dormant(&self) -> bool {
         !self.enabled
             && self.overrides == 0
+            && self.foundation == [0.; 15]
             && self.levels == LOOKS[0].1
             && self.weights == [0.; LOOKS.len()]
     }
@@ -201,7 +209,9 @@ impl Effects {
                     .weights
                     .iter()
                     .zip(&LOOKS)
-                    .fold(0., |sum, (w, (_, look))| sum + (1. - sum) * (w * look[i]));
+                    .fold(self.foundation[i], |sum, (w, (_, look))| {
+                        sum + (1. - sum) * (w * look[i])
+                    });
             }
         }
     }
@@ -276,6 +286,7 @@ impl Finish {
             .levels
             .iter()
             .chain(&self.fx.weights)
+            .chain(&self.fx.foundation)
             .chain([&self.fx.mix, &l.plate])
             .all(|v| (0.0..=1.).contains(v))
             || self.fx.overrides >> CONTROLS.len() != 0
