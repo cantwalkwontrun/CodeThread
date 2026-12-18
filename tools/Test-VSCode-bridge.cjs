@@ -40,7 +40,7 @@ function fixture() {
   vm.runInNewContext(source, {
     module: mod,
     require: id => ({
-      vscode, 'node:path': path, 'node:fs': { existsSync: () => true }, 'node:child_process': proc,
+      vscode, 'node:crypto': require('node:crypto'), 'node:path': path, 'node:fs': { existsSync: () => true }, 'node:child_process': proc,
     })[id],
   });
   mod.exports.activate({
@@ -48,6 +48,7 @@ function fixture() {
     globalState: { get: () => saved, update: async (_, value) => { saved = value; } },
   });
   return {
+    switchFile: () => { vscode.window.activeTextEditor.document = { ...document }; },
     run: name => commands['codethread.' + name](),
     choose: () => choose([{ fsPath: path.resolve('CodeThread.exe') }]),
     folder: () => folder({ uri: { scheme: 'file', fsPath: path.resolve('.') } }),
@@ -90,7 +91,8 @@ test('a late failure cannot stop automatic updates on a new connection', async (
   f.sent[0].child.emit('exit', 1);
   f.save();
   assert.equal(f.sent.length, 2);
-  assert.equal(f.sent[1].args[3], 'buffer.rs');
+  assert.match(f.sent[1].args[3], /^ct-doc-[a-f0-9]{32}\/buffer\.rs$/);
+  assert.notEqual(f.sent[1].args[3], f.sent[0].args[3]);
 });
 
 test('rapid saves send the latest snapshot after a slow helper finishes', async () => {
@@ -106,6 +108,7 @@ test('rapid saves send the latest snapshot after a slow helper finishes', async 
   f.sent[0].child.emit('exit', 1);
   assert.equal(f.sent.length, 2);
   assert.equal(f.sent[1].source, 'third');
+  assert.equal(f.sent[1].args[3], f.sent[0].args[3]);
   f.sent[1].child.emit('exit', 0);
   f.save('fourth');
   assert.equal(f.sent[2].source, 'fourth');
@@ -125,4 +128,40 @@ test('saves during executable selection retain only the newest snapshot', async 
   await pending;
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].source, 'latest');
+});
+
+test('automatic disable drops pending saves but preserves direct requests', async () => {
+  const f = fixture();
+  await f.run('connect');
+  await f.run('auto');
+  const pending = f.run('buffer');
+  f.choose();
+  await pending;
+  f.save('obsolete');
+  await f.run('auto');
+  f.sent[0].child.emit('exit', 0);
+  assert.equal(f.sent.length, 1);
+  await f.run('auto');
+  f.save('busy');
+  await f.run('buffer');
+  f.save('obsolete again');
+  await f.run('auto');
+  f.sent[1].child.emit('exit', 0);
+  assert.equal(f.sent[2].source, 'busy');
+  f.sent[2].child.emit('exit', 0);
+  f.switchFile();
+  await f.run('buffer');
+  assert.notEqual(f.sent[2].args[3], f.sent[3].args[3]);
+});
+
+test('disabling during picker invalidates a pending automatic save', async () => {
+  const f = fixture();
+  await f.run('connect');
+  await f.run('auto');
+  f.save();
+  await f.run('auto');
+  await f.run('auto');
+  f.choose();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.sent.length, 0);
 });

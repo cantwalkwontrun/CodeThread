@@ -286,13 +286,29 @@ impl Scene {
                 peak = peak.max(self.swings[i].unsigned_abs());
             }
         }
-        if !self.mute_motion && self.auto_motion > 0. {
+        let positive = |channel, base: f32| {
+            self.animation
+                .tracks
+                .iter()
+                .find(|t| t.channel == channel && !t.keys.is_empty())
+                .map_or(base > 0., |t| t.keys.iter().any(|k| k[1] > 0.))
+        };
+        if !self.mute_motion && positive(14, self.auto_motion) {
             peak = peak.max(3 * self.auto_cycles);
         }
         if self.camera.automate {
             peak = peak
                 .max(self.camera.turns.unsigned_abs())
                 .max(2 * self.camera.cycles);
+        }
+        if self.finish.fx.enabled
+            && positive(144, self.finish.fx.mix)
+            && positive(154, self.finish.fx.levels[9])
+        {
+            peak = peak.max(10);
+        }
+        if self.animation.pilot > 0. {
+            peak = peak.max(3 * self.auto_cycles);
         }
         let needed = (2. * peak as f32 * (1. + self.animation.ramp.abs())).ceil() as u32;
         (needed >= n).then(|| {

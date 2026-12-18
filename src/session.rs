@@ -305,6 +305,9 @@ impl Studio {
         ctx: &Context,
         f: impl FnOnce(&AtomicU32, &AtomicBool) -> Result<ResultKind, String> + Send + 'static,
     ) {
+        if self.review_key() {
+            return;
+        }
         self.loading_stamp = Some(self.stamp());
         self.loading_refresh = false;
         self.start(ctx, "Reading source", 0, f);
@@ -322,7 +325,7 @@ impl Studio {
  change|=ui.checkbox(&mut self.prefs.history,"Remember recent scenes").on_hover_text("Keep a local list of recently opened scenes.").changed();
  if !self.prefs.history{self.prefs.recent.clear();}
  change|=ui.checkbox(&mut self.prefs.autosave,"Auto-recover every 45 seconds").on_hover_text("Save a local recovery copy every 45 seconds when the scene changes.").changed();
- ui.small("Keeps the eight newest snapshots plus the latest for each session, including project and picture data.");
+ ui.small("Each session keeps up to eight snapshots, including project and picture data. Manage older copies in Library.");
  change|=ui.checkbox(&mut self.prefs.contrast,"High contrast controls and text").on_hover_text("Increase contrast for editor text and controls without affecting the render.").changed();
  if ui.checkbox(&mut self.prefs.reduced,"Reduced motion").on_hover_text("Reduce motion in the editor interface.").changed(){change=true;if self.prefs.reduced{self.playing=false;}}
  if ui.button("Check releases on GitHub").on_hover_text("Open the public GitHub releases page to check for updates.").clicked()&&let Err(e)=std::process::Command::new("explorer.exe").arg("https://github.com/cantwalkwontrun/CodeThread/releases/latest").spawn(){self.note(Err(e.to_string()));}
@@ -340,7 +343,9 @@ impl Studio {
             });
         }).response.on_hover_text("Change startup, accessibility, recovery and shortcut preferences.");
     }
-    pub(super) fn remember(&mut self, p: PathBuf) {
+    pub(super) fn remember(&mut self, p: PathBuf) -> Result<(), String> {
+        self.desk.recovery_origin = None;
+        self.desk.recovery_lease = None;
         self.current_path = Some(p.clone());
         if self.prefs.history {
             self.prefs.recent.retain(|x| x != &p);
@@ -350,13 +355,12 @@ impl Studio {
         if self.prefs.restore {
             self.prefs.last = Some(p);
         }
-        if (self.prefs.history || self.prefs.restore)
-            && let Err(e) = self.prefs.write()
-        {
-            self.note(Err(e));
+        if self.prefs.history || self.prefs.restore {
+            self.prefs.write()?;
         }
+        Ok(())
     }
-    pub(super) fn loaded(&mut self, s: Scene, p: PathBuf) {
+    pub(super) fn loaded(&mut self, s: Scene, p: PathBuf, lease: Option<std::fs::File>) {
         self.desk.clear();
         self.palettes.loaded(&s.palette);
         self.rate = s.rate_name();
@@ -376,16 +380,19 @@ impl Studio {
         self.checks = [None, None];
         self.trace_offer = None;
         self.note(Ok("Scene loaded".into()));
-        self.recovered = super::desk::recovery_dir()
-            .as_deref()
-            .is_some_and(|dir| Some(dir) == p.parent());
+        self.recovered = lease.is_some();
+        self.desk.recovery_lease = lease;
         if self.recovered {
+            // Save As must remain mandatory while cleanup protects the original.
+            self.desk.recovery_origin = Some(p);
             self.current_path = None;
             self.note(Ok(
                 "Recovered an unsaved copy. Use Save as to keep it.".into()
             ));
         } else {
-            self.remember(p);
+            if let Err(e) = self.remember(p) {
+                self.note(Err(e));
+            }
         }
     }
     pub(super) fn forget_missing_last(&mut self, path: &std::path::Path) -> bool {
@@ -403,7 +410,17 @@ impl Studio {
         self.loading = Some(path.clone());
         self.trace_offer = None;
         self.start(ctx, "Opening scene", 0, move |_, _| {
-            Ok(ResultKind::Loaded(Box::new(export::load(&path)?), path))
+            let lease = match super::desk::recovery_dir() {
+                Some(dir) => super::desk::open_recovery(&path, &dir).map_err(|e| {
+                    format!("Cannot protect the recovery copy while opening it. {e}")
+                })?,
+                None => None,
+            };
+            Ok(ResultKind::Loaded(
+                Box::new(export::load(&path)?),
+                path,
+                lease,
+            ))
         });
         self.job.as_mut().unwrap().cancellable = false;
     }
@@ -655,7 +672,9 @@ impl Studio {
             let gpu = std::mem::take(&mut s.visual.gpu);
             let budget = s.visual.budget;
             let auto_frame = s.visual.auto_frame;
+            let grade = (s.visual.taper, s.visual.contrast, s.visual.grade);
             s.visual = src.visual.clone();
+            (s.visual.taper, s.visual.contrast, s.visual.grade) = grade;
             s.visual.gpu = gpu;
             s.visual.budget = budget;
             s.visual.auto_frame = auto_frame;
@@ -705,6 +724,8 @@ impl Studio {
             );
         } else {
             copy!(palette, thread, exposure, bloom, energy);
+            (s.visual.taper, s.visual.contrast, s.visual.grade) =
+                (src.visual.taper, src.visual.contrast, src.visual.grade);
             self.palettes.loaded(&s.palette);
         }
     }

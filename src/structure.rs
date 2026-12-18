@@ -86,6 +86,8 @@ pub struct Repository {
 // Inspection labels stay in memory and never enter a saved scene or renderer equality.
 #[derive(Debug, Default, Clone)]
 pub struct Local {
+    pub editor_document: Option<String>,
+    pub remote_sources: Vec<String>,
     pub source_title: String,
     pub repositories: Vec<Repository>,
     pub module_repository: Vec<usize>,
@@ -447,24 +449,47 @@ impl Index {
                 }
                 if valid {
                     let base = parts.join("/");
-                    for suffix in [
-                        "",
-                        ".ts",
-                        ".tsx",
-                        ".js",
-                        ".jsx",
-                        ".mjs",
-                        ".cjs",
-                        ".mts",
-                        ".cts",
-                        "/index.ts",
-                        "/index.tsx",
-                        "/index.js",
-                        "/index.jsx",
-                        "/index.mjs",
-                        "/index.cjs",
-                    ] {
-                        if let Some(&to) = paths.get(format!("{base}{suffix}").as_str())
+                    let ts = matches!(
+                        Path::new(&self.profile.local.paths[from])
+                            .extension()
+                            .and_then(|v| v.to_str())
+                            .map(str::to_ascii_lowercase)
+                            .as_deref(),
+                        Some("ts" | "tsx" | "mts" | "cts")
+                    );
+                    let substitutes: &[&str] = match (ts, base.rsplit_once('.').map(|v| v.1)) {
+                        (true, Some("js")) => &["ts", "tsx"],
+                        (true, Some("jsx")) => &["tsx"],
+                        (true, Some("mjs")) => &["mts"],
+                        (true, Some("cjs")) => &["cts"],
+                        _ => &[],
+                    };
+                    let candidates = std::iter::once(base.clone()).chain(
+                        substitutes
+                            .iter()
+                            .map(|ext| format!("{}.{ext}", base.rsplit_once('.').unwrap().0)),
+                    );
+                    for candidate in candidates.chain(
+                        [
+                            ".ts",
+                            ".tsx",
+                            ".js",
+                            ".jsx",
+                            ".mjs",
+                            ".cjs",
+                            ".mts",
+                            ".cts",
+                            "/index.ts",
+                            "/index.tsx",
+                            "/index.js",
+                            "/index.jsx",
+                            "/index.mjs",
+                            "/index.cjs",
+                        ]
+                        .into_iter()
+                        .map(|suffix| format!("{base}{suffix}")),
+                    ) {
+                        if let Some(&to) = paths.get(candidate.as_str())
                             && related(from, to)
                             && self.langs[to] == "JS"
                         {

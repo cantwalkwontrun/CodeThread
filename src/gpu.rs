@@ -175,13 +175,19 @@ pub(crate) fn work_estimate(s: &Scene) -> String {
 fn tile_origin(start: u32, extent: u32, tile: u32, pad: u32) -> u32 {
     start.saturating_sub(pad).min(extent - tile)
 }
+// Keep anchor data at a fixed aligned offset before the variable-size colour
+// transfer. Only the current intersection is mapped, even in a reused buffer.
+const PIXEL_OFFSET: u64 = ((ANCHOR_FLOATS * 4) as u64).next_multiple_of(256);
+fn transfer(w: u32, h: u32, output: Output) -> (u32, u64) {
+    let stride = (w * output.bytes()).next_multiple_of(256);
+    (stride, PIXEL_OFFSET + u64::from(stride) * u64::from(h))
+}
 struct Targets {
     anchors: [f32; ANCHOR_FLOATS],
     output: Output,
     images: Vec<TextureView>,
     out: Texture,
     read: Buffer,
-    stride: u32,
     groups: Vec<BindGroup>,
 }
 fn group(d: &Device, l: BindGroupLayout, resources: &[(u32, BindingResource)]) -> BindGroup {
@@ -251,6 +257,7 @@ fn buffer(d: &Device, usage: BufferUsages, size: u64) -> Buffer {
     })
 }
 impl Renderer {
+    #[cfg(test)]
     pub fn new() -> Result<Self, String> {
         Self::for_adapter("")
     }
@@ -434,7 +441,7 @@ impl Renderer {
             Output::Png16 => &self.png,
         }
     }
-    fn setup(&self, w: u32, h: u32, output: Output) -> Targets {
+    fn setup(&self, w: u32, h: u32, output: Output, capacity: u64) -> Targets {
         let d = &self.device;
         let tex = |width, height, format| {
             d.create_texture(&TextureDescriptor {
@@ -489,19 +496,13 @@ impl Renderer {
                 (6, view(6)),
             ],
         ));
-        let stride = (w * output.bytes()).next_multiple_of(256);
-        let read = buffer(
-            d,
-            BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            (stride * h) as u64 + (ANCHOR_FLOATS * 4) as u64,
-        );
+        let read = buffer(d, BufferUsages::COPY_DST | BufferUsages::MAP_READ, capacity);
         Targets {
             anchors: [0.; ANCHOR_FLOATS],
             output,
             images,
             out,
             read,
-            stride,
             groups,
         }
     }
@@ -699,6 +700,10 @@ impl Renderer {
         }
         let (tw, th) = tile_shape(&centre, bpp);
         let tiled = tw < s.width || th < s.height;
+        let [cx, cy, cw, ch] = crop.unwrap_or([0, 0, s.width, s.height]);
+        let px = if tw == s.width { 0 } else { gutter(&centre) };
+        let rows = if th == s.height { th } else { th - 512 };
+        self.ensure_targets(tw, th, output, [cw.min(tw - px), ch.min(rows)]);
         let labels = &s.finish.labels;
         let mut pending = if labels.enabled
             && !labels.pins.is_empty()
@@ -707,7 +712,6 @@ impl Renderer {
             && labels.source == s.workflow.fingerprint
             && !s.workflow.profile.modules.is_empty()
         {
-            self.ensure_targets(tw, th, output);
             let pass = Pass {
                 phase: mid,
                 lens: [0.; 2],
@@ -732,10 +736,10 @@ impl Renderer {
         } else {
             None
         };
-        let [cx, cy, cw, ch] = crop.unwrap_or([0, 0, s.width, s.height]);
         let mut diagram = None;
         let mut write = |mut pixels: Vec<u8>,
                          y: u32,
+                         rows: u32,
                          diagram: &Option<crate::finish::Diagram>|
          -> Result<(), String> {
             check()?;
@@ -743,28 +747,17 @@ impl Renderer {
                 d.blend(
                     &s.finish.labels,
                     &mut pixels,
-                    y,
+                    [y, rows],
                     bpp as usize,
                     output == Output::Hdr,
                     crop,
                 )?;
             }
             check()?;
-            if crop.is_some() {
-                let stride = (s.width * bpp) as usize;
-                for row in pixels
-                    .chunks_exact(stride)
-                    .skip(cy.saturating_sub(y) as usize)
-                    .take((cy + ch - y.max(cy)) as usize)
-                {
-                    out.write_all(&row[(cx * bpp) as usize..((cx + cw) * bpp) as usize])
-                        .map_err(|e| e.to_string())?;
-                }
-                return Ok(());
-            }
             out.write_all(&pixels).map_err(|e| e.to_string())
         };
         let mut draw = |rect: [u32; 4],
+                        region: [u32; 4],
                         diagram: &mut Option<crate::finish::Diagram>|
          -> Result<Vec<u8>, String> {
             for i in 0..samples {
@@ -793,7 +786,7 @@ impl Renderer {
                         .write_buffer(&self.params, 4 * 16, bytemuck::cast_slice(&bg));
                     layout = composite;
                 }
-                let pixels = self.tile(layout, rect, output, i == 0, end, cancel)?;
+                let pixels = self.tile(layout, rect, region, i == 0, end, cancel)?;
                 if end {
                     if let Some(anchors) = pending.take() {
                         let target = self.targets.as_ref().ok_or("Missing target")?;
@@ -805,12 +798,10 @@ impl Renderer {
             Err("No samples selected".into())
         };
         if !tiled {
-            let pixels = draw([0, 0, s.width, s.height], &mut diagram)?;
+            let pixels = draw([0, 0, s.width, s.height], [cx, cy, cw, ch], &mut diagram)?;
             check()?;
-            return write(pixels, 0, &diagram);
+            return write(pixels, 0, s.height, &diagram);
         }
-        let px = if tw == s.width { 0 } else { gutter(&centre) };
-        let rows = if th == s.height { th } else { th - 512 };
         let mut y = 0;
         while y < cy + ch {
             check()?;
@@ -820,7 +811,9 @@ impl Renderer {
                 y += h;
                 continue;
             }
-            let mut strip = vec![0u8; (s.width * h * bpp) as usize];
+            let iy = y.max(cy);
+            let ih = (y + h).min(cy + ch) - iy;
+            let mut strip = vec![0u8; (cw * ih * bpp) as usize];
             let mut x = 0;
             while x < cx + cw {
                 check()?;
@@ -831,28 +824,29 @@ impl Renderer {
                 } else {
                     left + tw - px
                 };
-                let w = right - x;
                 if right <= cx {
                     x = right;
                     continue;
                 }
-                let tile = draw([left, top, tw, th], &mut diagram)?;
-                for row in 0..h {
-                    let start = (((row + y - top) * tw + x - left) * bpp) as usize;
-                    let dst = ((row * s.width + x) * bpp) as usize;
-                    let len = (w * bpp) as usize;
+                let ix = x.max(cx);
+                let iw = right.min(cx + cw) - ix;
+                let tile = draw([left, top, tw, th], [ix, iy, iw, ih], &mut diagram)?;
+                for row in 0..ih {
+                    let start = (row * iw * bpp) as usize;
+                    let dst = ((row * cw + ix - cx) * bpp) as usize;
+                    let len = (iw * bpp) as usize;
                     strip[dst..dst + len].copy_from_slice(&tile[start..start + len]);
                 }
-                x += w;
+                x = right;
             }
             check()?;
-            write(strip, y, &diagram)?;
+            write(strip, y, h, &diagram)?;
             y += h;
         }
         Ok(())
     }
     // Snapshot the centre projection before jittered samples overwrite
-    // geometry. The first colour readback maps this small tail too.
+    // geometry. The first colour readback maps this small header too.
     fn queue_anchors(&self, s: &Scene) -> Result<Option<Vec<(usize, u64)>>, String> {
         let anchors = s.finish.labels.anchors(
             s,
@@ -866,7 +860,7 @@ impl Renderer {
         }
         let target = self.targets.as_ref().ok_or("Missing diagram target")?;
         let read = &target.read;
-        let start = u64::from(target.stride) * u64::from(target.out.height());
+        let start = 0;
         let mut enc = self.device.create_command_encoder(&Default::default());
         let geometry = self.geometry.as_ref().ok_or("Missing projected strands")?;
         for (i, (_, offset)) in anchors.iter().enumerate() {
@@ -1003,27 +997,36 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
         Ok(())
     }
-    fn ensure_targets(&mut self, w: u32, h: u32, output: Output) {
+    fn ensure_targets(&mut self, w: u32, h: u32, output: Output, [cw, ch]: [u32; 2]) {
+        let (_, capacity) = transfer(cw, ch, output);
         if self
             .targets
             .as_ref()
             .is_none_or(|t| t.out.width() != w || t.out.height() != h || t.output != output)
         {
             self.targets = None;
-            self.targets = Some(self.setup(w, h, output));
+            self.targets = Some(self.setup(w, h, output, capacity));
+        } else if let Some(t) = &mut self.targets
+            && t.read.size() != capacity
+        {
+            t.read = buffer(
+                &self.device,
+                BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                capacity,
+            );
         }
     }
     fn tile(
         &mut self,
         s: &Scene,
         [x, y, w, h]: [u32; 4],
-        output: Output,
+        region: [u32; 4],
         first: bool,
         last: bool,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>, String> {
-        self.ensure_targets(w, h, output);
         let target = self.targets.as_ref().unwrap();
+        let output = target.output;
         let tile = [x as i32 as f32, y as i32 as f32, w as f32, h as f32];
         self.queue
             .write_buffer(&self.params, 13 * 16, bytemuck::cast_slice(&tile));
@@ -1073,21 +1076,33 @@ impl Renderer {
             self.queue.submit([enc.finish()]);
             return Ok(Vec::new());
         }
+        let mut src = target.out.as_image_copy();
+        src.origin = Origin3d {
+            x: region[0] - x,
+            y: region[1] - y,
+            z: 0,
+        };
+        let [x, y, w, h] = region;
+        let (stride, used) = transfer(w, h, output);
         enc.copy_texture_to_buffer(
-            target.out.as_image_copy(),
+            src,
             TexelCopyBufferInfo {
                 buffer: &target.read,
                 layout: TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(target.stride),
+                    offset: PIXEL_OFFSET,
+                    bytes_per_row: Some(stride),
                     rows_per_image: None,
                 },
             },
-            target.out.size(),
+            Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
         self.queue.submit([enc.finish()]);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        target.read.map_async(MapMode::Read, .., move |r| {
+        target.read.map_async(MapMode::Read, ..used, move |r| {
             let _ = tx.send(r);
         });
         if let Err(e) = wait_for_readback(cancel, &rx, || {
@@ -1107,11 +1122,11 @@ impl Renderer {
         {
             let bytes = target
                 .read
-                .get_mapped_range(..)
+                .get_mapped_range(..used)
                 .map_err(|e| e.to_string())?;
-            let (pixels, tail) = bytes.split_at((target.stride * h) as usize);
-            let anchors: [f32; ANCHOR_FLOATS] = bytemuck::pod_read_unaligned(tail);
-            for row in pixels.chunks_exact(target.stride as usize) {
+            let anchors: [f32; ANCHOR_FLOATS] =
+                bytemuck::pod_read_unaligned(&bytes[..ANCHOR_FLOATS * 4]);
+            for row in bytes[PIXEL_OFFSET as usize..].chunks_exact(stride as usize) {
                 data.extend_from_slice(&row[..(w * output.bytes()) as usize]);
             }
             drop(bytes);
@@ -1217,8 +1232,9 @@ fn geometry_storage_grows_and_rebinds_both_shaders() {
     assert_eq!(r.geometry.as_ref().unwrap().capacity, 4_000_000);
     assert_eq!(r.draw(&s, 0).unwrap(), grown);
     let cancel = AtomicBool::new(true);
+    r.ensure_targets(320, 180, Output::Standard, [320, 180]);
     assert!(
-        r.tile(&s, [0, 0, 320, 180], Output::Standard, true, true, &cancel)
+        r.tile(&s, [0, 0, 320, 180], [0, 0, 320, 180], true, true, &cancel)
             .is_err()
     );
     assert!(r.targets.is_none());
@@ -1262,11 +1278,12 @@ fn tiles_align_with_full_frame() {
         ..Default::default()
     };
     let full = r.draw(&s, 51).unwrap();
+    r.ensure_targets(1024, 960, Output::Original, [1024, 960]);
     let cut = r
         .tile(
             &s,
             [384, 64, 1024, 960],
-            Output::Original,
+            [384, 64, 1024, 960],
             true,
             true,
             &AtomicBool::new(false),

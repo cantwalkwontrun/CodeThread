@@ -5,9 +5,12 @@ local packaged = vim.fn.fnamemodify(script, ':p:h:h:h:h') .. '/CodeThread.exe'
 local api = vim.api
 local target, automatic, generation = nil, false, 0
 local busy, queued = false, nil
-local function run(args, input)
+local documents = {}
+local function run(args, input, auto)
   if target and busy then
-    queued = {args = args, input = input}
+    if not queued or queued.auto or not auto then
+      queued = {args = args, input = input, auto = auto}
+    end
     return
   end
   local exe = vim.g.codethread_exe or packaged
@@ -29,7 +32,7 @@ local function run(args, input)
         local pending = queued
         queued = nil
         if pending then
-          run(pending.args, pending.input)
+          run(pending.args, pending.input, pending.auto)
           return
         end
       end
@@ -43,7 +46,7 @@ local function run(args, input)
   busy = connected
 end
 
-local function send(lines, newline, first_line)
+local function send(lines, newline, first_line, auto)
   local text = table.concat(lines, '\n')
   if not text:find('%S') then error('Choose a non-empty buffer or selection') end
   local name = vim.fn.expand('%:t')
@@ -53,7 +56,15 @@ local function send(lines, newline, first_line)
     name = 'buffer.' .. (ext or vim.bo.filetype)
   end
   if first_line then name = 'selection-line-' .. first_line .. '.' .. vim.fn.fnamemodify(name, ':e') end
-  run({'--editor-stdin', name}, text .. (newline and '\n' or ''))
+  if target then
+    local buf = api.nvim_get_current_buf()
+    if not documents[buf] then
+      local nonce = table.concat({vim.fn.getpid(), generation, buf, vim.uv.hrtime()}, ':')
+      documents[buf] = vim.fn.sha256(nonce):sub(1, 32)
+    end
+    name = 'ct-doc-' .. documents[buf] .. '/' .. name
+  end
+  run({'--editor-stdin', name}, text .. (newline and '\n' or ''), auto)
 end
 
 api.nvim_create_user_command('CodeThreadBuffer', function()
@@ -94,20 +105,26 @@ api.nvim_create_user_command('CodeThreadConnect', function()
   if not code:match('^%d+%-%x+$') or #code:match('%x+$') ~= 32 then error('Invalid window code') end
   busy, queued = false, nil
   generation = generation + 1
+  documents = {}
   target, automatic = code, false
 end, {})
 api.nvim_create_user_command('CodeThreadDisconnect', function() busy, queued = false, nil; generation = generation + 1; target, automatic = nil, false end, {})
 api.nvim_create_user_command('CodeThreadAuto', function()
   if not target then error('Connect to a CodeThread window first') end
   automatic = not automatic
+  if not automatic and queued and queued.auto then queued = nil end
   vim.notify('CodeThread refresh on save ' .. (automatic and 'enabled' or 'disabled'))
 end, {})
+local refresh = api.nvim_create_augroup('CodeThreadRefresh', {clear=true})
+api.nvim_create_autocmd({'BufWipeout', 'BufFilePost'}, {
+  group = refresh, callback = function(args) documents[args.buf] = nil end,
+})
 api.nvim_create_autocmd('BufWritePost', {
-  group = api.nvim_create_augroup('CodeThreadRefresh', {clear=true}),
+  group = refresh,
   callback = function(args)
     if automatic and target and args.buf == api.nvim_get_current_buf() then
       local lines = api.nvim_buf_get_lines(args.buf, 0, -1, false)
-      if table.concat(lines, '\n'):find('%S') then send(lines, vim.bo[args.buf].endofline) end
+      if table.concat(lines, '\n'):find('%S') then send(lines, vim.bo[args.buf].endofline, nil, true) end
     end
   end,
 })

@@ -136,16 +136,45 @@ def verify_vsix(archive, source, version):
     names = archive.namelist()
     if len(names) != len({n.replace(chr(92), "/").casefold() for n in names}):
         raise ValueError("Duplicate VSIX entries")
-    required = {"extension/package.json", "extension/extension.js", "extension.vsixmanifest"}
-    allowed = required | {"[Content_Types].xml", "extension/icon.png",
-                          "extension/LICENSE.txt", "extension/readme.md"}
-    if set(names) - allowed:
+    assets = {
+        "Microsoft.VisualStudio.Code.Manifest": "extension/package.json",
+        "Microsoft.VisualStudio.Services.Content.Details": "extension/readme.md",
+        "Microsoft.VisualStudio.Services.Content.License": "extension/LICENSE.txt",
+        "Microsoft.VisualStudio.Services.Icons.Default": "extension/icon.png",
+    }
+    required = {"extension/extension.js", "extension.vsixmanifest", "[Content_Types].xml",
+                *assets.values()}
+    if set(names) - required:
         raise ValueError("Unexpected VSIX entries")
     if not required.issubset(names) or archive.testzip():
         raise ValueError("Missing or damaged VSIX entries")
     expected = json.loads((source / "package.json").read_text(encoding="utf8"))
     meta = json.loads(archive.read("extension/package.json"))
-    identity = ET.fromstring(archive.read("extension.vsixmanifest")).find(".//{*}Identity")
+    try:
+        manifest = ET.fromstring(archive.read("extension.vsixmanifest"))
+        types = ET.fromstring(archive.read("[Content_Types].xml"))
+    except ET.ParseError as error:
+        raise ValueError("Damaged VSIX metadata") from error
+    if types.tag != "{http://schemas.openxmlformats.org/package/2006/content-types}Types":
+        raise ValueError("Invalid VSIX content types")
+    extensions = {node.get("Extension", "").lstrip(".").lower()
+                  for node in types.findall("./{*}Default") if node.get("ContentType")}
+    if any(name.rsplit(".", 1)[-1] not in extensions for name in names if name != "[Content_Types].xml"):
+        raise ValueError("Incomplete VSIX content types")
+    entries = manifest.findall("./{*}Assets/{*}Asset")
+    if (len(entries) != len(assets) or
+            {node.get("Type"): node.get("Path") for node in entries} != assets):
+        raise ValueError("Wrong VSIX asset references")
+    if (manifest.findtext("./{*}Metadata/{*}License") != "extension/LICENSE.txt"
+            or manifest.findtext("./{*}Metadata/{*}Icon") != "extension/icon.png"
+            or meta.get("icon") != "icon.png" or expected.get("icon") != meta["icon"]):
+        raise ValueError("Wrong VSIX licence or icon reference")
+    for entry in assets.values():
+        if not archive.getinfo(entry).file_size:
+            raise ValueError(f"Empty VSIX asset {entry}")
+    if archive.read("extension/icon.png") != (source / "icon.png").read_bytes():
+        raise ValueError("VSIX icon differs from staged source")
+    identity = manifest.find("./{*}Metadata/{*}Identity")
     if (meta.get("version") != version or expected.get("version") != version
             or any(meta.get(k) != expected[k] for k in ("name", "publisher", "main"))
             or meta["main"] != "./extension.js" or identity is None

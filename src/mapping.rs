@@ -67,7 +67,54 @@ impl LayoutStats {
         Self { bins, parallel }
     }
 }
+// The editor and renderer must use the same sampling, including focused symbols
+// and the heatmap fallback for projects with no parsed functions.
+fn strand_source(
+    p: &Profile,
+    i: usize,
+    count: usize,
+    focus: Option<usize>,
+    heat: &[f32],
+) -> (usize, usize) {
+    let n = p.modules.len().max(1);
+    let fid = crate::live::function(p, i, count, focus);
+    let f = p.functions.get(fid);
+    let from = if p.functions.is_empty() && heat.len() > count {
+        // Keep the hottest operation in each sector even when the
+        // trace has more distinct operations than visible strands.
+        (i * n / count..(i + 1) * n / count)
+            .max_by(|&a, &b| heat[a].total_cmp(&heat[b]))
+            .unwrap_or(i % n)
+    } else {
+        f.map_or(i % n, |v| v.module)
+    };
+    (fid, from)
+}
 impl Scene {
+    pub(crate) fn repository_samples(&self) -> Vec<usize> {
+        let p = &self.workflow.profile;
+        let mut sampled = vec![0; p.local.repositories.len()];
+        if self.mode == Mode::Obsidian || self.fixed_weave || sampled.is_empty() {
+            return sampled;
+        }
+        let count = self.counts().1 as usize;
+        let heat = if p.functions.is_empty() && p.modules.len() > count {
+            crate::live::heatmap(p, self.live.heat)
+        } else {
+            Vec::new()
+        };
+        let focus = self.live.focus.filter(|&id| id < p.functions.len());
+        for i in 0..count {
+            let (_, from) = strand_source(p, i, count, focus, &heat);
+            if let Some(&repo) = p.local.module_repository.get(from)
+                && let Some(total) = sampled.get_mut(repo)
+            {
+                *total += 1;
+            }
+        }
+        sampled
+    }
+
     pub fn counts(&self) -> (u32, u32) {
         if self.mode == Mode::Obsidian || self.fixed_weave || !self.auto_detail {
             return (self.sections, self.filaments);
@@ -166,18 +213,8 @@ impl Scene {
         let mut highlighted = Vec::new();
         let mut values: Vec<_> = (0..self.filaments as usize)
             .map(|i| {
-                let fid = crate::live::function(p, i, self.filaments as usize, focus);
+                let (fid, from) = strand_source(p, i, self.filaments as usize, focus, &heat);
                 let f = p.functions.get(fid);
-                let from = if p.functions.is_empty() && heat.len() > self.filaments as usize {
-                    // Keep the hottest operation in each sector even when the
-                    // trace has more distinct operations than visible strands.
-                    let count = self.filaments as usize;
-                    (i * n / count..(i + 1) * n / count)
-                        .max_by(|&a, &b| heat[a].total_cmp(&heat[b]))
-                        .unwrap_or(i % n)
-                } else {
-                    f.map_or(i % n, |v| v.module)
-                };
                 let target = targets
                     .get(fid)
                     .copied()
@@ -380,4 +417,35 @@ fn timeline(
         active.truncate(40);
     }
     active
+}
+
+#[test]
+fn mixed_language_repository_samples_match_the_renderer() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for dir in ["a", "b"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join("a/main.rs"), "fn main(){}").unwrap();
+    std::fs::write(root.join("b/task.ps1"), "Write-Output 'hello'").unwrap();
+    let ws = root.join("pair.code-workspace");
+    std::fs::write(&ws, r#"{"folders":[{"path":"a"},{"path":"b"}]}"#).unwrap();
+    let mut scene = Scene {
+        workflow: crate::activity::scan(&ws).unwrap(),
+        mode: Mode::Architectural,
+        auto_detail: true,
+        ..Default::default()
+    };
+    let counts = scene.repository_samples();
+    assert_eq!(counts, [scene.counts().1 as usize, 0]);
+    for (i, n) in counts.into_iter().enumerate() {
+        let mut layout = scene.layout(0.);
+        layout.preview_repository = Some(i);
+        assert_eq!(n, layout.strands().iter().filter(|s| s[2] == 7.).count());
+    }
+    scene.fixed_weave = true;
+    assert_eq!(scene.repository_samples(), [0, 0]);
+    scene.fixed_weave = false;
+    scene.mode = Mode::Obsidian;
+    assert_eq!(scene.repository_samples(), [0, 0]);
 }

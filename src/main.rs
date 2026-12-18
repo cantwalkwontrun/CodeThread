@@ -116,13 +116,13 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
     let mut preflight = false;
     let mut sequence = None;
     enum Action<'a> {
-        Fixed,
         Reverse,
         Set(&'a String, &'a String),
     }
     let mut auth = false;
     let mut mode = None;
     let mut manual = false;
+    let mut fixed = false;
     let mut opt = project::Options::default();
     let mut actions = Vec::new();
     let mut args = args.iter();
@@ -155,7 +155,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
             "--manual-detail" => manual = true,
             "--preflight" => preflight = true,
             "--check-loop" => check = true,
-            "--fixed-weave" => actions.push(Action::Fixed),
+            "--fixed-weave" => fixed = true,
             "--reverse" => actions.push(Action::Reverse),
             _ => actions.push(Action::Set(arg, value()?)),
         }
@@ -165,12 +165,9 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         .map(export::load)
         .transpose()?
         .unwrap_or_default();
+    s.fixed_weave |= fixed;
     for action in actions {
         let (arg, v) = match action {
-            Action::Fixed => {
-                s.fixed_weave = true;
-                continue;
-            }
             Action::Reverse => {
                 s.reverse = true;
                 continue;
@@ -179,15 +176,17 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         };
         let num = || v.parse::<u32>().map_err(|_| format!("Bad number {v}"));
         match arg.as_str() {
-            "--input" if !v.starts_with("https://") => live::apply(
+            "--input" if !v.starts_with("https://") => live::import_source(
                 &mut s,
                 activity::scan_options(Path::new(v), &opt, || false)?,
+                false,
             ),
-            "--input" | "--repo" => live::apply(&mut s, project::remote(v, auth, &opt, || false)?),
+            "--input" | "--repo" => {
+                live::import_source(&mut s, project::remote(v, auth, &opt, || false)?, false)
+            }
             "--trace" => {
                 s.finish.labels.clear();
-                s.workflow = project::trace(Path::new(v), || false)?;
-                s.mode = mapping::Mode::Execution;
+                live::import_source(&mut s, project::trace(Path::new(v), || false)?, false);
             }
             "--mode" => {
                 mode = Some(match v.to_ascii_lowercase().as_str() {
@@ -200,7 +199,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
             }
             "--text" => {
                 s.finish.labels.clear();
-                s.workflow = activity::from_text(v)?;
+                live::import_source(&mut s, activity::from_text(v)?, false);
             }
             "--palette" => {
                 s.palette = palettes::library()
@@ -380,7 +379,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         || check
         || sequence.is_some()
     {
-        let mut r = gpu::Renderer::new()?;
+        let mut r = gpu::Renderer::for_adapter(&s.visual.gpu)?;
         if check {
             println!("{}", export::check_loop(&s, &mut r, cancel)?);
         }

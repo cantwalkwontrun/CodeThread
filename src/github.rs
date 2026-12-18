@@ -532,6 +532,9 @@ impl Studio {
         }
     }
     pub(super) fn import_git(&mut self, ctx: &Context) {
+        if self.review_key() {
+            return;
+        }
         if self.picker.unavailable() {
             self.note(Err(
                 "Choose an available release or the default branch before importing.".into(),

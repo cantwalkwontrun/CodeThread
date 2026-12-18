@@ -123,6 +123,18 @@ fn original_effects_load_and_extend() {
     crate::export::save(&file, &scene).unwrap();
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(doc["version"], 3);
+    let rolled = dir.path().join("randomised.json");
+    let mut randomised = scene.clone();
+    randomised.finish.fx.foundation[0] = 0.3;
+    randomised.finish.fx.rebuild();
+    crate::export::save(&rolled, &randomised).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rolled).unwrap()).unwrap();
+    assert_eq!(saved["version"], 4);
+    assert_eq!(
+        crate::export::load(&rolled).unwrap().finish,
+        randomised.finish
+    );
     assert_eq!(crate::export::load(&file).unwrap().finish, scene.finish);
     let mut f: Effects =
         serde_json::from_str(r#"{"enabled":true,"levels":[0,0,0.21,0.84,0.38,0.08,0.36]}"#)
@@ -172,6 +184,16 @@ impl Effects {
                 }
             }
         }
+    }
+    pub fn level(&self, i: usize) -> f32 {
+        if self.dormant() { 0. } else { self.levels[i] }
+    }
+    pub fn look_can_roll(&self, index: usize, locks: &crate::locks::Locks, group: bool) -> bool {
+        LOOKS[index].1.iter().enumerate().any(|(i, v)| {
+            *v > 0.
+                && !locks.locked(crate::locks::Field::FxLevel(i))
+                && (group || self.overrides & (1 << i) == 0)
+        })
     }
     pub fn dormant(&self) -> bool {
         !self.enabled
@@ -357,6 +379,15 @@ impl Labels {
         }
         let a = &old.profile;
         let b = &new.profile;
+        if a.local.editor_document != b.local.editor_document
+            || a.local.remote_sources != b.local.remote_sources
+            || a.local.url != b.local.url
+            || a.local.roots != b.local.roots && !a.local.paths.is_empty()
+        {
+            self.unresolved.append(&mut self.pins);
+            self.source = new.fingerprint;
+            return;
+        }
         if self.source == new.fingerprint
             && (a.local.paths.is_empty()
                 || (a.local.paths == b.local.paths
@@ -863,18 +894,23 @@ impl Diagram {
         &self,
         cfg: &Labels,
         data: &mut [u8],
-        y: u32,
+        [y, strip_rows]: [u32; 2],
         bpp: usize,
         hdr: bool,
         crop: Option<[u32; 4]>,
     ) -> Result<(), String> {
-        let width = self.width as usize;
-        let rows = data.len() / (width * bpp);
+        // Retain the full export's label raster grid but composite only pixels
+        // inside the compact intersection of this strip and the proof.
+        let [cx, cy, cw, ch] = crop.unwrap_or([0, y, self.width as u32, strip_rows]);
+        let rows = strip_rows as usize;
+        let first = y.max(cy);
+        let last = (y + strip_rows).min(cy + ch);
+        debug_assert_eq!(data.len(), (last - first) as usize * cw as usize * bpp);
         for top in (0..rows).step_by(256) {
             let h = (rows - top).min(256);
             // Preserve the export's rasterisation boundaries for exact crop parity.
             let y0 = y + top as u32;
-            if crop.is_some_and(|[_, cy, _, ch]| y0 >= cy + ch || y0 + h as u32 <= cy) {
+            if y0 >= last || y0 + h as u32 <= first {
                 continue;
             }
             for (start, end) in self.spans(
@@ -884,17 +920,21 @@ impl Diagram {
             ) {
                 for left in (start..end).step_by(2048) {
                     let w = (end - left).min(2048);
-                    if crop.is_some_and(|[cx, _, cw, _]| {
-                        left >= (cx + cw) as usize || left + w <= cx as usize
-                    }) {
+                    let x0 = left.max(cx as usize);
+                    let x1 = (left + w).min((cx + cw) as usize);
+                    if x0 >= x1 {
                         continue;
                     }
                     let mut pix = sk::Pixmap::new(w as u32, h as u32)
                         .ok_or("Diagram buffer allocation failed")?;
                     self.paint(cfg, &mut pix, [left as u32, y + top as u32]);
                     for (i, row) in pix.data().chunks_exact(w * 4).enumerate() {
-                        let offset = ((top + i) * width + left) * bpp;
-                        for (fg, bg) in row
+                        let row_y = y0 + i as u32;
+                        if !(first..last).contains(&row_y) {
+                            continue;
+                        }
+                        let offset = (((row_y - first) * cw) as usize + x0 - cx as usize) * bpp;
+                        for (fg, bg) in row[(x0 - left) * 4..(x1 - left) * 4]
                             .as_chunks::<4>()
                             .0
                             .iter()
@@ -1156,4 +1196,25 @@ fn crowded_labels_fit_canvas_and_inline_elbow_is_distinct() {
         }
         assert!(diagram.elbow(&s.finish.labels) > 0.);
     }
+}
+
+#[test]
+fn linked_projects_cannot_share_pin_identity_by_filename() {
+    let mut s = Scene::default();
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    for dir in [&a, &b] {
+        std::fs::write(dir.path().join("main.rs"), "fn main(){}").unwrap();
+    }
+    crate::live::apply(&mut s, crate::activity::scan(a.path()).unwrap());
+    s.finish.labels.source = s.workflow.fingerprint;
+    let mut pin = Pin::generated(&s.workflow.profile, 0, Some(0)).unwrap();
+    pin.caption = "Internal project A".into();
+    s.finish.labels.pins.push(pin);
+    std::fs::write(a.path().join("main.rs"), "// edit\nfn main(){}").unwrap();
+    crate::live::map_workflow(&mut s, crate::activity::scan(a.path()).unwrap());
+    assert_eq!(s.finish.labels.pins.len(), 1);
+    crate::live::map_workflow(&mut s, crate::activity::scan(b.path()).unwrap());
+    assert!(s.finish.labels.pins.is_empty());
+    assert_eq!(s.finish.labels.unresolved.len(), 1);
 }

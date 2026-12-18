@@ -106,6 +106,39 @@ pub struct Snapshot {
     pub path: String,
     pub data: Option<String>,
 }
+impl Snapshot {
+    // This opaque tag is only a live remapping key. Never feed it to the parser,
+    // use it for authentication or incorporate it into saved scene geometry.
+    fn tagged(&self) -> Option<(&str, &str)> {
+        let (id, name) = self.path.strip_prefix("ct-doc-")?.split_once('/')?;
+        (id.len() == 32
+            && id.bytes().all(|c| c.is_ascii_hexdigit())
+            && !name.is_empty()
+            && !name.contains(['/', '\\']))
+        .then_some((name, id))
+    }
+
+    fn identify(&mut self) -> Result<(), String> {
+        if self.data.is_some() && self.tagged().is_none() {
+            // Older integrations only send a basename. Never assume that
+            // consecutive buffers called "buffer.rs" are the same document.
+            let mut id = [0; 16];
+            getrandom::fill(&mut id).map_err(|e| e.to_string())?;
+            let name = self
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("buffer");
+            self.path = format!("ct-doc-{:032x}/{name}", u128::from_ne_bytes(id));
+        }
+        Ok(())
+    }
+
+    pub fn document(&self) -> (&str, &str) {
+        self.tagged().expect("receiver identifies buffer snapshots")
+    }
+}
 pub struct Receiver {
     pub token: String,
     port: u16,
@@ -156,8 +189,9 @@ impl Receiver {
                 let mut bytes = vec![];
                 if let Ok(n) = (&mut stream).take(MAX * 6 + 65536).read_to_end(&mut bytes)
                     && n > 0
-                    && let Ok(item) = serde_json::from_slice::<Snapshot>(&bytes)
+                    && let Ok(mut item) = serde_json::from_slice::<Snapshot>(&bytes)
                     && item.data.as_ref().is_none_or(|v| v.len() <= MAX as usize)
+                    && item.identify().is_ok()
                     && !stop.load(Ordering::Acquire)
                 {
                     *last.lock().unwrap() = Some(item);
@@ -212,7 +246,31 @@ fn selected_window() {
     )
     .unwrap();
     assert!(b.take().is_none());
-    assert_eq!(a.take().unwrap().path, "demo.rs");
+    assert_eq!(a.take().unwrap().document().0, "demo.rs");
+}
+
+#[test]
+fn document_ids_are_stable_only_for_tagged_buffers() {
+    let mut a = Snapshot {
+        path: "buffer.rs".into(),
+        data: Some(String::new()),
+    };
+    let mut b = Snapshot {
+        path: a.path.clone(),
+        data: a.data.clone(),
+    };
+    a.identify().unwrap();
+    b.identify().unwrap();
+    assert_ne!(a.document().1, b.document().1);
+    b.path = a.path.clone();
+    b.identify().unwrap();
+    assert_eq!(a.document(), b.document());
+    let mut project = Snapshot {
+        path: "project".into(),
+        data: None,
+    };
+    project.identify().unwrap();
+    assert_eq!(project.path, "project");
 }
 #[test]
 fn reader_stops() {

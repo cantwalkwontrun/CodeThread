@@ -1,5 +1,6 @@
 const vscode = require('vscode');
 const fs = require('node:fs');
+const { randomBytes } = require('node:crypto');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -23,11 +24,18 @@ function activate(context) {
     vscode.commands.registerCommand('codethread.' + key, () => f().catch(error))
   );
   let target, automatic = false, generation = 0;
-  let busy = false, queued;
+  let busy = false, queued, autoVersion = 0;
+  let documents = new WeakMap();
+  function snapshotName(doc, name) {
+    if (!target) return name;
+    if (!documents.has(doc)) documents.set(doc, randomBytes(16).toString('hex'));
+    return 'ct-doc-' + documents.get(doc) + '/' + name;
+  }
   register('connect', async () => {
     const code = await vscode.window.showInputBox({prompt:'Paste the code copied by Activity → IDEs → Enable IDE refresh', password:true});
     if (!code) return;
     if (!/^\d{1,5}-[a-f0-9]{32}$/.test(code.trim())) throw Error('Invalid window code');
+    documents = new WeakMap();
     generation++; busy = false; queued = undefined; target = code.trim(); automatic = false;
     vscode.window.showInformationMessage('CodeThread window selected. Send a buffer, selection or project.');
   });
@@ -35,15 +43,17 @@ function activate(context) {
   register('auto', async () => {
     if (!target) throw Error('Connect to a CodeThread window first.');
     automatic = !automatic;
+    autoVersion++;
+    if (!automatic && queued?.auto !== undefined) queued = undefined;
     vscode.window.showInformationMessage('CodeThread refresh on save ' + (automatic ? 'enabled for the active editor' : 'disabled'));
   });
-  async function open(args, source, requested = generation) {
+  async function open(args, source, requested = generation, auto) {
     if (requested !== generation) return;
     const destination = target;
     // One helper at a time per connection. A newer snapshot replaces any
     // unsent one, including during the first executable picker.
     if (destination && busy) {
-      queued = { args, source };
+      if (!queued || queued.auto !== undefined || auto === undefined) queued = { args, source, auto };
       return;
     }
     busy = !!destination;
@@ -55,7 +65,7 @@ function activate(context) {
       const next = queued;
       queued = undefined;
       if (next) {
-        open(next.args, next.source, requested).catch(error);
+        open(next.args, next.source, requested, next.auto).catch(error);
       } else if (failure) {
         automatic = false;
         error(failure);
@@ -64,7 +74,7 @@ function activate(context) {
     try {
       const saved = context.globalState.get('exe');
       const exe = saved && fs.existsSync(saved) ? saved : await pick();
-      if (requested !== generation) return;
+      if (requested !== generation || (auto !== undefined && (!automatic || auto !== autoVersion))) return;
       if (!exe) { queued = undefined; return; }
       if (destination && queued) return;
       if (destination) args = ['--refresh', destination, ...args];
@@ -105,14 +115,14 @@ function activate(context) {
       const source = id === 'selection'
         ? 'selection-line-' + (editor.selection.start.line + 1) + path.extname(name)
         : name;
-      await open(['--editor-stdin', source], text);
+      await open(['--editor-stdin', snapshotName(doc, source)], text);
     });
   }
   if (vscode.workspace.onDidSaveTextDocument) context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument(doc => {
       if (!automatic || !target || doc !== vscode.window.activeTextEditor?.document) return;
       const source = doc.getText();
-      if (source.trim()) open(['--editor-stdin', bufferName(doc)], source).catch(error);
+      if (source.trim()) open(['--editor-stdin', snapshotName(doc, bufferName(doc))], source, generation, autoVersion).catch(error);
     })
   );
   register('project', async () => {

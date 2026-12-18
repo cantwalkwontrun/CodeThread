@@ -284,7 +284,7 @@ impl Workflow {
 }
 struct Analyzer {
     nested: std::collections::HashMap<std::path::PathBuf, usize>,
-    checkouts: std::collections::HashMap<Option<std::path::PathBuf>, usize>,
+    checkouts: std::collections::HashMap<std::path::PathBuf, usize>,
     scope: usize,
     index: Index,
     wf: Workflow,
@@ -317,7 +317,7 @@ impl Analyzer {
     fn repository(&mut self, name: String, path: Option<std::path::PathBuf>) -> usize {
         let local = &mut self.index.profile.local;
         let id = local.repositories.len();
-        let checkout = *self.checkouts.entry(path).or_insert(id);
+        let checkout = path.map_or(id, |p| *self.checkouts.entry(p).or_insert(id));
         local.repositories.push(crate::structure::Repository {
             name,
             checkout,
@@ -547,6 +547,14 @@ fn skip_reason(key: &str, opt: &project::Options, rules: &Rules, dir: bool) -> &
         "Outside source scope · build, generated or non-code item"
     }
 }
+fn rust_bin(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+}
 fn code_path(path: &Path, vendor: bool) -> bool {
     let name = path
         .file_name()
@@ -556,8 +564,10 @@ fn code_path(path: &Path, vendor: bool) -> bool {
     if !vendor && path.iter().any(vendor_folder) {
         return false;
     }
-    if path.parent().is_some_and(|d| d.iter().any(|c| c == "bin"))
-        && !(name.ends_with(".rs") && path.ancestors().any(|d| d.ends_with("src/bin")))
+    if path
+        .parent()
+        .is_some_and(|d| d.iter().any(|c| c.eq_ignore_ascii_case("bin")))
+        && !(name.ends_with(".rs") && path.ancestors().any(rust_bin))
     {
         return false;
     }
@@ -656,6 +666,8 @@ fn code_path(path: &Path, vendor: bool) -> bool {
         )
 }
 fn omit(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let name = lower.as_str();
     matches!(
         name,
         ".git"
@@ -818,7 +830,12 @@ pub(crate) fn archives(
                 continue;
             };
             let key = path.to_string_lossy().replace('\\', "/");
-            if file.size() > 128 * 1024 * 1024 && !(opt.ignore && path.ends_with(".gitignore")) {
+            if file.size() > 128 * 1024 * 1024
+                && !(opt.ignore
+                    && path
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(".gitignore")))
+            {
                 a.wf.skipped += 1;
                 let name = format!("{prefix}{key}");
                 a.index
@@ -833,7 +850,11 @@ pub(crate) fn archives(
             if total > 1024 * 1024 * 1024 {
                 return Err("ZIP exceeds 1 GiB uncompressed.".into());
             }
-            if opt.ignore && path.ends_with(".gitignore") {
+            if opt.ignore
+                && path
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(".gitignore"))
+            {
                 ignore_files.push((path.components().count(), path, i));
             }
             files.push((key, i));
@@ -906,7 +927,12 @@ fn collect_files(
     let mut rules = Rules::new();
     let mut it = walkdir::WalkDir::new(base)
         .follow_links(false)
-        .sort_by_key(|e| (e.file_name() != ".gitignore", e.file_name().to_owned()))
+        .sort_by_key(|e| {
+            (
+                !e.file_name().eq_ignore_ascii_case(".gitignore"),
+                e.file_name().to_owned(),
+            )
+        })
         .into_iter();
     while let Some(item) = it.next() {
         if cancel() {
@@ -922,7 +948,7 @@ fn collect_files(
             e.path().strip_prefix(base).unwrap_or(e.path())
         };
         let key = path.to_string_lossy().replace('\\', "/");
-        if e.depth() > 1 && e.file_name() == ".git" {
+        if e.depth() > 1 && e.file_name().eq_ignore_ascii_case(".git") {
             let parent = e.path().parent().unwrap();
             let id = a.repository(
                 path.parent().unwrap().display().to_string(),
@@ -935,7 +961,7 @@ fn collect_files(
                 || e.file_type().is_symlink()
                 || (e.file_type().is_dir()
                     && ((!opt.include_vendor && vendor_folder(e.file_name()))
-                        || (e.file_name() == "bin" && !path.ends_with("src/bin"))
+                        || (e.file_name().eq_ignore_ascii_case("bin") && !rust_bin(path))
                         || excluded_as(path, &rules, true))))
         {
             let suffix = if e.file_type().is_dir() {
@@ -959,7 +985,7 @@ fn collect_files(
         if !e.file_type().is_file() {
             continue;
         }
-        if opt.ignore && e.file_name() == ".gitignore" {
+        if opt.ignore && e.file_name().eq_ignore_ascii_case(".gitignore") {
             let content = ignore_text(std::fs::File::open(e.path()).map_err(|e| e.to_string())?)?;
             rule(&mut rules, path, &content)?;
         }
@@ -1315,7 +1341,7 @@ fn workspace_calls_respect_checkout_boundaries() {
     let ws = root.join("test.code-workspace");
     fs::write(&ws, r#"{"folders":[{"path":"a"},{"path":"b"}]}"#).unwrap();
     assert_eq!(scan(&ws).unwrap().profile.links.len(), 1);
-    fs::create_dir(root.join("b/.git")).unwrap();
+    fs::create_dir(root.join("b/.GIT")).unwrap();
     assert!(scan(&ws).unwrap().profile.links.is_empty());
     let w = scan(root).unwrap();
     assert!(w.profile.links.is_empty());
@@ -1414,6 +1440,55 @@ fn exclusions_distinguish_builtin_and_ignore_rules() {
                 reasons.get("skip.rs").copied(),
                 ignore.then_some("Excluded by .gitignore")
             );
+        }
+    }
+}
+
+#[test]
+fn standalone_workspace_scopes_and_case_variants() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("a/Build")).unwrap();
+    fs::create_dir(root.join("b")).unwrap();
+    let ws = root.join("fixture.code-workspace");
+    fs::write(&ws, r#"{"folders":[{"path":"a"},{"path":"b"}]}"#).unwrap();
+    fs::write(root.join("a/main.rs"), "fn main(){run()}").unwrap();
+    fs::write(root.join("b/lib.rs"), "fn run(){}").unwrap();
+    fs::write(root.join("a/Build/output.cs"), "class Output {}").unwrap();
+    fs::write(root.join("a/.ENV.local.py"), "pass").unwrap();
+    let w = scan(&ws).unwrap();
+    assert_eq!(w.profile.local.paths.len(), 2);
+    assert!(w.profile.links.is_empty());
+    fs::write(root.join("a/.GITIGNORE"), "ignored.rs\n").unwrap();
+    fs::write(root.join("a/ignored.rs"), "fn extra(){}").unwrap();
+    let filtered = scan_options(
+        &ws,
+        &project::Options {
+            ignore: true,
+            ..Default::default()
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(filtered.profile.local.paths.len(), 2);
+}
+#[test]
+fn emitted_typescript_paths_prefer_literal_then_source() {
+    for (ext, src) in [("js", "ts"), ("mjs", "mts"), ("cjs", "cts")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(format!("helper.{src}")), "export const x=1;").unwrap();
+        std::fs::write(
+            root.join("main.TS"),
+            format!("import {{ x }} from './helper.{ext}'; console.log(x);"),
+        )
+        .unwrap();
+        for suffix in [src, ext] {
+            std::fs::write(root.join(format!("helper.{suffix}")), "export const x=1;").unwrap();
+            let w = scan(root).unwrap();
+            let e = w.profile.edges.iter().find(|e| e.imports > 0).unwrap();
+            assert_eq!(w.profile.local.paths[e.to], format!("helper.{suffix}"));
         }
     }
 }

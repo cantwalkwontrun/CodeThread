@@ -83,7 +83,7 @@ impl Animation {
         p - f64::from(self.ramp) * (TAU * p).sin() / TAU
     }
     pub(crate) fn key_frames(&self, phase: f64, n: u32, reverse: bool) -> (u32, u32) {
-        let nearest = |t: f64| ((t * n as f64).round() as u32).min(n - 1);
+        let nearest = |t: f64| ((t * n as f64).round() as u32) % n;
         let frame = nearest(self.inverse(phase));
         (
             nearest(phase),
@@ -184,7 +184,7 @@ pub fn param(s: &Scene, i: usize) -> (String, f64, f64, f64) {
             format!("Effects · {}", crate::finish::CONTROLS[i - 145]),
             0.,
             1.,
-            s.finish.fx.levels[i - 145] as f64,
+            s.finish.fx.level(i - 145) as f64,
         ),
         132..=143 => {
             let axis = (i - 132) % 4;
@@ -257,6 +257,9 @@ fn write(s: &mut Scene, i: usize, v: f32) {
 pub fn evaluate(source: &Scene, phase: impl Into<f64>) -> Scene {
     evaluate_with_events(source, phase.into()).0
 }
+pub(crate) fn pilot_camera(pilot: f32) -> [f32; 3] {
+    [42. * pilot, 19. * pilot, 0.14 * pilot]
+}
 pub(crate) fn evaluate_with_events(
     source: &Scene,
     phase: f64,
@@ -270,7 +273,10 @@ pub(crate) fn evaluate_with_events(
         s.camera.view = s.camera.recorded(p);
         s.camera.replay = false;
     }
-    if !s.camera.automate && a.tracks.iter().any(|t| (23..=25).contains(&t.channel)) {
+    if !s.camera.automate
+        && (a.pilot > 0. || a.tracks.iter().any(|t| (23..=25).contains(&t.channel)))
+    {
+        s.camera.cycles = 1;
         s.camera.automate = true;
         s.camera.sweep = 0.;
         s.camera.lift = 0.;
@@ -279,9 +285,7 @@ pub(crate) fn evaluate_with_events(
     }
     if a.pilot > 0. {
         s.camera.automate = true;
-        s.camera.sweep = 42. * a.pilot;
-        s.camera.lift = 19. * a.pilot;
-        s.camera.push = 0.14 * a.pilot;
+        [s.camera.sweep, s.camera.lift, s.camera.push] = pilot_camera(a.pilot);
     }
     for tr in a.tracks.iter() {
         if !tr.keys.is_empty() {
@@ -379,4 +383,41 @@ fn key_seek_uses_nearest_frame_before_reversing() {
         assert_eq!(animation.key_frames(p, 10, true).1, 7);
         assert_eq!(animation.key_frames(0., 10, true).1, 0);
     }
+}
+
+#[test]
+fn disabled_turns_and_dormant_effects_stay_inactive() {
+    let mut s = Scene {
+        seconds: 1,
+        fps: 12,
+        ..Default::default()
+    };
+    assert_eq!(param(&s, 145).3, 0.);
+    for reverse in [false, true] {
+        assert_eq!(s.animation.key_frames(0.99, 10, reverse), (0, 0));
+    }
+    s.camera.turns = 8;
+    s.camera.automate = false;
+    s.animation.pilot = 0.01;
+    assert_eq!(evaluate(&s, 0.0625).camera.turns, 0);
+    s.finish.fx.set_weight(5, 1.);
+    assert!(s.sampling_hint().is_some());
+    let constant = |channel, value| Track {
+        channel,
+        ease: Default::default(),
+        keys: vec![[0., value]],
+    };
+    for channel in [144, 154] {
+        s.animation.tracks = Arc::new(vec![constant(channel, 0.)]);
+        assert!(s.sampling_hint().is_none());
+    }
+    s.animation.tracks = Default::default();
+    s.fps = 24;
+    assert!(s.sampling_hint().is_none());
+    s.animation.pilot = 0.;
+    s.mute_motion = false;
+    s.auto_cycles = 12;
+    s.auto_motion = 0.;
+    s.animation.tracks = Arc::new(vec![constant(14, 1.)]);
+    assert!(s.sampling_hint().is_some());
 }

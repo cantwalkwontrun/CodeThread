@@ -194,7 +194,7 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
 }
 enum ResultKind {
     Thumb(PathBuf, ColorImage),
-    Loaded(Box<Scene>, PathBuf),
+    Loaded(Box<Scene>, PathBuf, Option<std::fs::File>),
     SceneSaved(PathBuf, Box<Scene>),
     Preview(Workflow),
     Discovery(github::Discovery),
@@ -430,7 +430,7 @@ pub(crate) mod controls_index {
         BUNDLE:"Square bundle",Shape,"Shape"; SCALE:"Scale",Shape,"Shape"; VOLUME:"Volume",Shape,"Shape";
         FACETS:"Faceting",Shape,"Shape"; TWIST:"Twist",Shape,"Shape"; SPLIT:"Stream split",Shape,"Shape";
         POINT:"Point",Shape,"Control points"; FAMILY:"Geometry family",Shape,"Lens";
-        TAPER:"Taper",Shape,"Lens"; CONTRAST:"Contrast",Shape,"Lens"; APERTURE:"Aperture",Shape,"Lens";
+        TAPER:"Taper",Light,"Light"; CONTRAST:"Contrast",Light,"Light"; APERTURE:"Aperture",Shape,"Lens";
         FOCUS:"Focus depth",Shape,"Lens"; SHUTTER:"Shutter °",Shape,"Lens"; AA:"Supersampling",Shape,"Lens";
         BUDGET:"MiB per renderer",Shape,"GPU"; FIT:"Fit projected strands inside frame",Shape,"Lens";
         THREAD:"Thread width",Light,"Light"; LIGHT:"Exposure",Light,"Light"; BLOOM:"Bloom",Light,"Light"; ENERGY:"Pulse energy",Light,"Light";
@@ -701,27 +701,7 @@ impl Studio {
         });
     }
     fn map_import(scene: &mut Scene, w: Workflow, refresh: bool) {
-        let old = scene.mode;
-        let keep = refresh && old.reason(&w.profile).is_none();
-        let prose = w.profile.recorded == 0
-            && w.profile.parsed == 0
-            && w.files <= 1
-            && w.profile.local.roots.is_empty();
-        if scene.mode == Mode::Obsidian
-            && (scene.sections, scene.filaments) != (ORIGINAL.sections, ORIGINAL.filaments)
-        {
-            scene.auto_detail = false;
-        }
-        if refresh {
-            crate::live::map_workflow(scene, w);
-        } else {
-            crate::live::apply(scene, w);
-        }
-        if keep {
-            scene.mode = old;
-        } else if prose {
-            scene.mode = Mode::Obsidian;
-        }
+        crate::live::import_source(scene, w, refresh);
     }
     fn preview_import(&self) -> Option<&Workflow> {
         self.pending.as_ref().filter(|_| self.take.is_none())
@@ -811,13 +791,17 @@ impl Studio {
                     );
                     self.note(Ok("Thumbnail ready".into()));
                 }
-                Ok(Ok(ResultKind::Loaded(s, path))) => self.loaded(*s, path),
+                Ok(Ok(ResultKind::Loaded(s, path, lease))) => self.loaded(*s, path, lease),
                 Ok(Ok(ResultKind::SceneSaved(path, snapshot))) => {
                     self.desk.thumbs.remove(&path);
                     self.recovered = false;
                     self.baseline = *snapshot;
-                    self.remember(path.clone());
-                    self.note(Ok(format!("Scene saved to {}", path.display())));
+                    let message = format!("Scene saved to {}", path.display());
+                    let status = match self.remember(path.clone()) {
+                        Ok(()) => Ok(message),
+                        Err(e) => Err(format!("{message}. Preferences could not be saved. {e}")),
+                    };
+                    self.note(status);
                     self.saved = Some(path);
                 }
                 Ok(Ok(ResultKind::Proof(image, scene, frame))) => {
@@ -914,24 +898,43 @@ impl Studio {
         self.page = Page::Animate;
         self.desk.focus = false;
         self.note(Err(
-            "Apply or cancel the key in Animate before saving or exporting.".into(),
+            "Apply or cancel the key in Animate before importing, saving or exporting.".into(),
         ));
         true
     }
+    fn export_blocker(&self) -> Option<&str> {
+        if self.desk.has_draft() {
+            Some("Apply or cancel the draft key in Animate before exporting.")
+        } else if self.batch.active() {
+            Some("Wait for the render queue to finish.")
+        } else if self.job.is_some() {
+            Some("Wait for the current job to finish.")
+        } else if self.rate_error.is_some() {
+            Some("Correct the frame rate in Output.")
+        } else if self.stale_import() {
+            Some("Refresh or discard the outdated preview in Activity.")
+        } else if self.take.is_some() {
+            Some("Finish the camera recording first.")
+        } else {
+            None
+        }
+    }
     fn export_ready(&self) -> bool {
-        !self.batch.active()
+        self.export_blocker().is_none()
+    }
+    fn gallery_visible(&self) -> bool {
+        self.page == Page::Library
+            && self.desk.compare
+            && !self.cinema
             && self.job.is_none()
-            && self.rate_error.is_none()
-            && !self.stale_import()
-            && !self.desk.has_draft()
-            && self.take.is_none()
+            && self.pending.is_none()
     }
     fn displayed_frame(&self, full: &Scene) -> Option<u32> {
         let (index, size) = self.displayed?;
         let old = self.presented.as_ref()?;
         if self.texture.is_none()
             || self.preview_error.is_some()
-            || self.page == Page::Library && self.desk.compare
+            || self.gallery_visible()
             || size != [full.width, full.height]
             || !Arc::ptr_eq(&old.workflow.profile, &full.workflow.profile)
         {
@@ -1092,12 +1095,25 @@ impl Studio {
             if ui.button(label).on_hover_text(tip).clicked() {
                 self.toggle(ui.ctx());
             }
+            let blocker = self.export_blocker();
+            let png_hint = blocker
+                .unwrap_or(if self.gallery_visible() {
+                    "Close Show gallery or export a single variation."
+                } else {
+                    "Wait for a valid preview frame."
+                })
+                .to_owned();
+            let movie_hint = blocker
+                .map(str::to_owned)
+                .or_else(|| source.video_ready().err())
+                .unwrap_or_default();
             ui.add_enabled_ui(self.export_ready(), |ui| {
                 if ui
                     .add_enabled(
                         source.validate().is_ok() && self.displayed_frame(&source).is_some(),
                         Button::new("Save PNG"),
                     )
+                    .on_disabled_hover_text(png_hint)
                     .on_hover_text(format!(
                         "Save displayed frame {}",
                         self.displayed_frame(&source).unwrap_or_default()
@@ -1112,9 +1128,7 @@ impl Studio {
                         Button::new(RichText::new(export).strong().color(INK)).fill(MINT),
                     )
                     .on_hover_text("Render the animation using the current output settings.")
-                    .on_disabled_hover_text(
-                        "Render the animation using the current output settings.",
-                    )
+                    .on_disabled_hover_text(movie_hint)
                     .clicked()
                 {
                     self.render(ui.ctx(), true);
@@ -1370,6 +1384,7 @@ impl Studio {
         let pick = Self::background_controls(ui, s, &mut self.palettes);
         ui.separator();
         title(ui, "MATERIAL");
+        crate::visual::material(ui, &mut s.visual, &mut self.prefs.locks);
         self.prefs.locks.slider(
             ui,
             Field::Thread,
@@ -1666,7 +1681,7 @@ impl Studio {
         }
         if w.files > 0 {
             ui.collapsing("Files, links and coverage", |ui| {
-                Self::details(ui, w, &mut self.filter);
+                Self::details(ui, &self.scene, &mut self.filter);
             })
             .header_response
             .on_hover_text("Review included files, excluded paths and inferred source links.");
@@ -1886,6 +1901,7 @@ impl Studio {
         ui.add_enabled_ui(
             self.job.is_none() || (self.page == Page::Queue && self.batch.active()),
             |ui| {
+                if self.desk.has_draft() && self.page!=Page::Animate && ui.button("Review draft in Animate").on_hover_text("Apply or cancel this key to enable export.").clicked(){self.page=Page::Animate;}
                 if self.page != Page::Motion || self.motion_tab == 0 {
                     self.prefs.locks.section_button(ui, self.page);
                 }
@@ -2039,6 +2055,7 @@ impl Studio {
             .as_ref()
             .is_some_and(|old| !Arc::ptr_eq(&old.workflow.profile, &source.workflow.profile))
         {
+            self.cache = None;
             self.texture = None;
             self.presented = None;
             self.displayed = None;
@@ -2047,16 +2064,10 @@ impl Studio {
             self.draw_texture(ui);
             return;
         }
-        if self.page != Page::Library || !self.desk.compare || self.cinema || self.pending.is_some()
-        {
+        if !self.gallery_visible() {
             self.desk.leave_gallery();
         }
-        if self.page == Page::Library
-            && self.desk.compare
-            && !self.cinema
-            && self.job.is_none()
-            && self.pending.is_none()
-        {
+        if self.gallery_visible() {
             self.gallery(ui);
             return;
         }
@@ -2382,13 +2393,16 @@ impl Studio {
             && free
             && self.pending.is_none()
             && !self.cinema
+            && !self.desk.has_draft()
             && let Some(item) = self.receiver.as_ref().and_then(|r| r.take())
         {
             self.source_tab = 4;
             let opt = self.import_options();
             self.import(&ctx, move |_, c| {
-                let w = if let Some(data) = item.data {
-                    let mut w = activity::from_buffer(&data, &item.path)?;
+                let w = if let Some(ref data) = item.data {
+                    let (name, doc) = item.document();
+                    let mut w = activity::from_buffer(data, name)?;
+                    Arc::make_mut(&mut w.profile).local.editor_document = Some(doc.to_owned());
                     Arc::make_mut(&mut w.profile).local.source_title = format!(
                         "Editor · {}",
                         std::path::Path::new(&item.path)
@@ -2404,7 +2418,9 @@ impl Studio {
                 };
                 Ok(ResultKind::Preview(w))
             });
-            self.loading_refresh = true;
+            self.loading_refresh = self.scene.workflow.files > 0
+                || self.scene.mode != Mode::Obsidian
+                || self.scene.fixed_weave;
         }
         if !self.cinema {
             if !self.desk.focus {
@@ -3462,4 +3478,67 @@ mod tests {
         h.step();
         assert!(h.query_by_label("Export MP4").is_none());
     }
+}
+
+#[test]
+fn suspended_import_discard_reissues_preview() {
+    let _guard = crate::gpu::test_adapter();
+    let mut app = Studio::new().unwrap();
+    app.playing = false;
+    app.desk.suspend = true;
+    let ctx = Context::default();
+    let render = |app: &mut Studio, focused: bool| {
+        let _ = ctx.run_ui(
+            RawInput {
+                focused,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 270.))),
+                ..Default::default()
+            },
+            |ui| app.preview(ui),
+        );
+    };
+    render(&mut app, true);
+    assert!(app.texture.is_some());
+    app.stamp = Some(app.stamp());
+    app.pending = Some(crate::activity::from_text("new project").unwrap());
+    render(&mut app, false);
+    assert!(app.texture.is_none() && app.cache.is_none());
+    app.discard_import();
+    render(&mut app, true);
+    assert!(app.texture.is_some());
+    app.page = Page::Library;
+    app.desk.compare = true;
+    app.pending = Some(crate::activity::from_text("a third project").unwrap());
+    render(&mut app, true);
+    assert!(app.displayed_frame(&app.render_scene()).is_some());
+}
+#[test]
+fn pins_follow_edits_only_in_same_editor_document() {
+    let source = |id: &str, code: &str| {
+        let mut w = crate::activity::from_buffer(code, "buffer.rs").unwrap();
+        Arc::make_mut(&mut w.profile).local.editor_document = Some(id.to_string());
+        w
+    };
+    let mut s = Scene::default();
+    let code = "fn main(){}\n";
+    Studio::map_import(&mut s, source("a", code), false);
+    assert_eq!(s.mode, Mode::Architectural);
+    s.finish.labels.enabled = true;
+    s.finish.labels.source = s.workflow.fingerprint;
+    for function in [None, Some(0)] {
+        s.finish.labels.pins.push(crate::finish::Pin {
+            module: 0,
+            function,
+            caption: "Internal A".into(),
+            detail: "Detail A".into(),
+            side: 0,
+            offset: 0.,
+        });
+    }
+    Studio::map_import(&mut s, source("a", "\nfn main(){}\n"), true);
+    assert_eq!(s.finish.labels.pins.len(), 2);
+    Studio::map_import(&mut s, source("b", "\nfn main(){}\n"), true);
+    assert!(s.finish.labels.pins.is_empty());
+    assert_eq!(s.finish.labels.unresolved.len(), 2);
+    s.validate().unwrap();
 }

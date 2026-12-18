@@ -2,6 +2,41 @@ use super::*;
 #[derive(Clone)]
 struct RepositorySelection(std::sync::Weak<crate::structure::Profile>, usize);
 #[derive(Clone)]
+struct RepositorySamples {
+    profile: std::sync::Weak<crate::structure::Profile>,
+    key: (bool, u32, crate::live::Live),
+    counts: Arc<Vec<usize>>,
+}
+impl RepositorySamples {
+    fn for_scene(ctx: &Context, scene: &Scene) -> Arc<Vec<usize>> {
+        let id = Id::unique("sampled repository counts");
+        let profile = Arc::downgrade(&scene.workflow.profile);
+        let key = (
+            scene.mode == Mode::Obsidian || scene.fixed_weave,
+            scene.counts().1,
+            scene.live,
+        );
+        if let Some(cache) = ctx.data(|d| d.get_temp::<Self>(id))
+            && profile.ptr_eq(&cache.profile)
+            && key == cache.key
+        {
+            return cache.counts;
+        }
+        let counts = Arc::new(scene.repository_samples());
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                id,
+                Self {
+                    profile,
+                    key,
+                    counts: counts.clone(),
+                },
+            )
+        });
+        counts
+    }
+}
+#[derive(Clone)]
 struct ImportFilter {
     profile: std::sync::Weak<crate::structure::Profile>,
     query: String,
@@ -42,7 +77,8 @@ impl Studio {
             .filter(|v| v.0.ptr_eq(&Arc::downgrade(&w.profile)))
             .map(|v| v.1)
     }
-    fn repository_rows(ui: &mut Ui, w: &Workflow) {
+    fn repository_rows(ui: &mut Ui, scene: &Scene) {
+        let w = &scene.workflow;
         let local = &w.profile.local;
         if local.repositories.is_empty() {
             return;
@@ -58,17 +94,22 @@ impl Studio {
             ui.data_mut(|d| d.remove::<RepositorySelection>(id));
         }
         ui.collapsing("Repository breakdown",|ui|{
-            ui.small("Select a source to highlight its sampled strands in project modes. Exports stay unchanged.");
+            let counts=RepositorySamples::for_scene(ui.ctx(),scene);
+            let disabled=scene.fixed_weave || scene.mode==Mode::Obsidian;
+            if disabled {ui.small("Choose a project mode and turn off Fixed geometry to highlight repositories.");}
+            else {ui.small("Select a source to highlight its sampled strands. Exports stay unchanged.");}
             ScrollArea::vertical().id_salt("repo-stats").max_height(196.).show(ui,|ui|{
                 for (i,r) in local.repositories.iter().enumerate(){
                     let revision=if r.revision.is_empty(){"No recorded revision"}else{&r.revision};
                     let text=format!("{} · {revision}",r.name);
-                    if ui.add_enabled(r.modules>0, Button::selectable(selected==Some(i),text.as_str()).truncate())
+                    let count=counts[i];
+                    let reason=if disabled{"Repository highlighting needs project geometry."}else if r.modules==0{"No non-empty source modules to highlight."}else{"This repository has no sampled strands in the current weave."};
+                    if ui.add_enabled(count>0, Button::selectable(selected==Some(i),text.as_str()).truncate())
                         .on_hover_text(format!("{text}\nToggle preview highlight for strands originating here."))
-                        .on_disabled_hover_text("No non-empty source modules to highlight.").clicked(){
+                        .on_disabled_hover_text(reason).clicked(){
                             ui.data_mut(|d|{if selected==Some(i){d.remove::<RepositorySelection>(id);}else{d.insert_temp(id,RepositorySelection(Arc::downgrade(&w.profile),i));}});
                     }
-                    ui.small(format!("{} / {} files parsed · {} functions · {} links",r.parsed,r.included,r.functions,r.links));
+                    ui.small(format!("{} / {} files parsed · {} functions · {} links · {count} sampled strands",r.parsed,r.included,r.functions,r.links));
                 }
             });
         }).header_response.on_hover_text("See files parsed, functions, inferred links and latest recorded changes for each source.");
@@ -182,7 +223,8 @@ impl Studio {
         if ui.button("Clear comparison").on_hover_text("Remove the branch and revision filters for the next analysis.").clicked(){self.opt.branch.clear();self.opt.range.clear();}
     }).header_response.on_hover_text("Limit the Git history used to calculate activity.");
     }
-    pub(super) fn details(ui: &mut Ui, w: &Workflow, filter: &mut String) {
+    pub(super) fn details(ui: &mut Ui, scene: &Scene, filter: &mut String) {
+        let w = &scene.workflow;
         let p = &w.profile;
         let local = &p.local;
         if !p.history_note.is_empty() || !local.scopes.is_empty() {
@@ -218,7 +260,7 @@ impl Studio {
             }
             return;
         }
-        Self::repository_rows(ui, w);
+        Self::repository_rows(ui, scene);
         let included = if local.included.is_empty() {
             w.files as usize
         } else {
@@ -415,16 +457,17 @@ impl Studio {
                     )
                 })
                 .inner;
+            let preview = self.render_scene();
             if project {
                 ui.collapsing("Source files and analysis", |ui| {
-                    Self::details(ui, w, &mut self.filter)
+                    Self::details(ui, &preview, &mut self.filter)
                 })
                 .header_response
                 .on_hover_text(
                     "Inspect source files, exclusions and inferred connections for the preview.",
                 );
             } else {
-                Self::details(ui, w, &mut self.filter);
+                Self::details(ui, &preview, &mut self.filter);
             }
             if rerun {
                 let refresh = self.refresh;
@@ -986,8 +1029,11 @@ fn trace_details_offer_reimport_only_for_restored_scenes() {
             std::sync::Arc::make_mut(&mut w.profile).local = Default::default();
         }
         let mut h = Harness::builder().build_ui_state(
-            |ui, w: &mut Workflow| Studio::details(ui, w, &mut String::new()),
-            w.clone(),
+            |ui, scene: &mut Scene| Studio::details(ui, scene, &mut String::new()),
+            Scene {
+                workflow: w.clone(),
+                ..Default::default()
+            },
         );
         h.run();
         h.get_by_label("Thread · retained / recorded");

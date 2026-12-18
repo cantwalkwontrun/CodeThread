@@ -69,24 +69,55 @@ class ReleaseChecks(unittest.TestCase):
         self.assertRaises(ValueError, check)
 
     def test_extension(self):
-        meta = dict(version="1", publisher="local", name="bridge", main="./extension.js")
+        meta = dict(icon="icon.png", version="1", publisher="local", name="bridge", main="./extension.js")
         meta.update(contributes={"commands": [{"command": "bridge.open"}]},
                     activationEvents=["onCommand:bridge.open"],
                     capabilities={"untrustedWorkspaces": {"supported": False}})
         (self.stage / "package.json").write_text(json.dumps(meta))
         (self.stage / "extension.js").write_bytes(b"latest")
 
-        def check(scripts, **changes):
+        (self.stage / "icon.png").write_bytes(b"icon")
+        manifest = """<PackageManifest><Metadata>
+          <Identity Id="bridge" Publisher="local" Version="1"/>
+          <License>extension/LICENSE.txt</License><Icon>extension/icon.png</Icon>
+        </Metadata><Assets>
+          <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json"/>
+          <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/readme.md"/>
+          <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE.txt"/>
+          <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/icon.png"/>
+        </Assets></PackageManifest>"""
+        types = ('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                 + "".join(f'<Default Extension=".{ext}" ContentType="application/octet-stream"/>'
+                           for ext in ("js", "json", "md", "txt", "png", "vsixmanifest"))
+                 + '</Types>')
+
+        def check(scripts, missing=None, refs=manifest, content_types=types, **changes):
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w") as z:
                 z.writestr("extension/package.json", json.dumps(meta | changes))
-                z.writestr("extension.vsixmanifest", '<Manifest><Identity Id="bridge" Publisher="local" Version="1"/></Manifest>')
+                files = {"extension.vsixmanifest": refs, "[Content_Types].xml": content_types,
+                         "extension/icon.png": b"icon", "extension/LICENSE.txt": "MIT",
+                         "extension/readme.md": "Docs"}
+                for filename, content in files.items():
+                    if missing != filename:
+                        z.writestr(filename, content)
                 for script in scripts:
                     z.writestr("extension/extension.js", script)
             with zipfile.ZipFile(buf) as z:
                 verify_vsix(z, self.stage, "1")
 
         check([b"latest"])
+        for missing in ["[Content_Types].xml", "extension.vsixmanifest", "extension/icon.png",
+                        "extension/LICENSE.txt", "extension/readme.md"]:
+            with self.subTest(missing=missing):
+                self.assertRaises(ValueError, check, [b"latest"], missing=missing)
+        self.assertRaises(ValueError, check, [b"latest"], content_types=types.replace(".js", ".bad"))
+        self.assertRaises(ValueError, check, [b"latest"], content_types="<")
+        self.assertRaises(ValueError, check, [b"latest"], icon="other.png")
+        self.assertRaises(ValueError, check, [b"latest"],
+                          refs=manifest.replace("extension/readme.md", "extension/icon.png"))
+        self.assertRaises(ValueError, check, [b"latest"],
+                          refs=manifest.replace("extension/LICENSE.txt", "missing", 1))
         for change in [dict(contributes={"commands": []}), dict(activationEvents=[]),
                        dict(capabilities={}), dict(engines={"vscode":"*"})]:
             self.assertRaises(ValueError, check, [b"latest"], **change)

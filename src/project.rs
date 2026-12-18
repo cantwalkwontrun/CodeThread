@@ -419,6 +419,7 @@ pub fn remote_group(
     let mut bytes = 0;
     let mut skipped = Vec::new();
     // Push dates can change after a documentation edit. Keep analysis order stable.
+    let mut remote_sources = Vec::new();
     let mut ordered = sources.iter().collect::<Vec<_>>();
     ordered.sort();
     for (i, (raw, tag)) in ordered.into_iter().enumerate() {
@@ -510,6 +511,7 @@ pub fn remote_group(
             .close()
             .map_err(|e| format!("Cannot release temporary repository. {e}"))?;
         roots.push(PathBuf::from(name));
+        remote_sources.push(url.clone());
         inputs.push((zip, name.to_string()));
         progress(i + 1);
     }
@@ -524,6 +526,7 @@ pub fn remote_group(
     let mut w = activity::archives(&inputs, opt, cancel, title)?;
     collect_history(&roots, &mut w, opt, cancel, Some(&recordings))?;
     let p = std::sync::Arc::make_mut(&mut w.profile);
+    p.local.remote_sources = remote_sources;
     for (r, tag) in p.local.repositories.iter_mut().zip(tags) {
         if !tag.is_empty() {
             r.revision = format!("{tag} · {}", r.revision);

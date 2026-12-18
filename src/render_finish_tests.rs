@@ -36,7 +36,8 @@ fn overlay_linear_and_straight_alpha() {
         (&mut png, 8, false),
         (&mut exr, 8, true),
     ] {
-        d.blend(&s.finish.labels, data, 90, bpp, hdr, None).unwrap();
+        d.blend(&s.finish.labels, data, [90, 1], bpp, hdr, None)
+            .unwrap();
         assert_eq!(data[0], 0);
     }
     let i = 160;
@@ -389,5 +390,49 @@ fn direct_composite_matches_negligible_bloom() {
         let direct = r.draw(&s, 5).unwrap();
         s.bloom = 1e-20;
         assert!(direct == r.draw(&s, 5).unwrap());
+    }
+}
+
+#[test]
+fn compact_proof_readback_reuses_textures_and_keeps_label_grid() {
+    let _guard = test_adapter();
+    let mut r = Renderer::new().unwrap();
+    let mut s = Scene {
+        width: 1536,
+        height: 1152,
+        ..Default::default()
+    };
+    crate::live::apply(
+        &mut s,
+        crate::activity::from_buffer("fn draw() {}", "draw.rs").unwrap(),
+    );
+    add_pin(&mut s);
+    s.finish.fx.set_weight(5, 1.);
+    let cancel = AtomicBool::new(false);
+    for budget in [192, 1024] {
+        s.visual.budget = budget;
+        let full = r.draw(&s, 3).unwrap();
+        let (tw, th) = tile_shape(&s, 4);
+        let w = if tw < s.width { tw - gutter(&s) } else { tw };
+        let h = if th < s.height { th - 512 } else { th };
+        assert_eq!(
+            r.targets.as_ref().unwrap().read.size(),
+            transfer(w, h, Output::Standard).1
+        );
+        for [x, y, w, h] in [[511, 501, 281, 311], [1535, 1151, 1, 1], [45, 36, 512, 320]] {
+            let crop = r.proof(&s, 3, &cancel, [x, y, w, h]).unwrap();
+            assert_eq!(
+                r.targets.as_ref().unwrap().read.size(),
+                transfer(w, h, Output::Standard).1
+            );
+            assert_eq!(crop.len(), (w * h * 4) as usize);
+            for row in 0..h {
+                let offset = (((y + row) * s.width + x) * 4) as usize;
+                let from = (row * w * 4) as usize;
+                let len = (w * 4) as usize;
+                assert!(crop[from..from + len] == full[offset..offset + len]);
+            }
+        }
+        assert!(full == r.draw(&s, 3).unwrap());
     }
 }

@@ -108,7 +108,24 @@ fn font_digest(scene: &Scene) -> Option<u64> {
     });
     Some(*DIGEST ^ l.font as u64)
 }
+#[cfg(test)]
 pub(super) fn prepare(folder: &Path, scene: &Scene, plan: Plan) -> Result<Job, String> {
+    prepare_checked(folder, scene, plan, &AtomicBool::new(false))
+}
+fn checkpoint(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        Err(io::Error::other("Queue preparation cancelled."))
+    } else {
+        Ok(())
+    }
+}
+pub(super) fn prepare_checked(
+    folder: &Path,
+    scene: &Scene,
+    plan: Plan,
+    cancel: &AtomicBool,
+) -> Result<Job, String> {
+    checkpoint(cancel).map_err(err)?;
     plan.validate(scene)?;
     let staging = tempfile::Builder::new()
         .prefix("CodeThread-")
@@ -117,8 +134,11 @@ pub(super) fn prepare(folder: &Path, scene: &Scene, plan: Plan) -> Result<Job, S
     let path = staging.path();
     let mut scene_digest = OFFSET;
     export::save_with(&path.join(SCENE), scene, |bytes| {
-        scene_digest = extend(scene_digest, bytes)
+        checkpoint(cancel)?;
+        scene_digest = extend(scene_digest, bytes);
+        Ok(())
     })?;
+    checkpoint(cancel).map_err(err)?;
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(err)?;
     let manifest = Manifest {
@@ -132,6 +152,7 @@ pub(super) fn prepare(folder: &Path, scene: &Scene, plan: Plan) -> Result<Job, S
     export::write_new(&path.join(MANIFEST), |file| {
         file.write_all(&bytes).map_err(err)
     })?;
+    checkpoint(cancel).map_err(err)?;
     Ok(Job {
         identity: extend(OFFSET, &bytes),
         path: staging.keep(),
@@ -170,7 +191,8 @@ pub(super) fn restore(
     path: &Path,
     queued: Option<(&Job, &AtomicBool)>,
 ) -> Result<(Scene, Plan, u64), String> {
-    let (scene, manifest, identity) = snapshot(path, queued)?;
+    let (scene, manifest, identity) =
+        snapshot(path, queued.map(|(j, _)| j), queued.map(|(_, c)| c))?;
     compatible(&manifest, &scene)?;
     Ok((scene, manifest.plan, identity))
 }
@@ -187,7 +209,8 @@ fn compatible(m: &Manifest, scene: &Scene) -> Result<(), String> {
 }
 fn snapshot(
     path: &Path,
-    queued: Option<(&Job, &AtomicBool)>,
+    queued: Option<&Job>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(Scene, Manifest, u64), String> {
     let file = regular(&path.join(MANIFEST))
         .map_err(|e| format!("Choose a CodeThread job folder containing job.json. {e}"))?;
@@ -197,7 +220,7 @@ fn snapshot(
     let mut bytes = Vec::new();
     file.take(4097).read_to_end(&mut bytes).map_err(err)?;
     let identity = extend(OFFSET, &bytes);
-    if bytes.len() > 4096 || queued.is_some_and(|(j, _)| j.identity != identity) {
+    if bytes.len() > 4096 || queued.is_some_and(|j| j.identity != identity) {
         return Err(
             "Job manifest changed after queueing. Remove and recover the job again.".into(),
         );
@@ -206,7 +229,7 @@ fn snapshot(
     let mut reader = CheckedScene {
         file: regular(&path.join(SCENE))?,
         hash: OFFSET,
-        cancel: queued.map(|(_, c)| c),
+        cancel,
     };
     let scene = export::load_reader(&mut reader)?;
     if reader.hash != m.scene_digest {
@@ -230,13 +253,28 @@ fn available(path: &Path, plan: Plan, scene: &Scene) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn recover_job(path: PathBuf, fresh: bool) -> Result<Job, String> {
-    let (s, m, identity) = snapshot(&path, None)?;
+    recover_checked(path, fresh, &AtomicBool::new(false))
+}
+pub(super) fn recover_checked(
+    path: PathBuf,
+    fresh: bool,
+    cancel: &AtomicBool,
+) -> Result<Job, String> {
+    let (s, m, identity) = snapshot(&path, None, Some(cancel))?;
+    checkpoint(cancel).map_err(err)?;
     if fresh {
-        return prepare(path.parent().ok_or("Missing parent folder")?, &s, m.plan);
+        return prepare_checked(
+            path.parent().ok_or("Missing parent folder")?,
+            &s,
+            m.plan,
+            cancel,
+        );
     }
     compatible(&m, &s)?;
     available(&path, m.plan, &s)?;
+    checkpoint(cancel).map_err(err)?;
     Ok(Job {
         identity,
         path,
@@ -274,7 +312,7 @@ pub(super) fn discover(folder: &Path) -> Result<Vec<SavedJob>, String> {
         let mut resumable = false;
         let mut requeue = false;
         let mut movie = None;
-        let label = match snapshot(&path, None) {
+        let label = match snapshot(&path, None, None) {
             Err(msg) => format!("Unavailable · {msg}"),
             Ok((scene, m, _)) => {
                 requeue = true;
@@ -856,6 +894,70 @@ mod tests {
         assert!(preflight(&queue.state, "libx264").is_err());
     }
 
+    #[test]
+    fn cancelled_preparation_never_publishes_a_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = sample();
+        let plan = Batch::default().plan(0);
+        let cancel = AtomicBool::new(true);
+        assert!(prepare_checked(tmp.path(), &s, plan, &cancel).is_err());
+        let file = tmp.path().join("partial.json");
+        let mut writes = 0;
+        assert!(
+            export::save_with(&file, &s, |_| {
+                writes += 1;
+                checkpoint(&cancel)
+            })
+            .is_err()
+        );
+        assert!(writes > 0); // BufWriter can retry the failed flush on drop.
+        assert!(!file.exists());
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+        let job = prepare(tmp.path(), &s, plan).unwrap();
+        for fresh in [true, false] {
+            assert!(recover_checked(job.path.clone(), fresh, &cancel).is_err());
+        }
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 1);
+        assert!(restore(&job.path, None).is_ok());
+    }
+
+    #[test]
+    fn queue_finishes_without_panel_polling_and_refreshes_saved_movies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut queue = Batch::default();
+        let job = prepare(tmp.path(), &sample(), queue.plan(0)).unwrap();
+        queue.scan_folder = Some(tmp.path().to_owned());
+        queue.discovered = discover(tmp.path()).unwrap();
+        assert!(queue.discovered[0].resumable);
+        let movie = job.path.join("movie.mp4");
+        std::fs::write(&movie, b"present").unwrap();
+        // Completing an empty run models the state after a movie is published.
+        // A stale saved list must refresh when next viewed, even off the Queue tab.
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let _ = ctx.run_ui(Default::default(), |_| {});
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = queue.state.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = tx.send(state.finished.load(Ordering::Acquire));
+        });
+        queue.start(&ctx);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(!queue.active());
+        queue.worker.take().unwrap().join().unwrap();
+        queue.refresh_if_needed(&ctx);
+        assert!(queue.discovered.is_empty());
+        let list = queue
+            .scanning
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(list[0].movie.as_ref(), Some(&movie));
+        assert!(!list[0].resumable);
+    }
     #[test]
     fn background_enqueue_saves_the_submitted_snapshot() {
         let tmp = tempfile::tempdir().unwrap();

@@ -33,9 +33,6 @@ impl Take {
 fn stationary(keys: &[CameraKey]) -> bool {
     keys.windows(2).all(|pair| pair[0].view == pair[1].view)
 }
-fn source_frame(phase: f64, n: u32) -> u32 {
-    ((phase * n as f64).round() as u32).min(n - 1)
-}
 fn view_sliders(ui: &mut Ui, view: &mut [f32; 3]) {
     value_reset(
         ui,
@@ -407,7 +404,7 @@ impl Studio {
         let i = self.key_index;
         let mut k = c.path[i].clone();
         let rate = s.fps as f64 / s.fps_den as f64;
-        let mut at = source_frame(k.phase, n);
+        let mut at = s.animation.key_frames(k.phase, n, s.reverse).0;
         ui.horizontal(|ui| {
             let l = ui.label("Source frame");
             if ui
@@ -562,7 +559,11 @@ impl Studio {
             && self.scene.count() >= 4
             && self.preview_error.is_none()
             && self.texture.is_some()
-            && self.presented.as_ref() == Some(&self.preview_scene());
+            && self.presented.as_ref().is_some_and(|shown| {
+                let mut expected = self.preview_scene();
+                expected.preview_repository = shown.preview_repository;
+                shown == &expected
+            });
         if self.rate_error.is_some() {
             ui.colored_label(AMBER, "Correct the frame rate in Output before recording.");
         } else if !ready
@@ -767,7 +768,7 @@ impl Studio {
 
 #[test]
 fn short_loop_end_and_stationary_draft() {
-    assert_eq!(source_frame(0.99, 10), 9);
+    assert_eq!(Scene::default().animation.key_frames(0.99, 10, false).0, 0);
     let mut a = Studio::new().unwrap();
     a.countdown = false;
     a.begin_take(false);

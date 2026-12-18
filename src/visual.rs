@@ -156,6 +156,40 @@ fn named(response: egui::Response, axis: &str, name: &str) {
     });
 }
 
+pub fn material(ui: &mut egui::Ui, v: &mut Visual, locks: &mut Locks) {
+    let original = Visual::default();
+
+    locks.slider(
+        ui,
+        Field::Taper,
+        crate::studio::controls_index::TAPER,
+        &mut v.taper,
+        0.0..=1.,
+        original.taper,
+    );
+    locks.slider(
+        ui,
+        Field::Contrast,
+        crate::studio::controls_index::CONTRAST,
+        &mut v.contrast,
+        0.25..=3.,
+        original.contrast,
+    );
+    ui.horizontal(|ui| {
+        locks.icon(ui, Field::Grade, "Grade");
+        let response = egui::ComboBox::from_label("Grade")
+            .selected_text(*GRADES.get(v.grade as usize).unwrap_or(&"Original"))
+            .show_ui(ui, |ui| {
+                for (i, name) in GRADES.iter().enumerate() {
+                    ui.selectable_value(&mut v.grade, i as u32, *name)
+                        .on_hover_text("Apply this colour treatment to the weave.");
+                }
+            })
+            .response
+            .on_hover_text("Choose the colour treatment applied to the rendered weave.");
+        crate::studio::reveal(&response, "Grade");
+    });
+}
 pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
     let original = Visual::default();
     let v = &mut s.visual;
@@ -255,36 +289,7 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
         crate::studio::reveal(&fit, crate::studio::controls_index::FIT);
     });
     ui.separator();
-    ui.label("Lens and grade");
-    locks.slider(
-        ui,
-        Field::Taper,
-        crate::studio::controls_index::TAPER,
-        &mut v.taper,
-        0.0..=1.,
-        original.taper,
-    );
-    locks.slider(
-        ui,
-        Field::Contrast,
-        crate::studio::controls_index::CONTRAST,
-        &mut v.contrast,
-        0.25..=3.,
-        original.contrast,
-    );
-    ui.horizontal(|ui| {
-        locks.icon(ui, Field::Grade, "Grade");
-        egui::ComboBox::from_label("Grade")
-            .selected_text(*GRADES.get(v.grade as usize).unwrap_or(&"Original"))
-            .show_ui(ui, |ui| {
-                for (i, name) in GRADES.iter().enumerate() {
-                    ui.selectable_value(&mut v.grade, i as u32, *name)
-                        .on_hover_text("Apply this colour treatment to the weave.");
-                }
-            })
-            .response
-            .on_hover_text("Choose the colour treatment applied to the rendered weave.");
-    });
+    ui.label("Lens");
     crate::studio::value_reset(
         ui,
         crate::studio::controls_index::APERTURE,

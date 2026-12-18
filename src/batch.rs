@@ -137,6 +137,16 @@ struct State {
     paused: AtomicBool,
     cancel: AtomicBool,
     status: Mutex<Status>,
+    finished: AtomicBool,
+}
+// Publish inactivity before requesting the final frame. The UI can receive
+// this wakeup before JoinHandle::is_finished becomes true.
+struct Completion(Arc<State>, egui::Context);
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.0.finished.store(true, Ordering::Release);
+        self.1.request_repaint();
+    }
 }
 #[derive(Default)]
 struct Status {
@@ -160,6 +170,8 @@ pub struct Batch {
     diagnostics: bool,
     folder: Option<PathBuf>,
     discovered: Vec<SavedJob>,
+    scan_folder: Option<PathBuf>,
+    refresh_saved: bool,
     scanning: Option<std::sync::mpsc::Receiver<Result<Vec<SavedJob>, String>>>,
 }
 impl State {
@@ -183,7 +195,7 @@ impl Drop for Batch {
 }
 impl Batch {
     pub fn active(&self) -> bool {
-        self.worker.as_ref().is_some_and(|j| !j.is_finished())
+        self.worker.is_some() && !self.state.finished.load(Ordering::Acquire)
     }
     pub fn cancel(&self) {
         self.state.cancel.store(true, Ordering::Release);
@@ -217,7 +229,7 @@ impl Batch {
         self.check_capacity()?;
         let (scene, path, plan) = (s.clone(), folder.to_owned(), self.plan(frame));
         self.background(ctx, "Saving scene snapshot…", move |state| {
-            state.insert(worker::prepare(&path, &scene, plan)?)?;
+            state.insert(worker::prepare_checked(&path, &scene, plan, &state.cancel)?)?;
             Ok("Added to queue.".into())
         })
     }
@@ -229,7 +241,7 @@ impl Batch {
     ) -> Result<(), String> {
         self.check_capacity()?;
         self.background(ctx, "Reading saved job…", move |state| {
-            state.insert(worker::recover_job(path, fresh)?)?;
+            state.insert(worker::recover_checked(path, fresh, &state.cancel)?)?;
             Ok(if fresh {
                 "New job saved in a separate folder."
             } else {
@@ -250,6 +262,8 @@ impl Batch {
         let state = self.state.clone();
         let ctx = ctx.clone();
         state.cancel.store(false, Ordering::Release);
+        state.finished.store(false, Ordering::Release);
+        self.worker = None;
         *state.status.lock().unwrap() = Status {
             message: label.into(),
             ..Default::default()
@@ -258,10 +272,10 @@ impl Batch {
             std::thread::Builder::new()
                 .name("CodeThread job preparation".into())
                 .spawn(move || {
+                    let _completion = Completion(state.clone(), ctx);
                     let result = task(&state);
                     state.status.lock().unwrap().message =
                         result.unwrap_or_else(|e| format!("Queue · {e}"));
-                    ctx.request_repaint();
                 })
                 .map_err(|e| e.to_string())?,
         );
@@ -283,15 +297,18 @@ impl Batch {
         self.check_capacity()?;
         self.state.insert(worker::recover_job(path, false)?)
     }
-    fn start(&mut self) {
+    fn start(&mut self, ctx: &egui::Context) {
         if self.active() {
             return;
         }
+        let ctx = ctx.clone();
         self.preparing = false;
         self.checking = false;
         let state = self.state.clone();
         state.paused.store(false, Ordering::Release);
         state.cancel.store(false, Ordering::Release);
+        state.finished.store(false, Ordering::Release);
+        self.worker = None;
         *state.status.lock().unwrap() = Status::default();
         let settings = self.settings;
         self.settings.repair = false;
@@ -299,6 +316,7 @@ impl Batch {
         match std::thread::Builder::new()
             .name("CodeThread queue".into())
             .spawn(move || {
+                let _completion = Completion(state.clone(), ctx);
                 let started = std::time::Instant::now();
                 let result = worker::run(&state, settings);
                 let mut status = state.status.lock().unwrap();
@@ -308,11 +326,34 @@ impl Batch {
                     Err(e) => format!("Stopped · {e}"),
                 };
             }) {
-            Ok(handle) => self.worker = Some(handle),
+            Ok(handle) => {
+                self.worker = Some(handle);
+                self.refresh_saved = self.scan_folder.is_some();
+            }
             Err(e) => self.note = e.to_string(),
         }
     }
+    fn scan_saved(&mut self, ctx: &egui::Context, folder: PathBuf) {
+        self.scan_folder = Some(folder.clone());
+        self.discovered.clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.scanning = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(worker::discover(&folder));
+            ctx.request_repaint();
+        });
+    }
+    fn refresh_if_needed(&mut self, ctx: &egui::Context) {
+        if !self.active()
+            && std::mem::take(&mut self.refresh_saved)
+            && let Some(folder) = self.scan_folder.clone()
+        {
+            self.scan_saved(ctx, folder);
+        }
+    }
     fn recovery(&mut self, ui: &mut egui::Ui) {
+        self.refresh_if_needed(ui.ctx());
         if let Some(scan) = &self.scanning {
             match scan.try_recv() {
                 Ok(result) => {
@@ -323,13 +364,20 @@ impl Batch {
                                 "Found {} saved jobs. Frames are verified when the queue runs.",
                                 list.len()
                             );
+                            if list.is_empty() {
+                                self.scan_folder = None;
+                            }
                             self.discovered = list;
                         }
-                        Err(e) => self.note = e,
+                        Err(e) => {
+                            self.scan_folder = None;
+                            self.note = e;
+                        }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.scanning = None;
+                    self.scan_folder = None;
                     self.note = "Job scan stopped.".into();
                 }
                 Err(_) => {
@@ -344,14 +392,7 @@ impl Batch {
             .clicked()
             && let Some(folder) = rfd::FileDialog::new().pick_folder()
         {
-            self.discovered.clear();
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.scanning = Some(rx);
-            let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(worker::discover(&folder));
-                ctx.request_repaint();
-            });
+            self.scan_saved(ui.ctx(), folder);
         }
         if self.discovered.is_empty() {
             return;
@@ -362,6 +403,7 @@ impl Batch {
             .clicked()
         {
             self.discovered.clear();
+            self.scan_folder = None;
             return;
         }
         let mut request = None;
@@ -533,6 +575,7 @@ impl Batch {
     pub fn panel(&mut self, ui: &mut egui::Ui, s: &Scene, frame: Option<u32>) {
         let active = self.active();
         if !active
+            && self.worker.as_ref().is_some_and(JoinHandle::is_finished)
             && let Some(handle) = self.worker.take()
             && handle.join().is_err()
         {
@@ -586,7 +629,7 @@ impl Batch {
                         .add_enabled(n > 0, egui::Button::new("Start queue")).on_hover_text("Begin processing waiting jobs in order.").on_disabled_hover_text("Begin processing waiting jobs in order.")
                         .clicked()
                     {
-                        self.start()
+                        self.start(ui.ctx())
                     }
                 }
                 if !self.note.is_empty() {
@@ -642,5 +685,21 @@ impl Batch {
                     }
                 }
             }).header_response.on_hover_text("Show queued scenes, progress and controls for starting or stopping a render.");
+    }
+}
+
+#[test]
+fn saved_job_search_forgets_empty_failed_and_disconnected_scans() {
+    for result in [Some(Ok(Vec::new())), Some(Err("Unavailable".into())), None] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(result) = result {
+            assert!(tx.send(result).is_ok());
+        }
+        drop(tx);
+        let mut queue = Batch::default();
+        queue.scan_folder = Some(PathBuf::from("unused"));
+        queue.scanning = Some(rx);
+        let _ = egui::Context::default().run_ui(Default::default(), |ui| queue.recovery(ui));
+        assert!(queue.scan_folder.is_none() && queue.scanning.is_none());
     }
 }

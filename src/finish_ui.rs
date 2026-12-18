@@ -133,8 +133,9 @@ impl Studio {
             .collect::<Vec<_>>();
         if !keyed.is_empty() {
             ui.small(format!(
-                "Animation keys take priority for {}. Edit in Animate or bypass with Ctrl+E.",
-                keyed.join(", ")
+                "Animation keys take priority for {}. Edit in Animate or bypass with {}.",
+                keyed.join(", "),
+                self.prefs.keys.effects_hint()
             ));
         }
         title(ui, "STACK LOOKS");
@@ -178,14 +179,13 @@ impl Studio {
                     .scope_builder(
                         UiBuilder::new().scope_id(Id::unique("fx-weight").with(i)),
                         |ui| {
-                            locks.slider(
-                                ui,
-                                Field::FxLook(i),
-                                &format!("{} strength", LOOKS[i].0),
-                                &mut weight,
-                                0.0..=1.,
-                                1.,
-                            );
+                            let name = format!("{} strength", LOOKS[i].0);
+                            let can_roll = f.look_can_roll(i, locks, false);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.;
+                                locks.icon_enabled(ui, Field::FxLook(i), &name, can_roll);
+                                value_reset(ui, &name, &mut weight, 0.0..=1., 1.);
+                            });
                             weight != f.stack()[i]
                         },
                     )
@@ -193,6 +193,13 @@ impl Studio {
             {
                 f.set_weight(i, weight);
             }
+        }
+        if f.stack()
+            .iter()
+            .enumerate()
+            .any(|(i, w)| *w > 0. && !f.look_can_roll(i, locks, false))
+        {
+            ui.small("Some strength rolls are unavailable. Unlock an effect in that look or choose Use look values to release manual edits.");
         }
         ui.small("Individual edits stay fixed when you change looks.");
         for (i, name) in CONTROLS.into_iter().enumerate() {
@@ -203,7 +210,7 @@ impl Studio {
                 11 => title(ui, "SOFTNESS & COLOUR"),
                 _ => {}
             }
-            let mut level = if f.dormant() { 0. } else { f.levels[i] };
+            let mut level = f.level(i);
             if ui
                 .scope_builder(
                     UiBuilder::new().scope_id(Id::unique("fx-level").with(i)),

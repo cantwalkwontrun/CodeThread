@@ -6,8 +6,8 @@ vim.fn.inputsecret = function() return code end
 vim.g.codethread_exe = vim.v.progpath
 vim.system = function(args, opts, done)
   assert(args[2] == '--refresh' and args[3] == code)
-  assert(args[4] == '--editor-stdin' and args[5] == 'buffer.rs')
-  calls[#calls + 1] = {input = opts.stdin, done = done}
+  assert(args[4] == '--editor-stdin' and args[5]:match('^ct%-doc%-%x+/buffer%.rs$'))
+  calls[#calls + 1] = {input = opts.stdin, done = done, name = args[5]}
 end
 dofile('ide/neovim/plugin/codethread.lua')
 vim.bo.filetype = 'rust'
@@ -42,4 +42,23 @@ assert(#calls == 3 and calls[3].input == 'new session\n')
 finish(3, 0)
 assert(#calls == 4 and calls[4].input == 'newest\n')
 finish(4, 0)
-print('Neovim save ordering and reconnect passed')
+assert(calls[1].name == calls[2].name and calls[2].name ~= calls[3].name)
+save('busy')
+save('obsolete')
+vim.cmd('CodeThreadAuto')
+finish(5, 0)
+assert(#calls == 5)
+vim.cmd('CodeThreadAuto')
+save('manual')
+vim.cmd('CodeThreadBuffer')
+save('obsolete again')
+vim.cmd('CodeThreadAuto')
+finish(6, 0)
+assert(#calls == 7 and calls[7].input == 'manual\n')
+finish(7, 0)
+vim.cmd('enew!')
+vim.bo.filetype = 'rust'
+vim.api.nvim_buf_set_lines(0, 0, -1, false, {'another'})
+vim.cmd('CodeThreadBuffer')
+assert(calls[7].name ~= calls[8].name)
+print('Neovim save ordering, document identity, auto disable and reconnect passed')

@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "codethread"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "arboard",
  "base64",

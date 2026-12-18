@@ -43,20 +43,20 @@ pub(crate) fn write_new(
 }
 
 pub fn save(path: &Path, s: &Scene) -> Result<(), String> {
-    save_with(path, s, |_| {})
+    save_with(path, s, |_| Ok(()))
 }
 
 pub(crate) fn save_with(
     path: &Path,
     s: &Scene,
-    mut observe: impl FnMut(&[u8]),
+    mut observe: impl FnMut(&[u8]) -> std::io::Result<()>,
 ) -> Result<(), String> {
     struct Tee<'a, F>(&'a mut File, F);
-    impl<F: FnMut(&[u8])> Write for Tee<'_, F> {
+    impl<F: FnMut(&[u8]) -> std::io::Result<()>> Write for Tee<'_, F> {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let n = self.0.write(buf)?;
-            (self.1)(&buf[..n]);
-            Ok(n)
+            (self.1)(buf)?;
+            self.0.write_all(buf)?;
+            Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             self.0.flush()
@@ -77,8 +77,9 @@ pub(crate) fn save_with(
             &mut buf,
             &Document {
                 format: "CodeThread",
-                version: if s.finish.fx.foundation.iter().any(|v| *v > 0.)
-                    || s.finish.fx.weights.iter().any(|w| *w > 0.)
+                version: if s.finish.fx.foundation.iter().any(|v| *v > 0.) {
+                    4
+                } else if s.finish.fx.weights.iter().any(|w| *w > 0.)
                     || s.finish.fx.overrides != 0
                     || s.finish.fx.levels[7..].iter().any(|v| *v > 0.)
                     || s.animation.tracks.iter().any(|t| t.channel >= 152)
@@ -145,7 +146,7 @@ pub(crate) fn load_reader(input: impl Read + Seek) -> Result<Scene, String> {
             }
             if !matches!(
                 (format.as_deref(), version),
-                (None, None) | (Some("CodeThread"), Some(1..=3))
+                (None, None) | (Some("CodeThread"), Some(1..=4))
             ) {
                 return Err(A::Error::custom("Unrecognised scene format or version."));
             }

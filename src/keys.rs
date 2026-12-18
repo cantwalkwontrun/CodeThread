@@ -109,6 +109,12 @@ fn chord(key: Key, m: Modifiers) -> String {
     )
 }
 impl Keys {
+    pub fn effects_hint(&self) -> &str {
+        match self.name(16) {
+            "" => "Effects → Enable effects",
+            key => key,
+        }
+    }
     pub fn name(&self, i: usize) -> &str {
         &self.0[i]
     }

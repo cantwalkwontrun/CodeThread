@@ -806,6 +806,28 @@ pub(crate) fn refresh(s: &mut Scene, w: Workflow) {
         s.mode = mode;
     }
 }
+pub(crate) fn import_source(scene: &mut Scene, w: crate::activity::Workflow, refresh: bool) {
+    use crate::mapping::Mode;
+    let old = scene.mode;
+    let keep = refresh && old.reason(&w.profile).is_none();
+    let prose = w.profile.recorded == 0
+        && w.profile.parsed == 0
+        && w.files <= 1
+        && w.profile.local.roots.is_empty();
+    if scene.mode == Mode::Obsidian && (scene.sections, scene.filaments) != (12, 164) {
+        scene.auto_detail = false;
+    }
+    if refresh {
+        crate::live::map_workflow(scene, w);
+    } else {
+        crate::live::apply(scene, w);
+    }
+    if keep {
+        scene.mode = old;
+    } else if prose {
+        scene.mode = Mode::Obsidian;
+    }
+}
 pub(crate) fn apply(s: &mut Scene, w: Workflow) {
     if w.profile.recorded == 0 && !w.profile.local.roots.is_empty() {
         s.live.dependencies = true;

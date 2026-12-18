@@ -113,7 +113,11 @@ fn dice(ui: &mut Ui, name: &str, group: bool) -> bool {
     } else {
         format!("{label} only. Keeps the lock for Randomise all.")
     };
-    r.on_hover_text(hint).clicked()
+    r.on_hover_text(hint)
+        .on_disabled_hover_text(
+            "Unlock a contributing effect or release manual values to roll this strength.",
+        )
+        .clicked()
 }
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Locks {
@@ -135,7 +139,7 @@ impl Locks {
             ..self.clone()
         }
     }
-    pub fn section_button(&mut self, ui: &mut Ui, page: Page) {
+    pub(crate) fn section_button(&mut self, ui: &mut Ui, page: Page) {
         let (section, label, hint) = match page {
             Page::Shape => (
                 Section::Shape,
@@ -197,13 +201,19 @@ impl Locks {
         }
     }
     pub fn icon(&mut self, ui: &mut Ui, key: Field, name: &str) {
+        self.icon_enabled(ui, key, name, true);
+    }
+    pub fn icon_enabled(&mut self, ui: &mut Ui, key: Field, name: &str, can_roll: bool) {
         let locked = self.locked(key);
         ui.allocate_ui_with_layout(vec2(50., 24.), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.;
             if button(ui, locked, name) {
                 self.set(key, !locked);
             }
-            if dice(ui, name, false) {
+            if ui
+                .add_enabled_ui(can_roll, |ui| dice(ui, name, false))
+                .inner
+            {
                 self.pending = Some(Roll::One(key));
             }
         });

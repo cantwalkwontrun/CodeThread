@@ -33,7 +33,10 @@ pub(super) struct Desk {
     pub compare: bool,
     animate_cards: bool,
     recovery: Option<Instant>,
-    recovery_session: Option<u64>,
+    recovery_session: Option<Arc<RecoverySession>>,
+    pub(super) recovery_origin: Option<PathBuf>,
+    pub(super) recovery_lease: Option<std::fs::File>,
+    cleanup: RecoveryCleanup,
     recovery_list: Option<Vec<Recovery>>,
 
     flush_pending: bool,
@@ -135,9 +138,29 @@ pub(super) fn randomise_threads(s: &mut Scene, seed: u32, locks: &Locks) {
     s.auto_cycles = 1 + (rand() * 4.) as u32;
     s.mute_motion = false;
     locks.restore(s, &old);
+    if s.visual.family == Family::Torus {
+        let a = locks.locked(Field::Winding(0));
+        let b = locks.locked(Field::Winding(1));
+        if a != b {
+            let i = usize::from(a);
+            let other = s.visual.winding[1 - i];
+            if !coprime(s.visual.winding[i], other) {
+                s.visual.winding[i] = roll_winding(old.visual.winding[i], other, seed);
+            }
+        }
+    }
     if s.finish.fx.enabled {
         roll_effects(&mut s.finish.fx, locks, seed, None);
     }
+}
+fn coprime(v: i32, other: i32) -> bool {
+    !(2..=v.min(other)).any(|d| v % d == 0 && other % d == 0)
+}
+fn roll_winding(current: i32, other: i32, seed: u32) -> i32 {
+    let choices: Vec<_> = (1..=12)
+        .filter(|&v| v != current && coprime(v, other))
+        .collect();
+    choices[seed as usize % choices.len()]
 }
 fn roll_effects(f: &mut crate::finish::Effects, locks: &Locks, seed: u32, one: Option<Field>) {
     use Field::*;
@@ -161,7 +184,7 @@ fn roll_effects(f: &mut crate::finish::Effects, locks: &Locks, seed: u32, one: O
     let mut weights = f.stack();
     let mut changed = false;
     for (i, w) in weights.iter_mut().enumerate() {
-        if *w > 0. && roll(FxLook(i)) {
+        if *w > 0. && roll(FxLook(i)) && f.look_can_roll(i, locks, one.is_none()) {
             *w = 0.22 + rand() * 0.78;
             changed = true;
         }
@@ -185,9 +208,14 @@ fn roll_effects(f: &mut crate::finish::Effects, locks: &Locks, seed: u32, one: O
     f.weights = weights;
     f.rebuild();
     for (i, old) in levels.into_iter().enumerate() {
-        if !roll(FxLevel(i)) && (one.is_none() || locks.locked(FxLevel(i))) && old != f.levels[i] {
+        let unrelated = matches!(one,Some(FxLook(k)) if crate::finish::LOOKS[k].1[i]==0.);
+        if !roll(FxLevel(i))
+            && (unrelated || one.is_none() || locks.locked(FxLevel(i)))
+            && old != f.levels[i]
+        {
             f.levels[i] = old;
-            f.overrides |= 1 << i;
+            // Preserve the displayed value for this roll only. A manual
+            // change to the stack must still recompute this channel.
         }
     }
     f.enabled = true;
@@ -280,13 +308,7 @@ pub(super) fn roll_one(scene: &mut Scene, target: crate::locks::Roll, locks: &Lo
                 }
                 Winding(i) => {
                     let other = scene.visual.winding[1 - i];
-                    let choices: Vec<_> = (1..=12)
-                        .filter(|&v| {
-                            v != scene.visual.winding[i]
-                                && !(2..=v.min(other)).any(|d| v % d == 0 && other % d == 0)
-                        })
-                        .collect();
-                    scene.visual.winding[i] = choices[seed as usize % choices.len()];
+                    scene.visual.winding[i] = roll_winding(scene.visual.winding[i], other, seed);
                     return;
                 }
                 _ => mask.set(key, false),
@@ -387,6 +409,9 @@ impl Desk {
         self.last_saved = None;
         self.recovery = None;
         self.recovery_session = None;
+        self.recovery_origin = None;
+        self.recovery_lease = None;
+        self.cleanup = RecoveryCleanup::default();
         self.pending = None;
         self.recovery_list = None;
         self.flush_pending = false;
@@ -614,63 +639,78 @@ impl Studio {
         ui.add(TextEdit::singleline(&mut d.find).hint_text("Try scale or zoom"))
             .labelled_by(label.id)
             .on_hover_text("Filter by parameter name");
-        ui.horizontal_wrapped(|ui| {
-            for &i in &self.prefs.channels {
-                if i < CHANNELS
-                    && ui
-                        .selectable_value(&mut d.channel, i, format!("★ {}", param(s, i).0))
-                        .on_hover_text("Edit this pinned animation channel.")
-                        .changed()
-                {
-                    d.key = 0;
-                    d.edit = None;
-                }
-            }
-        });
-        let (name, _, _, _) = param(s, d.channel);
-        ComboBox::from_label("Channel")
-            .width(270.)
-            .selected_text(&name)
-            .show_ui(ui, |ui| {
-                for i in 0..CHANNELS {
-                    let label = param(s, i).0;
-                    if label.to_lowercase().contains(&d.find.to_lowercase())
+        let has_draft = d.has_draft();
+        ui.add_enabled_ui(!has_draft, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for &i in &self.prefs.channels {
+                    if i < CHANNELS
                         && ui
-                            .selectable_value(&mut d.channel, i, label)
-                            .on_hover_text("Choose this setting for keyframe editing.")
+                            .selectable_value(&mut d.channel, i, format!("★ {}", param(s, i).0))
+                            .on_hover_text("Edit this pinned animation channel.")
                             .changed()
+                    {
+                        d.key = 0;
+                        d.edit = None;
+                    }
+                }
+            });
+            let (name, _, _, _) = param(s, d.channel);
+            ComboBox::from_label("Channel")
+                .width(270.)
+                .selected_text(&name)
+                .show_ui(ui, |ui| {
+                    for i in 0..CHANNELS {
+                        let label = param(s, i).0;
+                        if label.to_lowercase().contains(&d.find.to_lowercase())
+                            && ui
+                                .selectable_value(&mut d.channel, i, label)
+                                .on_hover_text("Choose this setting for keyframe editing.")
+                                .changed()
+                        {
+                            d.edit = None;
+                            d.key = 0;
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Select which setting to animate over the loop.");
+            ui.horizontal_wrapped(|ui| {
+                for tr in s.animation.tracks.iter() {
+                    if ui
+                        .selectable_value(&mut d.channel, tr.channel, param(s, tr.channel).0)
+                        .on_hover_text("Select this existing animation track.")
+                        .changed()
                     {
                         d.edit = None;
                         d.key = 0;
                     }
                 }
-            })
-            .response
-            .on_hover_text("Select which setting to animate over the loop.");
-        let (name, min, max, base) = param(s, d.channel);
-        ui.horizontal_wrapped(|ui| {
-            for tr in s.animation.tracks.iter() {
-                if ui
-                    .selectable_value(&mut d.channel, tr.channel, param(s, tr.channel).0)
-                    .on_hover_text("Select this existing animation track.")
-                    .changed()
-                {
-                    d.edit = None;
-                    d.key = 0;
-                }
-            }
+            });
         });
-        if name != param(s, d.channel).0 {
-            return;
-        }
         let ch = d.channel;
+        let (name, min, max, mut base) = param(s, ch);
+        if (20..=22).contains(&ch) && s.camera.replay {
+            base = f64::from(s.camera.recorded(phase)[ch - 20]);
+        }
+        if (23..=25).contains(&ch) && s.animation.pilot > 0. {
+            base = f64::from(crate::animate::pilot_camera(s.animation.pilot)[ch - 23]);
+        }
         if ch >= 144 && !s.finish.fx.enabled {
-            ui.small("Effects are bypassed. Press Ctrl+E to enable them.");
+            ui.small(format!(
+                "Effects are bypassed. Toggle with {}.",
+                self.prefs.keys.effects_hint()
+            ));
         }
         let active = s.animation.tracks.iter().find(|t| t.channel == ch);
         let sample = active.map_or(base, |t| t.sample(phase));
         let mut v = d.edit.filter(|e| e.0 == ch).map_or(sample, |e| e.1);
-        if value_reset(ui, &name, &mut v, min..=max, base) {
+        if ui
+            .scope_builder(
+                UiBuilder::new().scope_id(Id::unique("timeline-value").with(ch)),
+                |ui| value_reset(ui, &name, &mut v, min..=max, base),
+            )
+            .inner
+        {
             d.edit = Some((ch, v, phase));
             self.playing = false;
         }
@@ -678,7 +718,7 @@ impl Studio {
             ui.colored_label(
                 AMBER,
                 format!(
-                    "Unset key at {:.2}% · Apply before moving or exporting.",
+                    "Draft at {:.2}% · Apply or cancel before switching channels or exporting.",
                     phase * 100.
                 ),
             );
@@ -850,6 +890,7 @@ impl Studio {
                 .on_hover_text("Remove only the selected keyframe.")
                 .clicked()
             {
+                d.edit = None;
                 tr.keys.remove(d.key);
             }
             if ui
@@ -857,6 +898,7 @@ impl Studio {
                 .on_hover_text("Remove every keyframe on this channel.")
                 .clicked()
             {
+                d.edit = None;
                 tr.keys.clear();
             }
         });
@@ -1120,6 +1162,11 @@ impl Studio {
                     if ui.button("Refresh list").on_hover_text("Check for new recovery copies from other windows.").clicked(){self.desk.recovery_list=None;}
                 });
                 let files=self.desk.recovery_list.get_or_insert_with(||recoveries(&dir));
+                let protected=self.desk.recovery_origin.as_deref().or(self.current_path.as_deref());
+                if self.desk.cleanup.panel(ui,files,protected){
+                    self.desk.recovery_list=None;
+                    return;
+                }
                 if files.is_empty(){ui.label("No recovery copies yet.");}
                 let mut open=None;
                 for f in files {
@@ -1130,6 +1177,7 @@ impl Studio {
                 if let Some(path)=open{self.request(ui.ctx(),Action::Open(path));}
             });
             if panel.body_returned.is_none() {
+                self.desk.cleanup = RecoveryCleanup::default();
                 self.desk.recovery_list = None;
             }
             panel
@@ -1397,6 +1445,7 @@ impl Studio {
                     .map(|n| (n, Page::Activity, "Activity")),
             )
             .chain(crate::finish::LOOKS.map(|(name, _)| (name, Page::Effects, "Effects")))
+            .chain([("Grade", Page::Light, "Light")])
             .chain([("Grain hold (frames)", Page::Effects, "Effects")])
             .chain(crate::finish::CONTROLS.map(|name| (name, Page::Effects, "Effects")))
             .chain(sections)
@@ -1408,7 +1457,8 @@ impl Studio {
                 "Camera view" => "yaw tilt zoom lens camera recording record keyframes easing",
                 "Automate camera" => "sweep turns travel tilt range",
                 "Palette and background" => "colours colors picture transparent opacity",
-                "Geometry family" => "grade grading colour correction knot",
+                "Geometry family" => "knot",
+                "Grade" => "grading colour correction",
                 "CRT monitor and film looks" => "scan display prism anamorphic soft film preset",
                 "Source labels, functions and files" => {
                     "annotations callouts points diagram pins repository code"
@@ -1524,18 +1574,18 @@ impl Studio {
         }
         *t = Instant::now();
         if let Some(dir) = recovery_dir() {
-            let session = match self.desk.recovery_session {
-                Some(id) => id,
-                None => {
-                    let mut bytes = [0; 8];
-                    if getrandom::fill(&mut bytes).is_err() {
-                        self.note(Err("Could not create recovery session.".into()));
+            let session = match &self.desk.recovery_session {
+                Some(session) => session.clone(),
+                None => match RecoverySession::start(&dir) {
+                    Ok(session) => {
+                        self.desk.recovery_session = Some(session.clone());
+                        session
+                    }
+                    Err(e) => {
+                        self.note(Err(format!("Cannot start recovery session · {e}")));
                         return;
                     }
-                    let id = u64::from_le_bytes(bytes);
-                    self.desk.recovery_session = Some(id);
-                    id
-                }
+                },
             };
             let s = scene.clone();
             let (tx, rx) = mpsc::channel();
@@ -1549,7 +1599,7 @@ impl Studio {
                     ctx.request_repaint();
                     return;
                 }
-                let _ = tx.send(snapshot(dir, &s, session).map(|_| s));
+                let _ = tx.send(snapshot(dir, &s, session.id).map(|_| s));
                 ctx.request_repaint();
             });
         }
@@ -1561,7 +1611,32 @@ fn original() -> Scene {
 pub(super) fn recovery_dir() -> Option<PathBuf> {
     crate::data_path("Recovery")
 }
+struct RecoverySession {
+    id: u64,
+    _lease: tempfile::NamedTempFile,
+}
+impl RecoverySession {
+    // The editor and any in-flight writer share this lease. After a crash
+    // an abandoned marker has no OS lock and can no longer mask old copies.
+    fn start(dir: &std::path::Path) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+        let id = u64::from_le_bytes(bytes);
+        let lease = tempfile::Builder::new()
+            .prefix(&format!(".live-{id:016x}"))
+            .suffix(".lock")
+            .rand_bytes(0)
+            .tempfile_in(dir)
+            .map_err(|e| e.to_string())?;
+        lease.as_file().try_lock().map_err(|e| e.to_string())?;
+        Ok(Arc::new(Self { id, _lease: lease }))
+    }
+}
+#[derive(Clone, PartialEq)]
 struct Recovery {
+    bytes: u64,
+    modified: std::time::SystemTime,
     path: PathBuf,
     stamp: u64,
     session: String,
@@ -1593,12 +1668,155 @@ fn recovery_entry(path: PathBuf) -> Option<Recovery> {
         _ => return None,
     };
     let label = format!("{} · {}", title, utc_label(stamp));
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     Some(Recovery {
+        bytes: meta.len(),
+        modified: meta.modified().ok()?,
         label,
         stamp,
         session: session.to_owned(),
         path,
     })
+}
+// A window may recover a snapshot written by a session that has already
+// ended. Share a lease on the file itself, independently of writer leases.
+pub(super) fn open_recovery(
+    path: &std::path::Path,
+    dir: &std::path::Path,
+) -> std::io::Result<Option<std::fs::File>> {
+    let inside = path.parent() == Some(dir)
+        || dir.canonicalize().is_ok_and(|root| {
+            path.canonicalize()
+                .is_ok_and(|p| p.parent() == Some(root.as_path()))
+        });
+    if !inside {
+        return Ok(None);
+    }
+    let file = std::fs::File::open(path)?;
+    file.try_lock_shared()?;
+    Ok(Some(file))
+}
+impl Recovery {
+    fn remove_unchanged(&self) -> bool {
+        let Ok(file) = std::fs::File::open(&self.path) else {
+            return false;
+        };
+        // Acquire before checking metadata, keep the lock through deletion.
+        file.try_lock().is_ok()
+            && recovery_entry(self.path.clone()).as_ref() == Some(self)
+            && std::fs::remove_file(&self.path).is_ok()
+    }
+    fn removable(&self, current: Option<&std::path::Path>) -> bool {
+        if Some(self.path.as_path()) == current || self.session.len() != 16 {
+            return false;
+        }
+        let marker = self
+            .path
+            .with_file_name(format!(".live-{}.lock", self.session));
+        match std::fs::File::open(marker) {
+            Ok(file) => {
+                if file.try_lock().is_err() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        self.has_snapshot_header()
+            && std::fs::File::open(&self.path).is_ok_and(|f| f.try_lock().is_ok())
+    }
+    fn has_snapshot_header(&self) -> bool {
+        use std::io::Read;
+        // Only remove files produced by our own snapshot writer.
+        const EXPECTED: &[u8] = br#"{
+  "format": "CodeThread","#;
+        let mut header = [0; EXPECTED.len()];
+        std::fs::File::open(&self.path)
+            .and_then(|mut f| f.read_exact(&mut header))
+            .is_ok()
+            && header.as_slice() == EXPECTED
+    }
+}
+struct RecoveryCleanup {
+    keep: usize,
+    selected: Option<Vec<Recovery>>,
+    result: String,
+}
+impl Default for RecoveryCleanup {
+    fn default() -> Self {
+        Self {
+            keep: 8,
+            selected: None,
+            result: String::new(),
+        }
+    }
+}
+impl RecoveryCleanup {
+    fn panel(
+        &mut self,
+        ui: &mut Ui,
+        files: &[Recovery],
+        current: Option<&std::path::Path>,
+    ) -> bool {
+        if files.is_empty() {
+            return false;
+        }
+        let bytes = files
+            .iter()
+            .fold(0u64, |size, f| size.saturating_add(f.bytes));
+        ui.small(format!(
+            "{} copies · {:.2} MiB",
+            files.len(),
+            bytes as f64 / 1048576.
+        ));
+        if !self.result.is_empty() {
+            ui.label(&self.result);
+        }
+        let mut refresh = false;
+        let panel=ui.collapsing("Manage recovery storage",|ui|{
+            ui.small("One-time cleanup. Active sessions and the open scene are protected. Close older versions before cleaning up.");
+            if let Some(selected)=&self.selected{
+                let total=selected.iter().fold(0u64,|size,f| size.saturating_add(f.bytes));
+                ui.label(format!("Permanently delete {} older copies ({:.2} MiB)?",selected.len(),total as f64/1048576.));
+                ScrollArea::vertical().id_salt("review-removal").max_height(130.).show(ui,|ui|{
+                    for file in selected {ui.label(format!("{} · session {} · {} bytes",file.label,file.session,file.bytes)).on_hover_text(file.path.display().to_string());}
+                });
+                let mut cancel=false;
+                ui.horizontal_wrapped(|ui|{
+                    cancel=ui.button("Cancel").on_hover_text("Keep all recovery copies.").clicked();
+                    refresh=ui.button("Delete listed copies").on_hover_text("Permanently remove only these unchanged recovery files. This cannot be undone.").clicked();
+                });
+                if refresh {
+                    let deleted=remove_reviewed(selected,current);
+                    self.result=format!("Deleted {deleted} copies · {} skipped",selected.len()-deleted);
+                }
+                if cancel||refresh{self.selected=None;}
+            }else{
+                ui.horizontal_wrapped(|ui|{
+                    let label=ui.label("Keep newest");
+                    ui.add(DragValue::new(&mut self.keep).range(1..=files.len())).labelled_by(label.id).on_hover_text("Always keep this many recent copies, in addition to protected files.");
+                    if ui.button("Review cleanup").on_hover_text("List removable recovery copies without deleting them.").clicked(){
+                        let rows=files.iter().skip(self.keep).filter(|r|r.removable(current)).cloned().collect::<Vec<_>>();
+                        self.result.clear();
+                        if rows.is_empty(){self.result="No eligible recovery copies.".into();}else{self.selected=Some(rows);}
+                    }
+                });
+            }
+        });
+        if panel.body_returned.is_none() {
+            self.selected = None;
+        }
+        refresh
+    }
+}
+fn remove_reviewed(selected: &[Recovery], current: Option<&std::path::Path>) -> usize {
+    selected
+        .iter()
+        .filter(|&r| r.removable(current) && r.remove_unchanged())
+        .count()
 }
 fn utc_label(stamp: u64) -> String {
     let minutes = stamp / 60000;
@@ -1652,12 +1870,16 @@ fn recoveries(dir: &std::path::Path) -> Vec<Recovery> {
     rows.sort_by_key(|r| std::cmp::Reverse(r.stamp));
     rows
 }
-fn rotate_snapshots(dir: &std::path::Path) {
-    let mut protected = std::collections::HashSet::new();
-    for (i, r) in recoveries(dir).into_iter().enumerate() {
-        if !protected.insert(r.session) && i >= 8 {
-            let _ = std::fs::remove_file(r.path);
-        }
+fn rotate_snapshots(dir: &std::path::Path, session: u64) {
+    // A writer owns only its own random session. Other sessions can be
+    // reviewed explicitly in Library once their leases have expired.
+    let owner = format!("{session:016x}");
+    for r in recoveries(dir)
+        .into_iter()
+        .filter(|r| r.session == owner && r.has_snapshot_header())
+        .skip(8)
+    {
+        r.remove_unchanged();
     }
 }
 fn snapshot(dir: PathBuf, s: &Scene, session: u64) -> Result<(), String> {
@@ -1687,7 +1909,7 @@ fn snapshot(dir: PathBuf, s: &Scene, session: u64) -> Result<(), String> {
     };
     let file = dir.join(format!("Recovery-{stamp}-{session:016x}-{title}.json"));
     export::save(&file, s)?;
-    rotate_snapshots(&dir);
+    rotate_snapshots(&dir, session);
     Ok(())
 }
 
@@ -2066,24 +2288,67 @@ mod tests {
         assert_ne!(s.knots, base.knots);
     }
     #[test]
+    fn loaded_recovery_is_protected_until_saved_elsewhere() {
+        let mut app = Studio::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        snapshot(dir.to_owned(), &original(), 1).unwrap();
+        let rows = recoveries(dir);
+        let origin = rows[0].path.clone();
+        let lease = open_recovery(&origin, dir).unwrap();
+        app.loaded(original(), origin.clone(), lease);
+        let second = open_recovery(&origin, dir).unwrap();
+        assert_eq!(remove_reviewed(&rows, None), 0);
+        assert_eq!(app.desk.recovery_origin, Some(origin));
+        assert!(app.current_path.is_none());
+        app.prefs.history = false;
+        app.prefs.restore = false;
+        app.remember(PathBuf::from("saved-scene.json")).unwrap();
+        assert!(app.desk.recovery_origin.is_none());
+        assert_eq!(remove_reviewed(&rows, None), 0);
+        drop(second);
+        assert_eq!(remove_reviewed(&rows, None), 1);
+    }
+    #[test]
+    fn cleanup_respects_live_windows_and_changed_or_foreign_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = RecoverySession::start(dir.path()).unwrap();
+        let other = live.clone();
+        snapshot(dir.path().to_owned(), &original(), live.id).unwrap();
+        drop(live);
+        let rows = recoveries(dir.path());
+        assert_eq!(remove_reviewed(&rows, None), 0);
+        drop(other);
+        assert!(rows[0].removable(None));
+        assert_eq!(remove_reviewed(&rows, Some(&rows[0].path)), 0);
+        std::fs::write(&rows[0].path, "unrelated").unwrap();
+        assert_eq!(remove_reviewed(&rows, None), 0);
+        assert_eq!(remove_reviewed(&recoveries(dir.path()), None), 0);
+        snapshot(dir.path().to_owned(), &original(), 1).unwrap();
+        assert_eq!(remove_reviewed(&recoveries(dir.path()), None), 1);
+    }
+    #[test]
     fn recovery_retains_other_sessions_and_skips_foreign_files() {
         let dir = tempfile::tempdir().unwrap();
         let make = |stamp: u64, id: u64| {
             let path = dir
                 .path()
                 .join(format!("Recovery-{stamp}-{id:016x}-Demo.json"));
-            std::fs::write(&path, "{}").unwrap();
+            crate::export::save(&path, &original()).unwrap();
             path
         };
         let first = make(1709164800000, 1);
+        let second = make(1709164800001, 1);
+        let foreign = make(1709164799999, 2);
+        std::fs::write(&foreign, "{}").unwrap();
         let unrelated = dir.path().join("scene.json");
         std::fs::write(&unrelated, "{}").unwrap();
         for i in 1..=14 {
             make(1709164800000 + i, 2);
         }
-        rotate_snapshots(dir.path());
-        assert!(first.exists() && unrelated.exists());
-        assert_eq!(recoveries(dir.path()).len(), 9);
+        rotate_snapshots(dir.path(), 2);
+        assert!(first.exists() && second.exists() && unrelated.exists() && foreign.exists());
+        assert_eq!(recoveries(dir.path()).len(), 11);
         assert_eq!(utc_label(1709164800000), "2024-02-29  00:00:00 UTC");
     }
     #[test]
@@ -2201,4 +2466,76 @@ fn undo_restores_activity_ownership() {
     h.get_by_label("Redo").click();
     h.run();
     assert_eq!(h.state().scene.workflow.edited_weights, 1);
+}
+
+#[test]
+fn locked_roll_does_not_pin_prism_or_leave_a_false_strength() {
+    use crate::locks::{Field::*, Roll, Section};
+    let mut s = Scene::default();
+    s.finish.fx.set_weight(4, 1.);
+    let mut locks = Locks::default();
+    locks.set(FxLevel(2), true);
+    roll_one(&mut s, Roll::One(FxLook(4)), &locks, 43221);
+    assert_eq!(s.finish.fx.levels[2], 0.92);
+    assert_eq!(s.finish.fx.overrides, 0);
+    s.finish.fx.set_weight(4, 0.);
+    assert!(!s.finish.fx.active());
+    s.finish.fx.set_weight(4, 1.);
+    locks.set_all(true);
+    locks.set(FxLook(4), false);
+    let before = s.finish.fx.clone();
+    roll_one(&mut s, Roll::Section(Section::Effects), &locks, 777);
+    assert_eq!(s.finish.fx, before);
+    s.finish.fx.set_weight(4, 0.1);
+    assert_ne!(before.levels, s.finish.fx.levels);
+    locks.set_all(false);
+    s.finish.fx.set_weight(5, 1.);
+    locks.set(FxLevel(9), true);
+    roll_one(&mut s, Roll::One(FxLook(5)), &locks, 43221);
+    locks.set(FxLevel(9), false);
+    let jitter = s.finish.fx.levels[9];
+    roll_one(&mut s, Roll::One(FxLook(4)), &locks, 111);
+    assert_eq!(s.finish.fx.levels[9], jitter);
+}
+#[test]
+fn locked_torus_stays_coprime() {
+    let mut s = Scene::default();
+    s.visual.winding = [3, 2];
+    s.visual.family = crate::visual::Family::Torus;
+    let mut locks = Locks::default();
+    locks.set(Field::Family, true);
+    locks.set(Field::Winding(1), true);
+    for seed in 0..128 {
+        randomise_threads(&mut s, seed, &locks);
+        assert_eq!(s.visual.winding[1], 2);
+        assert!(coprime(s.visual.winding[0], 2));
+    }
+}
+#[test]
+fn clearing_a_track_resolves_the_draft() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let mut a = Studio::new().unwrap();
+    a.page = Page::Animate;
+    a.desk.channel = 145;
+    a.scene.animation.tracks = Arc::new(vec![Track {
+        channel: 145,
+        ease: Default::default(),
+        keys: vec![[0., 0.15]],
+    }]);
+    a.desk.edit = Some((145, 0.6, 0.));
+    let mut h = Harness::builder()
+        .with_size(vec2(520., 1800.))
+        .build_ui_state(|ui, a: &mut Studio| a.timeline(ui), a);
+    h.run();
+    h.get_by_label("Clear track").click();
+    h.run();
+    let a = h.state();
+    assert!(!a.desk.has_draft());
+    assert!(
+        a.desk
+            .with_draft(a.scene.clone())
+            .animation
+            .tracks
+            .is_empty()
+    );
 }
