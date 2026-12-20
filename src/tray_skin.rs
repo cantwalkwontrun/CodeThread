@@ -42,7 +42,7 @@ impl Skin {
                 x: info.rcMonitor.right - 2,
                 y: info.rcMonitor.bottom - 2,
             };
-            let (_, _, _, dpi) = placement(p, self.hwnd);
+            let (_, y, _, dpi) = placement(p, self.hwnd);
             ROUNDED.store(false, std::sync::atomic::Ordering::Relaxed);
             let data = self.menu as usize;
             let probe = std::thread::spawn(move || {
@@ -65,12 +65,13 @@ impl Skin {
             );
             let work = info.rcWork;
             let gap = (8 * dpi / 96) as i32;
+            let edge = y + bottom_offset(dpi);
             eprintln!(
                 "Right gap {} px, bottom gap {} px",
                 work.right - r.right,
-                work.bottom - r.bottom
+                edge - r.bottom
             );
-            assert!(r.right <= work.right - gap && r.bottom <= work.bottom - gap);
+            assert!(r.right <= work.right - gap && (1..=10).contains(&(edge - r.bottom)));
         }
     }
     pub(super) fn request(window: usize, x: i32, y: i32) {
@@ -142,7 +143,17 @@ impl Drop for Skin {
         }
     }
 }
-fn anchor(work: RECT, point: POINT, dpi: u32) -> (i32, i32, u32) {
+// The visible bottom edge includes the clipped native frame. Keep the
+// combined gap in physical pixels, independent of Windows display scaling.
+const BOTTOM_GAP: i32 = 8;
+fn frame_inset(dpi: u32) -> i32 {
+    ((2 * dpi + 48) / 96) as i32
+}
+fn bottom_offset(dpi: u32) -> i32 {
+    (BOTTOM_GAP - frame_inset(dpi).max(3)).max(1)
+}
+
+fn anchor(work: RECT, point: POINT, dpi: u32, bottom_bar: bool) -> (i32, i32, u32) {
     // Align towards the roomier half so the whole menu grows away from the bar.
     let gap = ((12 * dpi + 48) / 96) as i32;
     let axis = |p: i32, lo: i32, hi: i32| {
@@ -150,7 +161,11 @@ fn anchor(work: RECT, point: POINT, dpi: u32) -> (i32, i32, u32) {
         p.clamp(lo + inset, hi - inset)
     };
     let x = axis(point.x, work.left, work.right);
-    let y = axis(point.y, work.top, work.bottom);
+    let y = if bottom_bar || point.y >= work.bottom - gap {
+        (work.bottom - bottom_offset(dpi)).max(work.top)
+    } else {
+        axis(point.y, work.top, work.bottom)
+    };
     let mut flags = 0;
     if x - work.left > work.right - x {
         flags |= TPM_RIGHTALIGN;
@@ -176,7 +191,9 @@ fn placement(point: POINT, hwnd: HWND) -> (i32, i32, u32, u32) {
             return (point.x, point.y, TPM_BOTTOMALIGN, dpi);
         }
         let mut work = info.rcWork;
-        // Auto-hide bars may overlay the reported work area while visible.
+        // A notification icon can also be clicked inside the overflow panel.
+        // Locate the bar on this monitor even when the cursor is above it.
+        let mut bottom_bar = false;
         for class in [
             windows_sys::w!("Shell_TrayWnd"),
             windows_sys::w!("Shell_SecondaryTrayWnd"),
@@ -190,17 +207,23 @@ fn placement(point: POINT, hwnd: HWND) -> (i32, i32, u32, u32) {
                 let mut r = RECT::default();
                 if IsWindowVisible(bar) != 0
                     && GetWindowRect(bar, &mut r) != 0
-                    && point.x >= r.left
-                    && point.x < r.right
-                    && point.y >= r.top
-                    && point.y < r.bottom
+                    && MonitorFromWindow(bar, MONITOR_DEFAULTTONULL) == monitor
+                    && r.top < info.rcMonitor.bottom
+                    && r.bottom > info.rcMonitor.top
                 {
+                    bottom_bar = r.right - r.left > r.bottom - r.top
+                        && r.top
+                            >= info.rcMonitor.top
+                                + (info.rcMonitor.bottom - info.rcMonitor.top) / 2;
                     work = exclude_bar(work, r);
+                    if bottom_bar {
+                        work.bottom = work.bottom.min(r.top);
+                    }
                     break;
                 }
             }
         }
-        let (x, y, flags) = anchor(work, point, dpi);
+        let (x, y, flags) = anchor(work, point, dpi, bottom_bar);
         (x, y, flags, dpi)
     }
 }
@@ -232,7 +255,7 @@ static ROUNDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 // The system owns this transient window. Only clip our own drawn menu,
 // after Windows has finished measuring it. High contrast stays native.
-fn round_popup(owner: HWND, popup: HWND, menu: HMENU) {
+fn round_popup(owner: HWND, popup: HWND, menu: HMENU, anchor_y: i32) {
     unsafe {
         if popup.is_null()
             || GetWindowThreadProcessId(popup, std::ptr::null_mut())
@@ -250,7 +273,7 @@ fn round_popup(owner: HWND, popup: HWND, menu: HMENU) {
         // Clip to the painted content, keeping the native border out of the
         // rounded region even when the theme changes its frame thickness.
         let dpi = MENU_DPI.get();
-        let inset = ((2 * dpi + 48) / 96) as i32;
+        let inset = frame_inset(dpi);
         let mut left = inset;
         let mut top = inset;
         let mut right = rect.right - rect.left - inset;
@@ -282,6 +305,23 @@ fn round_popup(owner: HWND, popup: HWND, menu: HMENU) {
         if SetWindowRgn(popup, region, 1) == 0 {
             DeleteObject(region);
         } else {
+            // Correct unusually thick system frames using the actual clipped
+            // edge. Do not move a popup that Windows flipped to another side.
+            if rect.bottom == anchor_y {
+                let edge = anchor_y + bottom_offset(dpi);
+                let clearance = edge - (rect.top + bottom);
+                if clearance > 10 {
+                    SetWindowPos(
+                        popup,
+                        std::ptr::null_mut(),
+                        rect.left,
+                        edge - BOTTOM_GAP - bottom,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
             #[cfg(test)]
             {
                 let actual = CreateRectRgn(0, 0, 0, 0);
@@ -300,7 +340,7 @@ fn round_popup(owner: HWND, popup: HWND, menu: HMENU) {
     }
 }
 
-thread_local! { static NEED_ROUND: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
+thread_local! { static ROUND_AT: std::cell::Cell<Option<i32>> = const {std::cell::Cell::new(None)}; }
 
 unsafe extern "system" fn handler(
     hwnd: HWND,
@@ -324,15 +364,19 @@ unsafe extern "system" fn handler(
             );
             let previous = MENU_DPI.replace(dpi);
             SetForegroundWindow(hwnd);
-            NEED_ROUND.set(true);
+            ROUND_AT.set(Some(y));
             TrackPopupMenu(menu, flags, x, y, 0, hwnd, std::ptr::null());
-            NEED_ROUND.set(false);
+            ROUND_AT.set(None);
             MENU_DPI.set(previous);
             PostMessageW(hwnd, WM_NULL, 0, 0);
             return 0;
         }
-        if msg == WM_ENTERIDLE && w == MSGF_MENU as usize && l != 0 && NEED_ROUND.replace(false) {
-            round_popup(hwnd, l as HWND, menu);
+        if msg == WM_ENTERIDLE
+            && w == MSGF_MENU as usize
+            && l != 0
+            && let Some(anchor_y) = ROUND_AT.take()
+        {
+            round_popup(hwnd, l as HWND, menu, anchor_y);
         }
         if w == 0 && l != 0 && matches!(msg, WM_MEASUREITEM | WM_DRAWITEM) {
             let dpi = MENU_DPI.get();
@@ -556,7 +600,7 @@ mod tests {
             (
                 RECT { top: 1000, ..w },
                 POINT { x: -10, y: 1030 },
-                (-18, 982, TPM_RIGHTALIGN | TPM_BOTTOMALIGN),
+                (-18, 995, TPM_RIGHTALIGN | TPM_BOTTOMALIGN),
             ),
             (
                 RECT { bottom: 80, ..w },
@@ -575,8 +619,24 @@ mod tests {
             ),
         ] {
             let work = exclude_bar(w, bar);
-            assert_eq!(anchor(work, point, 144), expected);
-            assert_eq!(anchor(exclude_bar(work, bar), point, 144), expected);
+            assert_eq!(anchor(work, point, 144, false), expected);
+            assert_eq!(anchor(exclude_bar(work, bar), point, 144, false), expected);
+        }
+    }
+    #[test]
+    fn physical_gap_for_direct_and_overflow_clicks() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        for dpi in [96, 120, 144, 192, 240, 288, 384, 480] {
+            for y in [1048, 850] {
+                let (_, bottom, flags) = anchor(work, POINT { x: 1780, y }, dpi, true);
+                assert_ne!(flags & TPM_BOTTOMALIGN, 0);
+                assert!((1..=10).contains(&(work.bottom - bottom - frame_inset(dpi))));
+            }
         }
     }
     #[test]

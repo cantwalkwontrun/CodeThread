@@ -88,6 +88,7 @@ impl Package {
 }
 type Transfer = mpsc::Receiver<Result<Vec<u8>, String>>;
 pub(super) struct Offer {
+    mark: Option<TextureHandle>,
     version: String,
     same: bool,
     notes: Vec<String>,
@@ -158,6 +159,7 @@ impl Offer {
                 })
             });
         Self {
+            mark: None,
             version: v.to_owned(),
             same,
             notes: notes(release.body.as_deref().unwrap_or_default()),
@@ -232,34 +234,57 @@ impl Offer {
             }
         }
     }
-    fn header(&self, ui: &mut Ui) {
+    fn header(&mut self, ui: &mut Ui) {
+        let mark = self.mark.get_or_insert_with(|| {
+            let image = ::image::load_from_memory(include_bytes!("../assets/CodeThread.png"))
+                .expect("Bundled CodeThread icon")
+                .thumbnail(144, 144)
+                .into_rgba8();
+            ui.ctx().load_texture(
+                "CodeThread update mark",
+                ColorImage::from_rgba_unmultiplied(
+                    [image.width() as usize, image.height() as usize],
+                    image.as_raw(),
+                ),
+                TextureOptions::LINEAR,
+            )
+        });
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(54., 54.), Sense::hover());
+            let (r, _) = ui.allocate_exact_size(vec2(60., 60.), Sense::hover());
             let p = ui.painter();
-            p.rect_filled(r, 16, MINT);
-            let c = r.center();
-            let stroke = Stroke::new(2.3, INK);
-            let arc = (0..=36)
-                .map(|i| {
-                    let a = 0.1 + i as f32 * 0.14;
-                    c + vec2(a.cos(), a.sin()) * 13.
-                })
-                .collect();
-            p.add(Shape::line(arc, stroke));
-            p.line_segment([c + vec2(0., 7.), c - vec2(0., 6.)], stroke);
+            let tile = Rect::from_min_size(r.min, vec2(54., 54.));
+            p.rect_filled(tile, 15, INK);
+            p.image(
+                mark.id(),
+                tile.shrink(3.),
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+
+            // Keep the arrow clear of the central thread at every display scale.
+            let c = r.max - vec2(12., 12.);
+            p.circle_filled(c, 12., INK);
+            p.circle_filled(c, 10., MINT);
+            let stroke = Stroke::new(2., INK);
+            p.line_segment([c + vec2(0., 5.), c - vec2(0., 5.)], stroke);
             p.add(Shape::line(
-                vec![c + vec2(-6., 0.), c - vec2(0., 6.), c + vec2(6., 0.)],
+                vec![c + vec2(-5., 0.), c - vec2(0., 5.), c + vec2(5., 0.)],
                 stroke,
             ));
-            let s = c + vec2(12., -12.);
-            p.line_segment([s - vec2(0., 5.), s + vec2(0., 5.)], stroke);
-            p.line_segment([s - vec2(5., 0.), s + vec2(5., 0.)], stroke);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
                 ui.heading(RichText::new("What’s new").size(25.).strong());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(concat!("v", env!("CARGO_PKG_VERSION"), " installed"));
-                    ui.colored_label(MUTED, "→");
+                    let (arrow, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
+                    let mid = arrow.center();
+                    let stroke = Stroke::new(1.5, MUTED);
+                    ui.painter()
+                        .line_segment([mid - vec2(7., 0.), mid + vec2(6., 0.)], stroke);
+                    ui.painter().add(Shape::line(
+                        vec![mid + vec2(2., -4.), mid + vec2(6., 0.), mid + vec2(2., 4.)],
+                        stroke,
+                    ));
                     ui.label(
                         RichText::new(if self.same {
                             "New build available".into()
