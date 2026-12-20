@@ -71,6 +71,11 @@ pub mod tray {
                 .with_menu_on_left_click(false)
                 .with_menu_on_right_click(true)
                 .build()?;
+            let skin = Skin::install(&icon, popup as _);
+            let window = icon.window_handle() as usize;
+            if skin.is_some() {
+                icon.set_show_menu_on_right_click(false);
+            }
             let (tx, rx) = mpsc::channel();
             let sender = Arc::new(Sender {
                 tx,
@@ -80,6 +85,15 @@ pub mod tray {
             let click = Arc::downgrade(&sender);
             TrayIconEvent::set_event_handler(Some(move |event| {
                 if let TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Up,
+                    position,
+                    ..
+                } = event
+                    && click.upgrade().is_some()
+                {
+                    Skin::request(window, position.x as i32, position.y as i32);
+                } else if let TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
@@ -100,7 +114,7 @@ pub mod tray {
                 }
             })));
             Ok(Self {
-                _skin: Skin::install(&icon, popup as _),
+                _skin: skin,
                 _icon: icon,
                 _sender: sender,
                 rx,
@@ -173,7 +187,7 @@ pub mod tray {
             let hwnd = tray._icon.window_handle();
             let timer = unsafe { SetTimer(hwnd, 0x4354, 1000, Some(dismiss)) };
             assert_ne!(timer, 0);
-            tray._icon.show_menu();
+            tray._skin.as_ref().unwrap().test_popup();
             unsafe {
                 KillTimer(hwnd, timer);
             }
