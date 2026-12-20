@@ -64,6 +64,14 @@ struct Release {
 }
 
 fn page<T: serde::de::DeserializeOwned>(path: &str, cancel: &AtomicBool) -> Result<T, String> {
+    let data = download(path, None, cancel)?;
+    serde_json::from_slice(&data).map_err(|_| "Unexpected GitHub response.".into())
+}
+
+fn download(path: &str, asset: Option<u64>, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let file = tmp.path().join("page.json");
     #[cfg(windows)]
@@ -78,22 +86,38 @@ fn page<T: serde::de::DeserializeOwned>(path: &str, cancel: &AtomicBool) -> Resu
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
+    cmd.arg("--disable");
+    let url = if let Some(id) = asset {
+        cmd.args([
+            "--location",
+            "--max-redirs",
+            "4",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--header",
+            "Accept: application/octet-stream",
+        ]);
+        format!("https://api.github.com/repos/cantwalkwontrun/CodeThread/releases/assets/{id}")
+    } else {
+        format!("https://api.github.com/{path}")
+    };
     let mut child = cmd
         .args([
-            "--disable",
             "--silent",
             "--globoff",
             "--max-time",
             "30",
             "--max-filesize",
-            "16777216",
+            if asset.is_some() { "65536" } else { "16777216" },
             "--user-agent",
             "CodeThread",
             "--output",
         ])
         .arg(&file)
         .args(["--write-out", "%{http_code}", "--"])
-        .arg(format!("https://api.github.com/{path}"))
+        .arg(url)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -127,8 +151,7 @@ fn page<T: serde::de::DeserializeOwned>(path: &str, cancel: &AtomicBool) -> Resu
             );
         }
     }
-    let data = std::fs::read(file).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&data).map_err(|_| "Unexpected GitHub response.".into())
+    std::fs::read(file).map_err(|e| e.to_string())
 }
 
 const LATEST: &str = "repos/cantwalkwontrun/CodeThread/releases/latest";
@@ -146,29 +169,131 @@ fn version(tag: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(values)
 }
 
-fn check_release(cancel: &AtomicBool) -> Result<String, String> {
-    let latest: Release = page(LATEST, cancel).map_err(|_| {
+#[derive(serde::Deserialize)]
+struct Published {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<Asset>,
+}
+#[derive(serde::Deserialize)]
+struct Asset {
+    id: u64,
+    name: String,
+    digest: Option<String>,
+}
+
+fn build_id(text: &str) -> Option<(u64, &str)> {
+    let mut markers = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("# CodeThread-build "));
+    let mut fields = markers.next()?.split_whitespace();
+    if markers.next().is_some() || fields.next()? != env!("CARGO_PKG_VERSION") {
+        return None;
+    }
+    let time = fields.next()?.parse::<u64>().ok()?;
+    let digest = fields.next()?;
+    (fields.next().is_none()
+        && time > 0
+        && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some((time, digest))
+}
+
+struct Report {
+    available: bool,
+    text: String,
+}
+fn compare_build(local: &str, remote: &str) -> Result<Report, String> {
+    let (installed, ours) =
+        build_id(local).ok_or("Installed build information is missing or invalid.")?;
+    let (published, theirs) =
+        build_id(remote).ok_or("The published build could not be verified. Try again later.")?;
+    let available = ours != theirs && published > installed;
+    let text = if ours == theirs {
+        "You have the latest stable build.".into()
+    } else if available {
+        format!(
+            "An updated build of v{} is available. The version number is unchanged.",
+            env!("CARGO_PKG_VERSION")
+        )
+    } else if installed > published {
+        "Your build is newer than the published build.".into()
+    } else {
+        return Err("Build identifiers disagree. Review the release before updating.".into());
+    };
+    Ok(Report { available, text })
+}
+fn check_release(cancel: &AtomicBool) -> Result<Report, String> {
+    let release: Published = page(LATEST, cancel).map_err(|_| {
         "Could not reach the GitHub releases API. Check your connection or try again later."
             .to_owned()
     })?;
-    let Some(latest) = version(&latest.tag_name).filter(|_| !latest.draft) else {
-        return Err("Could not verify the latest stable version.".into());
-    };
-    let current = version(env!("CARGO_PKG_VERSION")).ok_or("Unknown application version.")?;
+    let latest = version(&release.tag_name)
+        .filter(|_| !release.draft && !release.prerelease)
+        .ok_or("Could not verify the latest stable version.")?;
+    let v = env!("CARGO_PKG_VERSION");
+    let current = version(v).ok_or("Unknown application version.")?;
     let [major, minor, patch] = latest;
-    Ok(match latest.cmp(&current) {
-        std::cmp::Ordering::Greater => format!("Version {major}.{minor}.{patch} is available."),
-        std::cmp::Ordering::Equal => "You have the latest stable version.".into(),
-        std::cmp::Ordering::Less => {
-            format!("Your version is newer than the stable release ({major}.{minor}.{patch}).")
+    if latest != current {
+        return Ok(Report {
+            available: latest > current,
+            text: if latest > current {
+                format!("Version {major}.{minor}.{patch} is available.")
+            } else {
+                format!("Your version is newer than the stable release ({major}.{minor}.{patch}).")
+            },
+        });
+    }
+    let Some(local) = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p.with_file_name("CodeThread-build.txt")).ok())
+    else {
+        return Ok(Report {
+            available: false,
+            text: "Version numbers match. This copy has no package information to compare builds."
+                .into(),
+        });
+    };
+    let incomplete = "Release files are missing or changing. Try again later.";
+    let find = |name: &str| {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .ok_or(incomplete)
+    };
+    let sums = find(&format!("CodeThread-{v}-SHA256SUMS.txt"))?;
+    let data = download("", Some(sums.id), cancel)
+        .map_err(|_| "Could not download the release checksums. Try again later.")?;
+    let remote = std::str::from_utf8(&data).map_err(|_| incomplete)?;
+    // During a same-tag upload the previous checksum file may still be visible.
+    for suffix in ["msi", "Portable.zip"] {
+        let asset = find(&format!(
+            "CodeThread-{v}-Windows-x64{}{}",
+            if suffix == "msi" { "." } else { "-" },
+            suffix
+        ))?;
+        let digest = asset
+            .digest
+            .as_deref()
+            .and_then(|s| s.strip_prefix("sha256:"))
+            .ok_or(incomplete)?;
+        if !remote
+            .lines()
+            .any(|line| line == format!("{digest}  {}", asset.name))
+        {
+            return Err(incomplete.into());
         }
-    })
+    }
+    compare_build(&local, remote)
 }
 
 #[derive(Default)]
 pub(super) struct Updates {
     pub(super) open: bool,
-    pending: Option<mpsc::Receiver<Result<String, String>>>,
+    pending: Option<mpsc::Receiver<Result<Report, String>>>,
+    next_daily: Option<u64>,
     cancel: Arc<AtomicBool>,
     status: Option<Result<String, String>>,
 }
@@ -180,6 +305,9 @@ impl Drop for Updates {
 impl Updates {
     pub(super) fn start(&mut self, ctx: &Context) {
         self.open = true;
+        self.launch(ctx);
+    }
+    fn launch(&mut self, ctx: &Context) {
         if self.pending.is_some() {
             return;
         }
@@ -201,14 +329,45 @@ impl Updates {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &Context) {
-        if !self.open {
-            return;
+    pub(super) fn tick(&mut self, ctx: &Context, prefs: &mut Preferences) -> Result<(), String> {
+        if !prefs.daily_updates {
+            self.next_daily = None;
+            if !self.open && self.pending.is_some() {
+                self.cancel.store(true, Ordering::Relaxed);
+                self.pending = None;
+            }
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if self
+                .next_daily
+                .is_none_or(|due| due <= now || due > now + 86400)
+            {
+                match prefs.claim_daily(now) {
+                    Ok(Some(0)) => {
+                        self.next_daily = Some(now + 86400);
+                        self.launch(ctx);
+                    }
+                    Ok(Some(wait)) => self.next_daily = Some(now + wait),
+                    Ok(None) => self.next_daily = None,
+                    Err(e) => {
+                        self.next_daily = Some(now + 3600);
+                        ctx.request_repaint_after(Duration::from_secs(3600));
+                        return Err(format!("Could not schedule daily update check. {e}"));
+                    }
+                }
+            }
+            if let Some(due) = self.next_daily {
+                ctx.request_repaint_after(Duration::from_secs(due.saturating_sub(now)));
+            }
         }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(result) => {
-                    self.status = Some(result);
+                    self.open |= result.as_ref().is_ok_and(|report| report.available);
+                    self.status = Some(result.map(|report| report.text));
                     self.pending = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -217,6 +376,12 @@ impl Updates {
                 }
                 _ => {}
             }
+        }
+        Ok(())
+    }
+    pub(super) fn show(&mut self, ctx: &Context) {
+        if !self.open {
+            return;
         }
         let mut open = true;
         Window::new("CodeThread updates")
@@ -244,7 +409,7 @@ impl Updates {
                     }
                 }
                 ui.small(
-                    "Only version numbers are compared. Downloads and installation are manual.",
+                    "Checks include replacement builds. Downloads and installation are manual.",
                 );
                 ui.horizontal(|ui| {
                     if ui
@@ -278,6 +443,21 @@ impl Updates {
     }
 }
 
+#[test]
+fn replacements_need_different_content_and_a_newer_build() {
+    let stamp = |n: u64, letter: &str| {
+        format!(
+            "# CodeThread-build {} {n} {}",
+            env!("CARGO_PKG_VERSION"),
+            letter.repeat(64)
+        )
+    };
+    let current = stamp(2, "a");
+    assert!(compare_build(&current, &stamp(3, "b")).unwrap().available);
+    assert!(!compare_build(&current, &stamp(3, "a")).unwrap().available);
+    assert!(!compare_build(&current, &stamp(1, "b")).unwrap().available);
+    assert!(compare_build(&current, "").is_err());
+}
 #[test]
 fn stable_versions_sort_numerically() {
     assert!(version("v0.10.0") > version("0.9.9"));
@@ -1097,7 +1277,7 @@ mod tests {
     #[test]
     #[ignore = "Requires CT_PUBLIC_REPO, an HTTPS GitHub URL with published releases"]
     fn live_github() {
-        eprintln!("{}", check_release(&AtomicBool::new(false)).unwrap());
+        eprintln!("{}", check_release(&AtomicBool::new(false)).unwrap().text);
         let url = std::env::var("CT_PUBLIC_REPO").unwrap();
         let (profile_url, repo) = url.rsplit_once('/').unwrap();
         let owner = profile(profile_url).unwrap();

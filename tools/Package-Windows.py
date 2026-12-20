@@ -8,6 +8,7 @@ import hashlib
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 import uuid
 import zipfile
@@ -37,8 +38,8 @@ def package(stage, temp):
     app = elem(doc,"Package", Name=product, Manufacturer=product, Version=version,
                UpgradeCode=str(upgrade), Scope="perUser", Language="1033", InstallerVersion="500")
     elem(app,"MajorUpgrade", Schedule="afterInstallInitialize",
-         # The refreshed 0.9.0 MSI also replaces its original public build.
-         AllowSameVersionUpgrades="yes" if version == "0.9.0" else "no",
+         # Allow refreshed packages to replace the same public version.
+         AllowSameVersionUpgrades="yes",
          DowngradeErrorMessage="A more recent version of CodeThread is installed.")
     elem(app,"MediaTemplate", EmbedCab="yes", CompressionLevel="high")
     elem(app,"Icon",Id="app.ico",SourceFile=str(stage/"assets/CodeThread.ico"))
@@ -128,6 +129,15 @@ with tempfile.TemporaryDirectory() as td:
     shutil.copyfile(args.vsix,stage/f"CodeThread-VSCode-{version}.vsix")
     verify_executable(stage/"CodeThread.exe",product,version)
     (stage/"THIRD-PARTY-NOTICES.txt").write_text(verified_notices(root,args.notices), encoding="utf8")
+    # Both distributions carry the same identity. Repacking identical files
+    # with different archive timestamps does not count as an application update.
+    payload = hashlib.sha256()
+    for path in sorted(stage.rglob("*")):
+        if path.is_file():
+            payload.update(path.relative_to(stage).as_posix().encode("utf8") + bytes(1))
+            payload.update(hashlib.sha256(path.read_bytes()).digest())
+    build = f"# CodeThread-build {version} {time.time_ns()} {payload.hexdigest()}"
+    (stage/"CodeThread-build.txt").write_text(build+"\n", encoding="ascii")
     installer=package(stage,temp)
     (stage/"portable.flag").write_text("Keep this file to store settings in Data next to CodeThread.exe.\n")
     archive=out/(name+"-Portable.zip")
@@ -139,5 +149,5 @@ with tempfile.TemporaryDirectory() as td:
         verify_portable(stage,z)
     sums=out/f"CodeThread-{version}-SHA256SUMS.txt"
     sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
-                            for p in [installer,archive,args.vsix]),encoding="utf8")
+                            for p in [installer,archive,args.vsix]) + build + "\n",encoding="utf8")
     print(sums.read_text())

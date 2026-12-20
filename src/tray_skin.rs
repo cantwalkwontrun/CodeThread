@@ -426,6 +426,18 @@ unsafe extern "system" fn handler(
                                 }
                                 line(x - px(4), y + px(2), x + px(4), y + px(2));
                             }
+                            Action::Daily => {
+                                let radius = px(7);
+                                Ellipse(dc, x - radius, y - radius, x + radius + 1, y + radius + 1);
+                                line(x, y - px(4), x, y);
+                                line(x, y, x + px(3), y + px(2));
+                                if d.itemState & windows_sys::Win32::UI::Controls::ODS_CHECKED != 0
+                                {
+                                    let right = r.right - px(20);
+                                    line(right - px(8), y, right - px(4), y + px(4));
+                                    line(right - px(4), y + px(4), right + px(4), y - px(4));
+                                }
+                            }
                             Action::Updates => {
                                 line(x, y - px(8), x, y + px(4));
                                 line(x - px(5), y - px(1), x, y + px(4));

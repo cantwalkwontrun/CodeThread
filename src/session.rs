@@ -8,6 +8,8 @@ pub(super) struct Preferences {
     pub locks: crate::locks::Locks,
     pub lock_seconds: bool,
     pub paused: bool,
+    pub daily_updates: bool,
+    last_daily: u64,
     pub autosave: bool,
     pub history: bool,
     pub channels: Vec<usize>,
@@ -29,6 +31,8 @@ impl Default for Preferences {
             locks: Default::default(),
             lock_seconds: false,
             paused: true,
+            daily_updates: false,
+            last_daily: 0,
             autosave: false,
             history: false,
             channels: Vec::new(),
@@ -99,6 +103,32 @@ impl Preferences {
         let path = Self::path().ok_or("Preferences directory unavailable")?;
         self.save_at(&path)
             .map_err(|e| format!("Could not save preferences. {e}"))
+    }
+    // Claim a daily slot under the same lock as preference writes. Multiple
+    // windows share one request, and a stale window respects a later opt-out.
+    pub(super) fn claim_daily(&mut self, now: u64) -> std::io::Result<Option<u64>> {
+        let path = Self::path().ok_or_else(|| std::io::Error::other("No preferences directory"))?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut saved: Self = serde_json::from_slice(&std::fs::read(&path)?)?;
+        if !saved.daily_updates {
+            self.daily_updates = false;
+            return Ok(None);
+        }
+        const DAY: u64 = 24 * 60 * 60;
+        if let Some(elapsed) = now.checked_sub(saved.last_daily)
+            && elapsed < DAY
+        {
+            return Ok(Some(DAY - elapsed));
+        }
+        saved.last_daily = now;
+        saved.persist(&path)?;
+        Ok(Some(0))
     }
     fn save_at(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         let parent = path
@@ -196,6 +226,7 @@ impl Preferences {
                 if let Ok(mut backup) = serde_json::from_slice::<Self>(&previous) {
                     // Recovery must respect a later decision to stop storing scene paths.
                     backup.autosave &= self.autosave;
+                    backup.daily_updates &= self.daily_updates;
                     backup.favourites.retain(|p| self.favourites.contains(p));
                     backup.recent.retain(|p| self.recent.contains(p));
                     if !self.history {
@@ -328,6 +359,8 @@ impl Studio {
  ui.small("Each session keeps up to eight snapshots, including project and picture data. Manage older copies in Library.");
  change|=ui.checkbox(&mut self.prefs.contrast,"High contrast controls and text").on_hover_text("Increase contrast for editor text and controls without affecting the render.").changed();
  if ui.checkbox(&mut self.prefs.reduced,"Reduced motion").on_hover_text("Reduce motion in the editor interface.").changed(){change=true;if self.prefs.reduced{self.playing=false;}}
+ let mut daily=self.prefs.daily_updates;
+ if ui.checkbox(&mut daily,"Check for updates daily").on_hover_text("While CodeThread is running, check GitHub at most once every 24 hours. Downloads stay manual.").changed(){self.set_daily(daily,ui.ctx());}
  if ui.button("Check releases on GitHub").on_hover_text("Open the public GitHub releases page to check for updates.").clicked()&&let Err(e)=std::process::Command::new("explorer.exe").arg("https://github.com/cantwalkwontrun/CodeThread/releases/latest").spawn(){self.note(Err(e.to_string()));}
  if ui.button("Keyboard shortcuts…").on_hover_text("Review, change or clear keyboard shortcuts.").clicked(){self.page=Page::Shortcuts;ui.close();}
             ui.small("Reopening stores the scene path on this PC. Scenes may contain project data and images.");

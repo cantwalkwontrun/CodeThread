@@ -29,7 +29,7 @@ pub mod tray {
     use std::sync::{Arc, mpsc};
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-        menu::{ContextMenu, Menu, MenuEvent, MenuItem},
+        menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem},
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +39,7 @@ pub mod tray {
         Queue,
         Shortcuts,
         Updates,
+        Daily,
         Exit,
     }
 
@@ -48,6 +49,7 @@ pub mod tray {
         (Action::Queue, "queue", "Export queue"),
         (Action::Shortcuts, "keys", "Keyboard shortcuts"),
         (Action::Updates, "updates", "Check for updates"),
+        (Action::Daily, "daily", "Check daily"),
         (Action::Exit, "exit", "Exit CodeThread"),
     ];
 
@@ -65,6 +67,7 @@ pub mod tray {
 
     pub struct Tray {
         _skin: Option<Skin>,
+        daily: CheckMenuItem,
         _icon: TrayIcon,
         _sender: Arc<Sender>,
         rx: mpsc::Receiver<Action>,
@@ -73,8 +76,15 @@ pub mod tray {
     impl Tray {
         pub fn new(ctx: &Context) -> Result<Self, Box<dyn std::error::Error>> {
             let menu = Menu::new();
-            for &(_, id, label) in ITEMS {
-                menu.append(&MenuItem::with_id(id, label, true, None))?;
+            let mut daily = None;
+            for &(action, id, label) in ITEMS {
+                if action == Action::Daily {
+                    let item = CheckMenuItem::with_id(id, label, true, false, None);
+                    menu.append(&item)?;
+                    daily = Some(item);
+                } else {
+                    menu.append(&MenuItem::with_id(id, label, true, None))?;
+                }
             }
             let popup = menu.hpopupmenu();
             let icon = TrayIconBuilder::new()
@@ -127,10 +137,16 @@ pub mod tray {
             })));
             Ok(Self {
                 _skin: skin,
+                daily: daily.ok_or("Missing daily updates command")?,
                 _icon: icon,
                 _sender: sender,
                 rx,
             })
+        }
+        pub fn sync_daily(&self, enabled: bool) {
+            if self.daily.is_checked() != enabled {
+                self.daily.set_checked(enabled);
+            }
         }
         pub fn dispatch(&self, ctx: &Context) -> Option<Action> {
             dispatch_actions(ctx, self.rx.try_iter())
@@ -141,6 +157,7 @@ pub mod tray {
         let mut restore = None;
         for action in actions {
             match action {
+                Action::Daily => restore = Some(action),
                 Action::Exit => ctx.send_viewport_cmd(ViewportCommand::Close),
                 _ => {
                     restore = Some(action);

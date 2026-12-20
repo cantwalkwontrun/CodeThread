@@ -2156,9 +2156,22 @@ impl Studio {
             }
         }
     }
+    fn set_daily(&mut self, enabled: bool, ctx: &Context) {
+        let was = self.prefs.daily_updates;
+        self.prefs.daily_updates = enabled;
+        if let Err(message) = self.prefs.write() {
+            self.prefs.daily_updates = was;
+            self.note(Err(message));
+        }
+        ctx.request_repaint();
+    }
     #[cfg(windows)]
     fn tray_action(&mut self, ctx: &Context, action: crate::brand::tray::Action) {
         use crate::brand::tray::Action as TrayAction;
+        if action == TrayAction::Daily {
+            self.set_daily(!self.prefs.daily_updates, ctx);
+            return;
+        }
         if matches!(action, TrayAction::Show | TrayAction::Exit) {
             return;
         }
@@ -2585,12 +2598,21 @@ impl eframe::App for Studio {
         #[cfg(windows)]
         if let Some(tray) = &self.tray {
             if let Some(action) = tray.dispatch(ctx) {
-                self.hidden = false;
+                if action != crate::brand::tray::Action::Daily {
+                    self.hidden = false;
+                }
                 self.tray_action(ctx, action);
             } else if minimized && !self.hidden {
                 self.hidden = true;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             }
+        }
+        if let Err(error) = self.updates.tick(ctx, &mut self.prefs) {
+            self.note(Err(error));
+        }
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            tray.sync_daily(self.prefs.daily_updates);
         }
         self.lifecycle(ctx);
     }
