@@ -42,7 +42,7 @@ impl Skin {
                 x: info.rcMonitor.right - 2,
                 y: info.rcMonitor.bottom - 2,
             };
-            let (_, y, _, dpi) = placement(p, self.hwnd);
+            let (_, y, _, dpi, taskbar) = placement(p, self.hwnd);
             ROUNDED.store(false, std::sync::atomic::Ordering::Relaxed);
             let data = self.menu as usize;
             let probe = std::thread::spawn(move || {
@@ -65,7 +65,7 @@ impl Skin {
             );
             let work = info.rcWork;
             let gap = (8 * dpi / 96) as i32;
-            let edge = y + bottom_offset(dpi);
+            let edge = taskbar.unwrap_or(y + bottom_offset(dpi));
             eprintln!(
                 "Right gap {} px, bottom gap {} px",
                 work.right - r.right,
@@ -145,14 +145,17 @@ impl Drop for Skin {
 }
 // The visible bottom edge includes the clipped native frame. Keep the
 // combined gap in physical pixels, independent of Windows display scaling.
-const BOTTOM_GAP: i32 = 8;
+const BOTTOM_GAP: i32 = 7;
 fn frame_inset(dpi: u32) -> i32 {
     ((2 * dpi + 48) / 96) as i32
 }
 fn bottom_offset(dpi: u32) -> i32 {
-    (BOTTOM_GAP - frame_inset(dpi).max(3)).max(1)
+    (BOTTOM_GAP - frame_inset(dpi).max(3)).max(0)
 }
 
+fn popup_top(edge: i32, clipped_bottom: i32) -> i32 {
+    edge - BOTTOM_GAP - clipped_bottom
+}
 fn anchor(work: RECT, point: POINT, dpi: u32, bottom_bar: bool) -> (i32, i32, u32) {
     // Align towards the roomier half so the whole menu grows away from the bar.
     let gap = ((12 * dpi + 48) / 96) as i32;
@@ -176,7 +179,7 @@ fn anchor(work: RECT, point: POINT, dpi: u32, bottom_bar: bool) -> (i32, i32, u3
     (x, y, flags)
 }
 
-fn placement(point: POINT, hwnd: HWND) -> (i32, i32, u32, u32) {
+fn placement(point: POINT, hwnd: HWND) -> (i32, i32, u32, u32, Option<i32>) {
     unsafe {
         let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -188,7 +191,7 @@ fn placement(point: POINT, hwnd: HWND) -> (i32, i32, u32, u32) {
             dpi = GetDpiForWindow(hwnd).max(96);
         }
         if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return (point.x, point.y, TPM_BOTTOMALIGN, dpi);
+            return (point.x, point.y, TPM_BOTTOMALIGN, dpi, None);
         }
         let mut work = info.rcWork;
         // A notification icon can also be clicked inside the overflow panel.
@@ -224,7 +227,9 @@ fn placement(point: POINT, hwnd: HWND) -> (i32, i32, u32, u32) {
             }
         }
         let (x, y, flags) = anchor(work, point, dpi, bottom_bar);
-        (x, y, flags, dpi)
+        let edge = (flags & TPM_BOTTOMALIGN != 0 && (bottom_bar || point.y >= work.bottom))
+            .then_some(work.bottom);
+        (x, y, flags, dpi, edge)
     }
 }
 fn exclude_bar(mut w: RECT, r: RECT) -> RECT {
@@ -255,7 +260,7 @@ static ROUNDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 // The system owns this transient window. Only clip our own drawn menu,
 // after Windows has finished measuring it. High contrast stays native.
-fn round_popup(owner: HWND, popup: HWND, menu: HMENU, anchor_y: i32) {
+fn round_popup(owner: HWND, popup: HWND, menu: HMENU, taskbar: Option<i32>) {
     unsafe {
         if popup.is_null()
             || GetWindowThreadProcessId(popup, std::ptr::null_mut())
@@ -301,21 +306,26 @@ fn round_popup(owner: HWND, popup: HWND, menu: HMENU, anchor_y: i32) {
         if region.is_null() {
             return;
         }
+        let mut bounds = RECT::default();
+        let clip = if GetRgnBox(region, &mut bounds) > 0 {
+            bounds.bottom
+        } else {
+            bottom
+        };
         // Windows takes ownership on success.
         if SetWindowRgn(popup, region, 1) == 0 {
             DeleteObject(region);
         } else {
-            // Correct unusually thick system frames using the actual clipped
-            // edge. Do not move a popup that Windows flipped to another side.
-            if rect.bottom == anchor_y {
-                let edge = anchor_y + bottom_offset(dpi);
-                let clearance = edge - (rect.top + bottom);
-                if clearance > 10 {
+            // Windows' border thickness varies by DPI and theme. Use the
+            // visible region rather than the final command's text rectangle.
+            if let Some(edge) = taskbar {
+                let top = popup_top(edge, clip);
+                if top != rect.top && rect.bottom.abs_diff(edge) <= 32 {
                     SetWindowPos(
                         popup,
                         std::ptr::null_mut(),
                         rect.left,
-                        edge - BOTTOM_GAP - bottom,
+                        top,
                         0,
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -340,7 +350,7 @@ fn round_popup(owner: HWND, popup: HWND, menu: HMENU, anchor_y: i32) {
     }
 }
 
-thread_local! { static ROUND_AT: std::cell::Cell<Option<i32>> = const {std::cell::Cell::new(None)}; }
+thread_local! { static ROUND_AT: std::cell::Cell<Option<Option<i32>>> = const {std::cell::Cell::new(None)}; }
 
 unsafe extern "system" fn handler(
     hwnd: HWND,
@@ -355,7 +365,7 @@ unsafe extern "system" fn handler(
     unsafe {
         let menu = data as HMENU;
         if msg == OPEN {
-            let (x, y, flags, dpi) = placement(
+            let (x, y, flags, dpi, taskbar) = placement(
                 POINT {
                     x: w as i32,
                     y: l as i32,
@@ -364,7 +374,7 @@ unsafe extern "system" fn handler(
             );
             let previous = MENU_DPI.replace(dpi);
             SetForegroundWindow(hwnd);
-            ROUND_AT.set(Some(y));
+            ROUND_AT.set(Some(taskbar));
             TrackPopupMenu(menu, flags, x, y, 0, hwnd, std::ptr::null());
             ROUND_AT.set(None);
             MENU_DPI.set(previous);
@@ -374,9 +384,9 @@ unsafe extern "system" fn handler(
         if msg == WM_ENTERIDLE
             && w == MSGF_MENU as usize
             && l != 0
-            && let Some(anchor_y) = ROUND_AT.take()
+            && let Some(taskbar) = ROUND_AT.take()
         {
-            round_popup(hwnd, l as HWND, menu, anchor_y);
+            round_popup(hwnd, l as HWND, menu, taskbar);
         }
         if w == 0 && l != 0 && matches!(msg, WM_MEASUREITEM | WM_DRAWITEM) {
             let dpi = MENU_DPI.get();
@@ -600,7 +610,7 @@ mod tests {
             (
                 RECT { top: 1000, ..w },
                 POINT { x: -10, y: 1030 },
-                (-18, 995, TPM_RIGHTALIGN | TPM_BOTTOMALIGN),
+                (-18, 996, TPM_RIGHTALIGN | TPM_BOTTOMALIGN),
             ),
             (
                 RECT { bottom: 80, ..w },
@@ -635,7 +645,9 @@ mod tests {
             for y in [1048, 850] {
                 let (_, bottom, flags) = anchor(work, POINT { x: 1780, y }, dpi, true);
                 assert_ne!(flags & TPM_BOTTOMALIGN, 0);
-                assert!((1..=10).contains(&(work.bottom - bottom - frame_inset(dpi))));
+                assert_eq!(bottom, work.bottom - bottom_offset(dpi));
+                let clip = 280 - frame_inset(dpi);
+                assert_eq!(popup_top(work.bottom, clip) + clip, 1025);
             }
         }
     }

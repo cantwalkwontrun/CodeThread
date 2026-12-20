@@ -38,6 +38,8 @@ mod proof;
 mod session;
 #[path = "transport.rs"]
 mod transport;
+#[path = "update_session.rs"]
+mod update_session;
 use session::{Action, Preferences, Stamp};
 const INK: Color32 = Color32::from_rgb(8, 13, 19);
 const PANEL: Color32 = Color32::from_rgb(16, 23, 31);
@@ -118,7 +120,10 @@ fn theme(ctx: &Context) {
         control_contrast(s, false);
     });
 }
-pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String> {
+pub fn run(
+    input: Option<(Result<PathBuf, String>, bool)>,
+    resume: Option<String>,
+) -> Result<(), String> {
     let opts = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([1320., 810.])
@@ -144,6 +149,13 @@ pub fn run(input: Option<(Result<PathBuf, String>, bool)>) -> Result<(), String>
             }
             studio.prefs.apply(&cc.egui_ctx);
             studio.playing = studio.prefs.autoplay();
+            if let Some(token) = resume {
+                if let Err(e) = studio.resume_update(&token) {
+                    studio.note(Err(format!("Update session restore failed. {e}")));
+                    studio.details_open = true;
+                }
+                return Ok(Box::new(studio));
+            }
             // A restored scene replaces this clean fallback only on successful load.
             if studio.prefs.random_start {
                 match desk::fresh_seed(studio.scene.seed) {
@@ -378,7 +390,7 @@ struct Studio {
     filter: String,
     error: bool,
 }
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Page {
     Shape,
     Light,
@@ -2569,7 +2581,12 @@ impl Studio {
             self.repository_dialog(&ctx);
         }
         if update_prompt {
-            let busy = self.job.is_some() || self.batch.active() || self.closing;
+            let busy = self.job.is_some()
+                || self.batch.active()
+                || self.closing
+                || self.pending.is_some()
+                || self.desk.has_draft()
+                || self.rate_error.is_some();
             if let Some(installer) = self.updates.prompt(&ctx, busy) {
                 self.request(&ctx, Action::Install(installer));
             }

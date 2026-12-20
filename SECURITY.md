@@ -10,4 +10,4 @@ Leave out private repositories, pairing codes, credentials, personal information
 - Treat temporary editor connection codes as secrets. Disconnect the editor when finished.
 - Inspect scenes and exports before sharing. Recovery folders can contain embedded pictures, project structure and activity information. Resume jobs only from folders you trust.
 - For portable builds, use a writable directory you control. Portable settings and recovery copies travel with the Data folder.
-- Compare package SHA-256 values with the checksums attached to the same GitHub release. Windows packages for v0.9.0 are unsigned.
+- Compare package SHA-256 values with the checksums attached to the same GitHub release. Windows packages for v1.0.0 are unsigned.

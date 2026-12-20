@@ -512,8 +512,8 @@ impl Studio {
             Action::Install(installer) => {
                 if self.job.is_some() || self.batch.active() || self.take.is_some() {
                     self.note(Err("Finish the current operation before updating.".into()));
-                } else if let Err(e) = installer.launch() {
-                    self.note(Err(format!("Windows Installer could not start. {e}")));
+                } else if let Err(e) = self.prepare_update(installer) {
+                    self.note(Err(e));
                     self.details_open = true;
                 } else {
                     self.proceed(ctx, Action::Exit);
@@ -529,6 +529,7 @@ impl Studio {
         if self.confirm.is_some() {
             let m = dialogue(ctx, Id::unique("unsaved"), 510., |ui| {
                 ui.heading("Unsaved changes");
+                let installing = matches!(self.confirm, Some(Action::Install(_)));
                 let pending = self.pending.is_some();
                 if let Some(w) = &self.pending {
                     ui.label(format!("Preview · {}", w.title()));
@@ -555,7 +556,11 @@ impl Studio {
                         "Cancel and correct the frame rate in Output before saving.",
                     );
                 } else if !pending {
-                    ui.label("Save your scene before continuing?");
+                    if installing {
+                        ui.label("Save your scene to a file, or keep a temporary copy so you can continue editing after the update.");
+                    } else {
+                        ui.label("Save your scene before continuing?");
+                    }
                 }
                 ui.add_space(5.);
                 ui.horizontal_wrapped(|ui| {
@@ -590,8 +595,16 @@ impl Studio {
                         self.save_scene(ctx, a);
                     }
                     if ui
-                        .button("Discard changes")
-                        .on_hover_text("Continue without saving the edits in this window.")
+                        .button(if installing {
+                            "Keep for restart"
+                        } else {
+                            "Discard changes"
+                        })
+                        .on_hover_text(if installing {
+                            "Restore these unsaved edits without overwriting your original file."
+                        } else {
+                            "Continue without saving the edits in this window."
+                        })
                         .clicked()
                         && let Some(a) = self.confirm.take()
                     {

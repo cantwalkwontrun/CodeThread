@@ -13,32 +13,68 @@ struct Package {
 }
 pub(in crate::studio) struct Installer(Vec<u8>);
 impl Installer {
-    pub(in crate::studio) fn launch(self) -> std::io::Result<()> {
+    pub(in crate::studio) fn launch(self, dir: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Error;
         let system = PathBuf::from(
             std::env::var_os("SystemRoot")
-                .ok_or_else(|| std::io::Error::other("Windows directory unavailable"))?,
+                .ok_or_else(|| Error::other("Windows directory unavailable"))?,
         )
         .join("System32");
-        // Only write the verified in-memory bytes once the user has confirmed.
-        let mut file = tempfile::Builder::new()
-            .prefix("CodeThread-")
-            .suffix(".msi")
-            .tempfile()?;
+        let hash = digest(&self.0).map_err(Error::other)?;
+        let mut file = std::fs::File::create_new(dir.join("CodeThread.msi"))?;
         file.write_all(&self.0)?;
-        file.as_file().sync_all()?;
-        // The independent installer needs the file after CodeThread exits.
-        let path = file.into_temp_path().keep().map_err(|e| e.error)?;
-        if let Err(error) = Command::new(system.join("msiexec.exe"))
-            .current_dir(system)
-            .arg("/i")
-            .arg(&path)
-            .arg("/norestart")
-            .spawn()
+        file.sync_all()?;
+        drop(file);
+        let mut command = Command::new(system.join("WindowsPowerShell/v1.0/powershell.exe"));
+        #[cfg(windows)]
         {
-            let _ = std::fs::remove_file(&path);
-            return Err(error);
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
         }
-        Ok(())
+        let mut waiter = command
+            .current_dir(&system)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("update_wait.ps1"),
+            ])
+            .env("CODETHREAD_PARENT_PID", std::process::id().to_string())
+            .env("CODETHREAD_UPDATE_PROGRAM", std::env::current_exe()?)
+            .env("CODETHREAD_UPDATE_FOLDER", dir)
+            .env("CODETHREAD_UPDATE_HASH", hash)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        // Never close on a missing or blocked helper. The helper cannot start
+        // installation until the confirmation file exists and this process exits.
+        let ready = dir.join("ready");
+        let start = Instant::now();
+        let result = loop {
+            match waiter.try_wait() {
+                Ok(Some(_)) => {
+                    break Err(Error::other(
+                        "The update helper could not verify the package or start.",
+                    ));
+                }
+                Err(e) => break Err(e),
+                Ok(None) => {}
+            }
+            if ready.is_file() {
+                break std::fs::write(dir.join("confirmed"), b"yes");
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                break Err(Error::other("The update helper did not respond."));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        if result.is_err() {
+            let _ = waiter.kill();
+            let _ = waiter.wait();
+        }
+        result
     }
 }
 #[cfg(windows)]
@@ -336,11 +372,11 @@ impl Offer {
             } else if self.package.is_none() {
                 "A verified package is unavailable here. Review the release on GitHub."
             } else if blocked {
-                "Finish the current task and any queued exports before installing."
+                "Finish active jobs, resolve import previews and apply or cancel draft edits before installing."
             } else if self.portable {
                 "Save the verified portable ZIP separately. Your current folder stays unchanged."
             } else if ready {
-                "SHA-256 matches GitHub. CodeThread will ask about unsaved changes, then close and start Windows Installer. Reopen it after installation."
+                "Download verified. CodeThread will save a temporary copy of your session, close for installation, then reopen with your scene and settings."
             } else {
                 "The MSI is unsigned. CodeThread will verify its SHA-256 against GitHub and ask before closing."
             };
@@ -386,7 +422,7 @@ impl Offer {
                             (true, false) => "Download ZIP",
                             (true, true) => "Save ZIP…",
                             (false, false) => "Download update",
-                            (false, true) => "Install and close",
+                            (false, true) => "Install and reopen",
                         };
                         if ui
                             .add_enabled(

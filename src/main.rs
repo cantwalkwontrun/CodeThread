@@ -32,7 +32,9 @@ const USAGE: &str = concat!(
 );
 fn main() {
     let first = std::env::args_os().nth(1);
+    let resume = first.as_deref() == Some(std::ffi::OsStr::new("--resume-update"));
     if first.is_none()
+        || resume
         || first.as_deref() == Some(std::ffi::OsStr::new("--open"))
         || first.as_deref() == Some(std::ffi::OsStr::new("--project-file"))
         || first.as_deref() == Some(std::ffi::OsStr::new("--editor-stdin"))
@@ -47,7 +49,14 @@ fn main() {
             };
             (path, first.is_some_and(|v| v == "--editor-stdin"))
         });
-        if let Err(e) = studio::run(input) {
+        let token = if resume {
+            std::env::args_os()
+                .nth(2)
+                .and_then(|s| s.into_string().ok())
+        } else {
+            None
+        };
+        if let Err(e) = studio::run(if resume { None } else { input }, token) {
             let _ = rfd::MessageDialog::new()
                 .set_title("CodeThread")
                 .set_description(e)
