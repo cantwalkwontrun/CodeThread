@@ -24,7 +24,7 @@ pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
 mod tray_skin;
 #[cfg(windows)]
 pub mod tray {
-    use super::tray_skin::{EXIT, SHOW, Skin};
+    use super::tray_skin::Skin;
     use eframe::egui::{Context, ViewportCommand};
     use std::sync::{Arc, mpsc};
     use tray_icon::{
@@ -32,11 +32,24 @@ pub mod tray {
         menu::{ContextMenu, Menu, MenuEvent, MenuItem},
     };
 
-    #[derive(Clone, Copy)]
-    enum Action {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Action {
         Show,
+        Library,
+        Queue,
+        Shortcuts,
+        Updates,
         Exit,
     }
+
+    pub(super) const ITEMS: &[(Action, &str, &str)] = &[
+        (Action::Show, "show", "Show CodeThread"),
+        (Action::Library, "library", "Scene library"),
+        (Action::Queue, "queue", "Export queue"),
+        (Action::Shortcuts, "keys", "Keyboard shortcuts"),
+        (Action::Updates, "updates", "Check for updates"),
+        (Action::Exit, "exit", "Exit CodeThread"),
+    ];
 
     struct Sender {
         tx: mpsc::Sender<Action>,
@@ -59,11 +72,11 @@ pub mod tray {
 
     impl Tray {
         pub fn new(ctx: &Context) -> Result<Self, Box<dyn std::error::Error>> {
-            let show = MenuItem::with_id("show", SHOW, true, None);
-            let exit = MenuItem::with_id("exit", EXIT, true, None);
-            let menu = Menu::with_items(&[&show, &exit])?;
+            let menu = Menu::new();
+            for &(_, id, label) in ITEMS {
+                menu.append(&MenuItem::with_id(id, label, true, None))?;
+            }
             let popup = menu.hpopupmenu();
-            // Resource 1 contains the outlined small sizes and full-size app art.
             let icon = TrayIconBuilder::new()
                 .with_icon(Icon::from_resource(1, None)?)
                 .with_tooltip("CodeThread")
@@ -105,12 +118,11 @@ pub mod tray {
             }));
             let menu_sender = Arc::downgrade(&sender);
             MenuEvent::set_event_handler(Some(Arc::new(move |event| {
-                if let Some(s) = menu_sender.upgrade() {
-                    match event.id.as_ref() {
-                        "show" => s.send(Action::Show),
-                        "exit" => s.send(Action::Exit),
-                        _ => {}
-                    }
+                if let Some(s) = menu_sender.upgrade()
+                    && let Some(&(action, _, _)) =
+                        ITEMS.iter().find(|(_, id, _)| *id == event.id.as_ref())
+                {
+                    s.send(action);
                 }
             })));
             Ok(Self {
@@ -120,22 +132,22 @@ pub mod tray {
                 rx,
             })
         }
-        pub fn dispatch(&self, ctx: &Context) -> bool {
+        pub fn dispatch(&self, ctx: &Context) -> Option<Action> {
             dispatch_actions(ctx, self.rx.try_iter())
         }
     }
 
-    fn dispatch_actions(ctx: &Context, actions: impl Iterator<Item = Action>) -> bool {
-        let mut restore = false;
+    fn dispatch_actions(ctx: &Context, actions: impl Iterator<Item = Action>) -> Option<Action> {
+        let mut restore = None;
         for action in actions {
             match action {
-                Action::Show => {
-                    restore = true;
+                Action::Exit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                _ => {
+                    restore = Some(action);
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
-                Action::Exit => ctx.send_viewport_cmd(ViewportCommand::Close),
             }
         }
         restore
@@ -148,7 +160,10 @@ pub mod tray {
         fn tray_actions_work_without_paint() {
             let ctx = Context::default();
             let output = ctx.run_logic(&Default::default(), |ctx| {
-                assert!(dispatch_actions(ctx, [Action::Show].into_iter()));
+                assert_eq!(
+                    dispatch_actions(ctx, [Action::Show].into_iter()),
+                    Some(Action::Show)
+                );
             });
             assert!(matches!(
                 output.viewport_commands[&eframe::egui::ViewportId::ROOT].as_slice(),
@@ -159,7 +174,7 @@ pub mod tray {
                 ]
             ));
             let output = ctx.run_logic(&Default::default(), |ctx| {
-                assert!(!dispatch_actions(ctx, [Action::Exit].into_iter()));
+                assert_eq!(dispatch_actions(ctx, [Action::Exit].into_iter()), None);
             });
             assert!(matches!(
                 output.viewport_commands[&eframe::egui::ViewportId::ROOT].as_slice(),
@@ -193,8 +208,8 @@ pub mod tray {
             }
             assert_eq!(
                 PAINTED.load(Ordering::Relaxed),
-                3,
-                "Both command rows should paint with the dark palette"
+                (1 << ITEMS.len()) - 1,
+                "Every command row should paint its icon and dark background"
             );
         }
         #[test]

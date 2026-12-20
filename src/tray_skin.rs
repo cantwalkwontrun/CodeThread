@@ -1,4 +1,4 @@
-//! Paint only our two native popup commands. Windows still owns selection,
+//! Paint our native popup commands. Windows still owns selection,
 //! keyboard navigation, accessibility, focus and dismissal.
 use std::mem::size_of;
 use tray_icon::TrayIcon;
@@ -15,14 +15,13 @@ use windows_sys::Win32::{
 };
 #[cfg(test)]
 pub(super) static PAINTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-const BG: u32 = 0x1f1710;
-const HOVER: u32 = 0x403a1b;
-const MINT: u32 = 0xc1e456;
-const TEXT: u32 = 0xeee9de;
+const BG: u32 = 0x202020;
+const HOVER: u32 = 0x383838;
+const ICON: u32 = 0xd6d6d6;
+const TEXT: u32 = 0xf5f5f5;
 const OPEN: u32 = WM_APP + 0x435;
 const ID: usize = 0x4354;
-pub(super) const SHOW: &str = "Show CodeThread";
-pub(super) const EXIT: &str = "Exit CodeThread";
+use super::tray::{Action, ITEMS};
 pub(super) struct Skin {
     hwnd: HWND,
     brush: HBRUSH,
@@ -44,16 +43,26 @@ impl Skin {
                 y: info.rcMonitor.bottom - 2,
             };
             let (_, _, _, dpi) = placement(p, self.hwnd);
+            ROUNDED.store(false, std::sync::atomic::Ordering::Relaxed);
             let data = self.menu as usize;
             let probe = std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(450));
                 let mut rect = RECT::default();
-                let result = GetMenuItemRect(std::ptr::null_mut(), data as HMENU, 1, &mut rect);
+                let result = GetMenuItemRect(
+                    std::ptr::null_mut(),
+                    data as HMENU,
+                    (ITEMS.len() - 1) as u32,
+                    &mut rect,
+                );
                 (result, rect)
             });
             SendMessageW(self.hwnd, OPEN, p.x as usize, p.y as isize);
             let (result, r) = probe.join().unwrap();
             assert_ne!(result, 0);
+            assert!(
+                ROUNDED.load(std::sync::atomic::Ordering::Relaxed),
+                "Expected rounded popup window"
+            );
             let work = info.rcWork;
             let gap = (8 * dpi / 96) as i32;
             eprintln!(
@@ -111,12 +120,11 @@ impl Skin {
                 hbrBack: brush,
                 ..Default::default()
             };
-            if SetMenuItemInfoW(menu, 0, 1, &item) == 0
-                || SetMenuItemInfoW(menu, 1, 1, &item) == 0
+            if (0..ITEMS.len() as u32).any(|pos| SetMenuItemInfoW(menu, pos, 1, &item) == 0)
                 || SetMenuInfo(menu, &info) == 0
             {
                 item.fType = MFT_STRING;
-                for pos in 0..2 {
+                for pos in 0..ITEMS.len() as u32 {
                     SetMenuItemInfoW(menu, pos, 1, &item);
                 }
             }
@@ -213,8 +221,64 @@ fn exclude_bar(mut w: RECT, r: RECT) -> RECT {
 thread_local! {static MENU_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(96) };}
 
 fn colours(selected: bool) -> (u32, u32) {
-    if selected { (HOVER, MINT) } else { (BG, TEXT) }
+    if selected {
+        (HOVER, 0xffffff)
+    } else {
+        (BG, TEXT)
+    }
 }
+#[cfg(test)]
+static ROUNDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// The system owns this transient window. Only clip our own drawn menu,
+// after Windows has finished measuring it. High contrast stays native.
+fn round_popup(owner: HWND, popup: HWND, menu: HMENU) {
+    unsafe {
+        if popup.is_null()
+            || GetWindowThreadProcessId(popup, std::ptr::null_mut())
+                != GetWindowThreadProcessId(owner, std::ptr::null_mut())
+            || SendMessageW(popup, MN_GETHMENU, 0, 0) as HMENU != menu
+            || GetMenuState(menu, 0, MF_BYPOSITION) & MFT_OWNERDRAW == 0
+        {
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(popup, &mut rect) == 0 {
+            return;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let diameter = ((22 * MENU_DPI.get() + 48) / 96) as i32;
+        if width < diameter || height < diameter {
+            return;
+        }
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        if region.is_null() {
+            return;
+        }
+        // Windows takes ownership on success.
+        if SetWindowRgn(popup, region, 1) == 0 {
+            DeleteObject(region);
+        } else {
+            #[cfg(test)]
+            {
+                let actual = CreateRectRgn(0, 0, 0, 0);
+                if !actual.is_null() {
+                    ROUNDED.store(
+                        GetWindowRgn(popup, actual) > 0
+                            && PtInRegion(actual, 0, 0) == 0
+                            && PtInRegion(actual, width / 2, height / 2) != 0,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    DeleteObject(actual);
+                }
+            }
+        }
+    }
+}
+
+thread_local! { static NEED_ROUND: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
+
 unsafe extern "system" fn handler(
     hwnd: HWND,
     msg: u32,
@@ -237,10 +301,15 @@ unsafe extern "system" fn handler(
             );
             let previous = MENU_DPI.replace(dpi);
             SetForegroundWindow(hwnd);
+            NEED_ROUND.set(true);
             TrackPopupMenu(menu, flags, x, y, 0, hwnd, std::ptr::null());
+            NEED_ROUND.set(false);
             MENU_DPI.set(previous);
             PostMessageW(hwnd, WM_NULL, 0, 0);
             return 0;
+        }
+        if msg == WM_ENTERIDLE && w == MSGF_MENU as usize && l != 0 && NEED_ROUND.replace(false) {
+            round_popup(hwnd, l as HWND, menu);
         }
         if w == 0 && l != 0 && matches!(msg, WM_MEASUREITEM | WM_DRAWITEM) {
             let dpi = MENU_DPI.get();
@@ -248,17 +317,19 @@ unsafe extern "system" fn handler(
             if msg == WM_MEASUREITEM {
                 let m = &mut *(l as *mut MEASUREITEMSTRUCT);
                 if m.CtlType == ODT_MENU {
-                    m.itemWidth = px(204) as u32;
-                    m.itemHeight = px(44) as u32;
+                    m.itemWidth = px(230) as u32;
+                    m.itemHeight = px(40) as u32;
                     return 1;
                 }
             } else {
                 let d = &*(l as *const DRAWITEMSTRUCT);
                 if d.CtlType == ODT_MENU && std::ptr::eq(d.hwndItem, menu) {
-                    let label = if d.itemID == GetMenuItemID(menu, 0) {
-                        SHOW
-                    } else {
-                        EXIT
+                    let Some((_index, &(action, _, label))) = ITEMS
+                        .iter()
+                        .enumerate()
+                        .find(|(i, _)| d.itemID == GetMenuItemID(menu, *i as i32))
+                    else {
+                        return 0;
                     };
                     let text: Vec<u16> = label.encode_utf16().collect();
                     let (bg, fg) = colours(d.itemState & ODS_SELECTED != 0);
@@ -268,7 +339,7 @@ unsafe extern "system" fn handler(
                         return 0;
                     }
                     let selected = d.itemState & ODS_SELECTED != 0;
-                    let show = label == SHOW;
+
                     let r = d.rcItem;
                     let brush = GetStockObject(DC_BRUSH);
                     SetDCBrushColor(dc, BG);
@@ -279,16 +350,16 @@ unsafe extern "system" fn handler(
                         SetDCBrushColor(dc, bg);
                         RoundRect(
                             dc,
-                            r.left + px(4),
+                            r.left + px(7),
                             r.top + px(3),
-                            r.right - px(4),
+                            r.right - px(7),
                             r.bottom - px(3),
                             px(12),
                             px(12),
                         );
                     }
-                    if !show {
-                        SetDCBrushColor(dc, 0x3b3026);
+                    if matches!(action, Action::Library | Action::Shortcuts | Action::Exit) {
+                        SetDCBrushColor(dc, 0x3a3a3a);
                         let divider = RECT {
                             left: r.left + px(14),
                             right: r.right - px(14),
@@ -297,11 +368,11 @@ unsafe extern "system" fn handler(
                         };
                         FillRect(dc, &divider, brush);
                     }
-                    let x = r.left + px(23);
+                    let x = r.left + px(25);
                     let y = (r.top + r.bottom) / 2;
-                    let ink = if show {
-                        MINT
-                    } else if selected {
+                    let ink = if !selected {
+                        ICON
+                    } else if action == Action::Exit {
                         0x9ba1ff
                     } else {
                         TEXT
@@ -314,31 +385,80 @@ unsafe extern "system" fn handler(
                             MoveToEx(dc, a, b, std::ptr::null_mut());
                             LineTo(dc, c, d);
                         };
-                        if show {
-                            RoundRect(
-                                dc,
-                                x - px(8),
-                                y - px(7),
-                                x + px(8) + 1,
-                                y + px(7) + 1,
-                                px(5),
-                                px(5),
-                            );
-                            line(x - px(8), y - px(3), x + px(8), y - px(3));
-                        } else {
-                            let radius = px(7);
-                            Arc(
-                                dc,
-                                x - radius,
-                                y - radius,
-                                x + radius + 1,
-                                y + radius + 1,
-                                x - px(4),
-                                y - radius,
-                                x + px(4),
-                                y - radius,
-                            );
-                            line(x, y - px(9), x, y + px(1));
+                        match action {
+                            Action::Library => {
+                                for left in [-7, 2] {
+                                    for top in [-7, 2] {
+                                        let a = x + left * px(7) / 7;
+                                        let b = y + top * px(7) / 7;
+                                        RoundRect(
+                                            dc,
+                                            a,
+                                            b,
+                                            a + px(6) + 1,
+                                            b + px(6) + 1,
+                                            px(3),
+                                            px(3),
+                                        );
+                                    }
+                                }
+                            }
+                            Action::Queue => {
+                                for row in [-1, 0, 1] {
+                                    let top = y + row * px(5);
+                                    line(x - px(7), top, x - px(5), top);
+                                    line(x - px(2), top, x + px(8), top);
+                                }
+                            }
+                            Action::Shortcuts => {
+                                RoundRect(
+                                    dc,
+                                    x - px(9),
+                                    y - px(6),
+                                    x + px(9) + 1,
+                                    y + px(6) + 1,
+                                    px(4),
+                                    px(4),
+                                );
+                                for col in -2..=2 {
+                                    let a = x + col * px(3);
+                                    line(a, y - px(2), a, y);
+                                }
+                                line(x - px(4), y + px(2), x + px(4), y + px(2));
+                            }
+                            Action::Updates => {
+                                line(x, y - px(8), x, y + px(4));
+                                line(x - px(5), y - px(1), x, y + px(4));
+                                line(x, y + px(4), x + px(5), y - px(1));
+                                line(x - px(7), y + px(7), x + px(7), y + px(7));
+                            }
+                            Action::Show => {
+                                RoundRect(
+                                    dc,
+                                    x - px(8),
+                                    y - px(7),
+                                    x + px(8) + 1,
+                                    y + px(7) + 1,
+                                    px(5),
+                                    px(5),
+                                );
+                                line(x - px(8), y - px(3), x + px(8), y - px(3));
+                            }
+                            Action::Exit => {
+                                let radius = px(7);
+                                Arc(
+                                    dc,
+                                    x - radius,
+                                    y - radius,
+                                    x + radius + 1,
+                                    y + radius + 1,
+                                    x - px(4),
+                                    y - radius,
+                                    x + px(4),
+                                    y - radius,
+                                );
+                                line(x, y - px(9), x, y + px(1));
+                            }
                         }
                         SelectObject(dc, old);
                         DeleteObject(pen);
@@ -365,7 +485,7 @@ unsafe extern "system" fn handler(
                     SetBkMode(dc, TRANSPARENT as i32);
                     SetTextColor(dc, fg);
                     let mut rect = d.rcItem;
-                    rect.left += px(44);
+                    rect.left += px(46);
                     DrawTextW(
                         dc,
                         text.as_ptr(),
@@ -375,12 +495,11 @@ unsafe extern "system" fn handler(
                     );
                     #[cfg(test)]
                     if GetPixel(dc, r.right - px(12), y) == bg
-                        && (x - px(9)..=x + px(9)).any(|col| GetPixel(dc, col, y) == ink)
+                        && (y - px(7)..=y + px(7)).any(|row| {
+                            (x - px(9)..=x + px(9)).any(|col| GetPixel(dc, col, row) == ink)
+                        })
                     {
-                        PAINTED.fetch_or(
-                            if label == SHOW { 1 } else { 2 },
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
+                        PAINTED.fetch_or(1 << _index, std::sync::atomic::Ordering::Relaxed);
                     }
                     RestoreDC(dc, state);
                     if !font.is_null() {

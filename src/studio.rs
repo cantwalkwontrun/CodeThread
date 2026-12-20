@@ -360,6 +360,7 @@ struct Studio {
     text: String,
     text_language: usize,
     picker: github::Picker,
+    updates: github::Updates,
     url: String,
     auth: bool,
     source_tab: usize,
@@ -622,6 +623,7 @@ impl Studio {
             text: String::new(),
             text_language: 0,
             picker: Default::default(),
+            updates: Default::default(),
             url: String::new(),
             auth: false,
             source_tab: 0,
@@ -2154,6 +2156,31 @@ impl Studio {
             }
         }
     }
+    #[cfg(windows)]
+    fn tray_action(&mut self, ctx: &Context, action: crate::brand::tray::Action) {
+        use crate::brand::tray::Action as TrayAction;
+        if matches!(action, TrayAction::Show | TrayAction::Exit) {
+            return;
+        }
+        if self.take.is_some() {
+            self.note(Err(
+                "Finish camera recording before opening tray shortcuts.".into(),
+            ));
+            return;
+        }
+        if self.cinema {
+            self.toggle(ctx);
+        }
+        self.cancel_shortcut_capture();
+        self.desk.focus = false;
+        match action {
+            TrayAction::Library => self.page = Page::Library,
+            TrayAction::Queue => self.page = Page::Queue,
+            TrayAction::Shortcuts => self.page = Page::Shortcuts,
+            TrayAction::Updates => self.updates.start(ctx),
+            _ => {}
+        }
+    }
     fn lifecycle(&mut self, ctx: &Context) {
         self.poll(ctx);
         if self.committed_exit {
@@ -2320,6 +2347,7 @@ impl Studio {
             || self.job.is_some()
             || self.take.is_some()
             || self.details_open
+            || self.updates.open
             || self.inspect
             || !ctx.input(|i| i.focused)
             || Popup::is_any_open(&ctx)
@@ -2525,6 +2553,9 @@ impl Studio {
         if self.confirm.is_none() && self.trace_offer.is_none() {
             self.repository_dialog(&ctx);
         }
+        if free && !self.cinema && self.take.is_none() {
+            self.updates.show(&ctx);
+        }
         self.dialogs(&ctx);
         if self.can_choose_drop() {
             self.drop_dialog(&ctx);
@@ -2553,8 +2584,9 @@ impl eframe::App for Studio {
         }
         #[cfg(windows)]
         if let Some(tray) = &self.tray {
-            if tray.dispatch(ctx) {
+            if let Some(action) = tray.dispatch(ctx) {
                 self.hidden = false;
+                self.tray_action(ctx, action);
             } else if minimized && !self.hidden {
                 self.hidden = true;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -2571,6 +2603,26 @@ impl eframe::App for Studio {
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
+    #[cfg(windows)]
+    #[test]
+    fn tray_shortcuts_restore_the_requested_panel() {
+        use crate::brand::tray::Action as TrayAction;
+        let ctx = Context::default();
+        let mut app = Studio::new().unwrap();
+        let scene = app.scene.clone();
+        for (action, page) in [
+            (TrayAction::Library, Page::Library),
+            (TrayAction::Queue, Page::Queue),
+            (TrayAction::Shortcuts, Page::Shortcuts),
+        ] {
+            app.cinema = true;
+            app.desk.focus = true;
+            app.tray_action(&ctx, action);
+            assert!(!app.cinema && !app.desk.focus);
+            assert_eq!(app.page, page);
+            assert!(app.scene == scene);
+        }
+    }
     #[test]
     fn delayed_preview_never_replaces_a_new_source_or_seek() {
         let mut a = Studio::new().unwrap();

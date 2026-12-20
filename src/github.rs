@@ -63,7 +63,7 @@ struct Release {
     draft: bool,
 }
 
-fn page<T: serde::de::DeserializeOwned>(path: &str, cancel: &AtomicBool) -> Result<Vec<T>, String> {
+fn page<T: serde::de::DeserializeOwned>(path: &str, cancel: &AtomicBool) -> Result<T, String> {
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let file = tmp.path().join("page.json");
     #[cfg(windows)]
@@ -131,11 +131,167 @@ fn page<T: serde::de::DeserializeOwned>(path: &str, cancel: &AtomicBool) -> Resu
     serde_json::from_slice(&data).map_err(|_| "Unexpected GitHub response.".into())
 }
 
+const LATEST: &str = "repos/cantwalkwontrun/CodeThread/releases/latest";
+
+fn version(tag: &str) -> Option<[u64; 3]> {
+    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
+    let mut values = [0; 3];
+    for value in &mut values {
+        let part = parts.next()?;
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *value = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(values)
+}
+
+fn check_release(cancel: &AtomicBool) -> Result<String, String> {
+    let latest: Release = page(LATEST, cancel).map_err(|_| {
+        "Could not reach the GitHub releases API. Check your connection or try again later."
+            .to_owned()
+    })?;
+    let Some(latest) = version(&latest.tag_name).filter(|_| !latest.draft) else {
+        return Err("Could not verify the latest stable version.".into());
+    };
+    let current = version(env!("CARGO_PKG_VERSION")).ok_or("Unknown application version.")?;
+    let [major, minor, patch] = latest;
+    Ok(match latest.cmp(&current) {
+        std::cmp::Ordering::Greater => format!("Version {major}.{minor}.{patch} is available."),
+        std::cmp::Ordering::Equal => "You have the latest stable version.".into(),
+        std::cmp::Ordering::Less => {
+            format!("Your version is newer than the stable release ({major}.{minor}.{patch}).")
+        }
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Updates {
+    pub(super) open: bool,
+    pending: Option<mpsc::Receiver<Result<String, String>>>,
+    cancel: Arc<AtomicBool>,
+    status: Option<Result<String, String>>,
+}
+impl Drop for Updates {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+impl Updates {
+    pub(super) fn start(&mut self, ctx: &Context) {
+        self.open = true;
+        if self.pending.is_some() {
+            return;
+        }
+        self.status = None;
+        self.cancel = Arc::default();
+        let cancel = self.cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        match std::thread::Builder::new()
+            .name("release-check".into())
+            .spawn(move || {
+                let result = check_release(&cancel);
+                if tx.send(result).is_ok() {
+                    wake.request_repaint();
+                }
+            }) {
+            Ok(_) => self.pending = Some(rx),
+            Err(_) => self.status = Some(Err("Could not start the version check.".into())),
+        }
+    }
+
+    pub(super) fn show(&mut self, ctx: &Context) {
+        if !self.open {
+            return;
+        }
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.status = Some(result);
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.status = Some(Err("Version check interrupted.".into()));
+                }
+                _ => {}
+            }
+        }
+        let mut open = true;
+        Window::new("CodeThread updates")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(344.)
+            .default_pos(ctx.content_rect().center() - vec2(172., 95.))
+            .frame(Frame::window(&ctx.global_style()).inner_margin(18))
+            .show(ctx, |ui| {
+                dialogue_spacing(ui);
+                ui.strong(concat!("Installed version ", env!("CARGO_PKG_VERSION")));
+                match &self.status {
+                    Some(Ok(text)) => {
+                        ui.label(text);
+                    }
+                    Some(Err(text)) => {
+                        ui.colored_label(AMBER, text);
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking GitHub…");
+                        });
+                    }
+                }
+                ui.small(
+                    "Only version numbers are compared. Downloads and installation are manual.",
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("View release")
+                        .on_hover_text(
+                            "Open the latest CodeThread release on GitHub in your browser.",
+                        )
+                        .clicked()
+                        && let Err(error) = Command::new("explorer.exe")
+                            .arg("https://github.com/cantwalkwontrun/CodeThread/releases/latest")
+                            .spawn()
+                    {
+                        self.status =
+                            Some(Err(format!("Could not open the releases page. {error}")));
+                    }
+                    if self.pending.is_none()
+                        && ui
+                            .button("Check again")
+                            .on_hover_text("Request the latest stable version from GitHub.")
+                            .clicked()
+                    {
+                        self.start(ctx);
+                    }
+                });
+            });
+        self.open = open;
+        if !open {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.pending = None;
+        }
+    }
+}
+
+#[test]
+fn stable_versions_sort_numerically() {
+    assert!(version("v0.10.0") > version("0.9.9"));
+    assert_eq!(version("v0.9.0"), Some([0, 9, 0]));
+    for bad in ["1.2", "v1.2.3-rc1", "1.2.3.4", "v2..0", "latest"] {
+        assert!(version(bad).is_none());
+    }
+}
+
 fn pages<T: serde::de::DeserializeOwned>(path: &str, stop: &AtomicBool) -> Result<Vec<T>, String> {
     let mut result = Vec::new();
     for i in 1.. {
         let sep = if path.contains('?') { '&' } else { '?' };
-        let mut items = page::<T>(&format!("{path}{sep}per_page=100&page={i}"), stop)?;
+        let mut items = page::<Vec<T>>(&format!("{path}{sep}per_page=100&page={i}"), stop)?;
         let last = items.len() < 100;
         result.append(&mut items);
         if last {
@@ -941,6 +1097,7 @@ mod tests {
     #[test]
     #[ignore = "Requires CT_PUBLIC_REPO, an HTTPS GitHub URL with published releases"]
     fn live_github() {
+        eprintln!("{}", check_release(&AtomicBool::new(false)).unwrap());
         let url = std::env::var("CT_PUBLIC_REPO").unwrap();
         let (profile_url, repo) = url.rsplit_once('/').unwrap();
         let owner = profile(profile_url).unwrap();
