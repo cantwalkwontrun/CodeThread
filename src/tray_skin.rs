@@ -393,13 +393,7 @@ unsafe extern "system" fn handler(
                     }
                     let x = r.left + px(25);
                     let y = (r.top + r.bottom) / 2;
-                    let ink = if !selected {
-                        ICON
-                    } else if action == Action::Exit {
-                        0x9ba1ff
-                    } else {
-                        TEXT
-                    };
+                    let ink = if selected { fg } else { ICON };
                     let pen = CreatePen(PS_SOLID, px(1), ink);
                     if !pen.is_null() {
                         let old = SelectObject(dc, pen);
