@@ -246,13 +246,35 @@ fn round_popup(owner: HWND, popup: HWND, menu: HMENU) {
         if GetWindowRect(popup, &mut rect) == 0 {
             return;
         }
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        let diameter = ((22 * MENU_DPI.get() + 48) / 96) as i32;
-        if width < diameter || height < diameter {
+        // Windows paints a separate square frame outside the command rows.
+        // Clip to the painted content, keeping the native border out of the
+        // rounded region even when the theme changes its frame thickness.
+        let dpi = MENU_DPI.get();
+        let inset = ((2 * dpi + 48) / 96) as i32;
+        let mut left = inset;
+        let mut top = inset;
+        let mut right = rect.right - rect.left - inset;
+        let mut bottom = rect.bottom - rect.top - inset;
+        let mut first = RECT::default();
+        let mut last = RECT::default();
+        if GetMenuItemRect(std::ptr::null_mut(), menu, 0, &mut first) != 0
+            && GetMenuItemRect(
+                std::ptr::null_mut(),
+                menu,
+                (ITEMS.len() - 1) as u32,
+                &mut last,
+            ) != 0
+        {
+            left = left.max(first.left - rect.left);
+            top = top.max(first.top - rect.top);
+            right = right.min(first.right - rect.left);
+            bottom = bottom.min(last.bottom - rect.top);
+        }
+        let diameter = ((22 * dpi + 48) / 96) as i32;
+        if right - left < diameter || bottom - top < diameter {
             return;
         }
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        let region = CreateRoundRectRgn(left, top, right + 1, bottom + 1, diameter, diameter);
         if region.is_null() {
             return;
         }
@@ -267,7 +289,8 @@ fn round_popup(owner: HWND, popup: HWND, menu: HMENU) {
                     ROUNDED.store(
                         GetWindowRgn(popup, actual) > 0
                             && PtInRegion(actual, 0, 0) == 0
-                            && PtInRegion(actual, width / 2, height / 2) != 0,
+                            && PtInRegion(actual, (left + right) / 2, top - 1) == 0
+                            && PtInRegion(actual, (left + right) / 2, (top + bottom) / 2) != 0,
                         std::sync::atomic::Ordering::Relaxed,
                     );
                     DeleteObject(actual);
