@@ -1,0 +1,404 @@
+//! Update offers use a fixed repository, numeric asset IDs and local package names.
+//! Release notes are untrusted plain text, never commands or download URLs.
+use super::*;
+use std::io::Write;
+const RELEASE: &str = "https://github.com/cantwalkwontrun/CodeThread/releases/latest";
+const MAX: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone)]
+struct Package {
+    id: u64,
+    digest: String,
+    size: u64,
+}
+pub(in crate::studio) struct Installer(Vec<u8>);
+impl Installer {
+    pub(in crate::studio) fn launch(self) -> std::io::Result<()> {
+        let system = PathBuf::from(
+            std::env::var_os("SystemRoot")
+                .ok_or_else(|| std::io::Error::other("Windows directory unavailable"))?,
+        )
+        .join("System32");
+        // Only write the verified in-memory bytes once the user has confirmed.
+        let mut file = tempfile::Builder::new()
+            .prefix("CodeThread-")
+            .suffix(".msi")
+            .tempfile()?;
+        file.write_all(&self.0)?;
+        file.as_file().sync_all()?;
+        // The independent installer needs the file after CodeThread exits.
+        let path = file.into_temp_path().keep().map_err(|e| e.error)?;
+        if let Err(error) = Command::new(system.join("msiexec.exe"))
+            .current_dir(system)
+            .arg("/i")
+            .arg(&path)
+            .arg("/norestart")
+            .spawn()
+        {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+#[cfg(windows)]
+fn digest(data: &[u8]) -> Result<String, String> {
+    use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let mut hash = [0u8; 32];
+    let length = u32::try_from(data.len()).map_err(|_| "Package too large.")?;
+    // The system hash provider reads data and fills the fixed SHA-256 buffer.
+    let code = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            data.as_ptr(),
+            length,
+            hash.as_mut_ptr(),
+            32,
+        )
+    };
+    if code != 0 {
+        return Err("Windows could not verify this download.".into());
+    }
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in hash {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+#[cfg(not(windows))]
+fn digest(_: &[u8]) -> Result<String, String> {
+    Err("Use the releases page on this platform.".into())
+}
+
+impl Package {
+    fn fetch(self, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+        let bytes = download("", Some(self.id), cancel, true)
+            .map_err(|_| "Download failed. Check your connection and try again.")?;
+        if bytes.len() as u64 != self.size || digest(&bytes)? != self.digest {
+            return Err(
+                "The download did not match GitHub’s SHA-256 digest. The file was discarded."
+                    .into(),
+            );
+        }
+        Ok(bytes)
+    }
+}
+type Transfer = mpsc::Receiver<Result<Vec<u8>, String>>;
+pub(super) struct Offer {
+    version: String,
+    same: bool,
+    notes: Vec<String>,
+    portable: bool,
+    name: String,
+    package: Option<Package>,
+    pending: Option<Transfer>,
+    verified: Option<Vec<u8>>,
+    cancel: Arc<AtomicBool>,
+    error: Option<String>,
+    saved: bool,
+}
+impl Drop for Offer {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+fn notes(body: &str) -> Vec<String> {
+    let bounded = body
+        .chars()
+        .take(16000)
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect::<String>();
+    let lines = bounded.lines().map(str::trim).collect::<Vec<_>>();
+    let section = lines.iter().position(|s| {
+        matches!(
+            s.trim_start_matches('#').trim().to_lowercase().as_str(),
+            "what's new" | "what’s new" | "changes" | "highlights"
+        )
+    });
+    let mut out = Vec::new();
+    for line in lines.iter().skip(section.map_or(0, |i| i + 1)) {
+        if section.is_some() && line.starts_with('#') {
+            break;
+        }
+        let text = line
+            .trim_start_matches('#')
+            .trim()
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .replace("**", "")
+            .replace('`', "");
+        if !text.is_empty() {
+            out.push(text);
+        }
+    }
+    if out.is_empty() {
+        out.push("No release notes were provided. You can review the release on GitHub.".into());
+    }
+    out
+}
+impl Offer {
+    pub(super) fn new(release: &Published, v: &str, same: bool) -> Self {
+        let portable =
+            std::env::current_exe().is_ok_and(|p| p.with_file_name("portable.flag").is_file());
+        let suffix = if portable { "-Portable.zip" } else { ".msi" };
+        let name = format!("CodeThread-{v}-Windows-x64{suffix}");
+        let package = release
+            .assets
+            .iter()
+            .find(|a| a.name == name && cfg!(windows) && (1..=MAX).contains(&a.size))
+            .and_then(|a| {
+                let hash = a.digest.as_deref()?.strip_prefix("sha256:")?;
+                (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Package {
+                    id: a.id,
+                    size: a.size,
+                    digest: hash.to_ascii_lowercase(),
+                })
+            });
+        Self {
+            version: v.to_owned(),
+            same,
+            notes: notes(release.body.as_deref().unwrap_or_default()),
+            portable,
+            name,
+            package,
+            pending: None,
+            verified: None,
+            cancel: Arc::default(),
+            error: None,
+            saved: false,
+        }
+    }
+    fn start(&mut self, ctx: &Context) {
+        let Some(pkg) = self.package.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancel = self.cancel.clone();
+        let wake = ctx.clone();
+        self.error = None;
+        match std::thread::Builder::new()
+            .name("update-download".into())
+            .spawn(move || {
+                let result = pkg.fetch(&cancel);
+                if tx.send(result).is_ok() {
+                    wake.request_repaint();
+                }
+            }) {
+            Ok(_) => self.pending = Some(rx),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+    fn poll(&mut self) {
+        let Some(rx) = &self.pending else { return };
+        match rx.try_recv() {
+            Ok(Ok(bytes)) => self.verified = Some(bytes),
+            Ok(Err(e)) => self.error = Some(e),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => self.error = Some("Download interrupted.".into()),
+        }
+        self.pending = None;
+    }
+    fn save_zip(&mut self, bytes: Vec<u8>) {
+        let Some(path) = save_dialog("zip", &self.name) else {
+            self.verified = Some(bytes);
+            return;
+        };
+        let write = || -> std::io::Result<()> {
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            {
+                return Err(std::io::Error::other("Choose a .zip filename."));
+            }
+            let mut file = tempfile::NamedTempFile::new_in(
+                path.parent()
+                    .ok_or_else(|| std::io::Error::other("Choose a destination."))?,
+            )?;
+            file.write_all(&bytes)?;
+            file.persist_noclobber(&path)?;
+            Ok(())
+        };
+        match write() {
+            Ok(()) => {
+                self.saved = true;
+                self.error = None;
+            }
+            Err(e) => {
+                self.error = Some(format!("Choose a new ZIP filename. {e}"));
+                self.verified = Some(bytes);
+            }
+        }
+    }
+    fn header(&self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(54., 54.), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(r, 16, MINT);
+            let c = r.center();
+            let stroke = Stroke::new(2.3, INK);
+            let arc = (0..=36)
+                .map(|i| {
+                    let a = 0.1 + i as f32 * 0.14;
+                    c + vec2(a.cos(), a.sin()) * 13.
+                })
+                .collect();
+            p.add(Shape::line(arc, stroke));
+            p.line_segment([c + vec2(0., 7.), c - vec2(0., 6.)], stroke);
+            p.add(Shape::line(
+                vec![c + vec2(-6., 0.), c - vec2(0., 6.), c + vec2(6., 0.)],
+                stroke,
+            ));
+            let s = c + vec2(12., -12.);
+            p.line_segment([s - vec2(0., 5.), s + vec2(0., 5.)], stroke);
+            p.line_segment([s - vec2(5., 0.), s + vec2(5., 0.)], stroke);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.;
+                ui.heading(RichText::new("What’s new").size(25.).strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(concat!("v", env!("CARGO_PKG_VERSION"), " installed"));
+                    ui.colored_label(MUTED, "→");
+                    ui.label(
+                        RichText::new(if self.same {
+                            "New build available".into()
+                        } else {
+                            format!("v{} available", self.version)
+                        })
+                        .color(MINT)
+                        .strong(),
+                    );
+                });
+            });
+        });
+    }
+    pub(super) fn show(&mut self, ctx: &Context, busy: bool) -> (bool, Option<Installer>) {
+        self.poll();
+        let mut close = false;
+        let mut install = None;
+        let downloading = self.pending.is_some();
+        let ready = self.verified.is_some();
+        let blocked = busy && !self.portable;
+        let modal = dialogue(ctx, Id::unique("update-offer"), 506., |ui| {
+            ui.spacing_mut().item_spacing.y = 12.;
+            self.header(ui);
+            ui.add_space(3.);
+            if self.same {
+                ui.small(
+                    "This build replaces the installed version. Notes cover the full release.",
+                );
+            }
+            ScrollArea::vertical()
+                .id_salt("release-text")
+                .auto_shrink([false, true])
+                .max_height((ctx.content_rect().height() * 0.33).clamp(92., 220.))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(1.));
+                    for item in &self.notes {
+                        ui.add(
+                            Label::new(
+                                RichText::new(item)
+                                    .size(ui.text_style_height(&TextStyle::Body).max(14.) - 1.),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+            ui.separator();
+            let message = if self.saved {
+                "ZIP saved. Extract it into a new folder and copy your Data folder before switching."
+            } else if self.package.is_none() {
+                "A verified package is unavailable here. Review the release on GitHub."
+            } else if blocked {
+                "Finish the current task and any queued exports before installing."
+            } else if self.portable {
+                "Save the verified portable ZIP separately. Your current folder stays unchanged."
+            } else if ready {
+                "SHA-256 matches GitHub. CodeThread will ask about unsaved changes, then close and start Windows Installer. Reopen it after installation."
+            } else {
+                "The MSI is unsigned. CodeThread will verify its SHA-256 against GitHub and ask before closing."
+            };
+            Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .inner_margin(12)
+                .corner_radius(10)
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(16., 18.), Sense::hover());
+                        let p = ui.painter();
+                        p.circle_stroke(r.center(), 7., Stroke::new(1.2, MUTED));
+                        p.circle_filled(r.center() - vec2(0., 3.), 1., MUTED);
+                        p.line_segment(
+                            [r.center(), r.center() + vec2(0., 4.)],
+                            Stroke::new(1.5, MUTED),
+                        );
+                        ui.add(Label::new(message).wrap());
+                    });
+                });
+            if let Some(error) = &self.error {
+                ui.colored_label(AMBER, error);
+            }
+            if downloading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Downloading and verifying…");
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .link("Release notes")
+                    .on_hover_text("View the complete release on GitHub.")
+                    .clicked()
+                    && let Err(e) = Command::new("explorer.exe").arg(RELEASE).spawn()
+                {
+                    self.error = Some(e.to_string());
+                }
+                if ui.available_width()<290. { ui.end_row(); }
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                    if !self.saved && !downloading && let Some(package)=&self.package {
+                        let label = match (self.portable, ready) {
+                            (true, false) => "Download ZIP",
+                            (true, true) => "Save ZIP…",
+                            (false, false) => "Download update",
+                            (false, true) => "Install and close",
+                        };
+                        if ui
+                            .add_enabled(
+                                !blocked,
+                                Button::new(RichText::new(label).strong().color(INK))
+                                    .fill(MINT)
+                                    .corner_radius(18),
+                            )
+                            .on_hover_text(if ready {if self.portable {"Save the verified archive to a new file."}else{"Continue to Windows Installer after resolving any unsaved changes."}.to_owned()} else {format!("Download {:.1} MB from GitHub and verify SHA-256.",package.size as f64/1_000_000.)})
+                            .on_disabled_hover_text("Wait for the current job and export queue to finish.")
+                            .clicked()
+                        {
+                            if let Some(bytes) = self.verified.take() {
+                                if self.portable {
+                                    self.save_zip(bytes);
+                                } else {
+                                    install = Some(Installer(bytes));
+                                    close = true;
+                                }
+                            } else {
+                                self.start(ctx);
+                            }
+                        }
+                    }
+                    let label = if self.saved {
+                        "Done"
+                    } else if downloading {
+                        "Cancel"
+                    } else {
+                        "Later"
+                    };
+                    if ui.add(Button::new(label).corner_radius(18)).on_hover_text("Return to the editor. Check for updates again at any time.").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        (close || modal.should_close(), install)
+    }
+}

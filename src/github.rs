@@ -1,6 +1,10 @@
 //! GitHub discovery is public and opt-in. Git handles source downloads separately.
 use super::*;
+#[path = "whats_new.rs"]
+mod whats_new;
 use std::process::{Command, Stdio};
+pub(super) use whats_new::Installer;
+use whats_new::Offer;
 
 pub(super) fn profile(raw: &str) -> Option<String> {
     let path = raw.trim().strip_prefix("https://github.com/")?;
@@ -64,11 +68,16 @@ struct Release {
 }
 
 fn page<T: serde::de::DeserializeOwned>(path: &str, cancel: &AtomicBool) -> Result<T, String> {
-    let data = download(path, None, cancel)?;
+    let data = download(path, None, cancel, false)?;
     serde_json::from_slice(&data).map_err(|_| "Unexpected GitHub response.".into())
 }
 
-fn download(path: &str, asset: Option<u64>, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+fn download(
+    path: &str,
+    asset: Option<u64>,
+    cancel: &AtomicBool,
+    package: bool,
+) -> Result<Vec<u8>, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
@@ -108,9 +117,15 @@ fn download(path: &str, asset: Option<u64>, cancel: &AtomicBool) -> Result<Vec<u
             "--silent",
             "--globoff",
             "--max-time",
-            "30",
+            if package { "180" } else { "30" },
             "--max-filesize",
-            if asset.is_some() { "65536" } else { "16777216" },
+            if package {
+                "134217728"
+            } else if asset.is_some() {
+                "65536"
+            } else {
+                "16777216"
+            },
             "--user-agent",
             "CodeThread",
             "--output",
@@ -151,6 +166,9 @@ fn download(path: &str, asset: Option<u64>, cancel: &AtomicBool) -> Result<Vec<u
             );
         }
     }
+    if package && std::fs::metadata(&file).map_err(|e| e.to_string())?.len() > 134217728 {
+        return Err("The package exceeds the download limit.".into());
+    }
     std::fs::read(file).map_err(|e| e.to_string())
 }
 
@@ -171,6 +189,7 @@ fn version(tag: &str) -> Option<[u64; 3]> {
 
 #[derive(serde::Deserialize)]
 struct Published {
+    body: Option<String>,
     tag_name: String,
     draft: bool,
     prerelease: bool,
@@ -178,6 +197,7 @@ struct Published {
 }
 #[derive(serde::Deserialize)]
 struct Asset {
+    size: u64,
     id: u64,
     name: String,
     digest: Option<String>,
@@ -201,6 +221,7 @@ fn build_id(text: &str) -> Option<(u64, &str)> {
 }
 
 struct Report {
+    offer: Option<Offer>,
     available: bool,
     text: String,
 }
@@ -222,7 +243,11 @@ fn compare_build(local: &str, remote: &str) -> Result<Report, String> {
     } else {
         return Err("Build identifiers disagree. Review the release before updating.".into());
     };
-    Ok(Report { available, text })
+    Ok(Report {
+        offer: None,
+        available,
+        text,
+    })
 }
 fn check_release(cancel: &AtomicBool) -> Result<Report, String> {
     let release: Published = page(LATEST, cancel).map_err(|_| {
@@ -235,14 +260,23 @@ fn check_release(cancel: &AtomicBool) -> Result<Report, String> {
     let v = env!("CARGO_PKG_VERSION");
     let current = version(v).ok_or("Unknown application version.")?;
     let [major, minor, patch] = latest;
+    if latest < current {
+        return Ok(Report {
+            offer: None,
+            available: false,
+            text: format!(
+                "Your version is newer than the stable release ({major}.{minor}.{patch})."
+            ),
+        });
+    }
+    let target = format!("{major}.{minor}.{patch}");
+    let v = target.as_str();
+    let offer = || Offer::new(&release, v, latest == current);
     if latest != current {
         return Ok(Report {
-            available: latest > current,
-            text: if latest > current {
-                format!("Version {major}.{minor}.{patch} is available.")
-            } else {
-                format!("Your version is newer than the stable release ({major}.{minor}.{patch}).")
-            },
+            offer: Some(offer()),
+            available: true,
+            text: format!("Version {v} is available."),
         });
     }
     let Some(local) = std::env::current_exe()
@@ -250,6 +284,7 @@ fn check_release(cancel: &AtomicBool) -> Result<Report, String> {
         .and_then(|p| std::fs::read_to_string(p.with_file_name("CodeThread-build.txt")).ok())
     else {
         return Ok(Report {
+            offer: None,
             available: false,
             text: "Version numbers match. This copy has no package information to compare builds."
                 .into(),
@@ -264,7 +299,7 @@ fn check_release(cancel: &AtomicBool) -> Result<Report, String> {
             .ok_or(incomplete)
     };
     let sums = find(&format!("CodeThread-{v}-SHA256SUMS.txt"))?;
-    let data = download("", Some(sums.id), cancel)
+    let data = download("", Some(sums.id), cancel, false)
         .map_err(|_| "Could not download the release checksums. Try again later.")?;
     let remote = std::str::from_utf8(&data).map_err(|_| incomplete)?;
     // During a same-tag upload the previous checksum file may still be visible.
@@ -286,11 +321,16 @@ fn check_release(cancel: &AtomicBool) -> Result<Report, String> {
             return Err(incomplete.into());
         }
     }
-    compare_build(&local, remote)
+    let mut report = compare_build(&local, remote)?;
+    if report.available {
+        report.offer = Some(offer());
+    }
+    Ok(report)
 }
 
 #[derive(Default)]
 pub(super) struct Updates {
+    offer: Option<Offer>,
     pub(super) open: bool,
     pending: Option<mpsc::Receiver<Result<Report, String>>>,
     next_daily: Option<u64>,
@@ -305,10 +345,12 @@ impl Drop for Updates {
 impl Updates {
     pub(super) fn start(&mut self, ctx: &Context) {
         self.open = true;
-        self.launch(ctx);
+        if self.offer.is_none() {
+            self.launch(ctx);
+        }
     }
     fn launch(&mut self, ctx: &Context) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.offer.is_some() {
             return;
         }
         self.status = None;
@@ -367,7 +409,10 @@ impl Updates {
             match rx.try_recv() {
                 Ok(result) => {
                     self.open |= result.as_ref().is_ok_and(|report| report.available);
-                    self.status = Some(result.map(|report| report.text));
+                    self.status = Some(result.map(|report| {
+                        self.offer = report.offer;
+                        report.text
+                    }));
                     self.pending = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -378,6 +423,18 @@ impl Updates {
             }
         }
         Ok(())
+    }
+    pub(super) fn ready(&self) -> bool {
+        self.open && self.offer.is_some()
+    }
+    pub(super) fn prompt(&mut self, ctx: &Context, busy: bool) -> Option<Installer> {
+        let offer = self.offer.as_mut()?;
+        let (dismiss, installer) = offer.show(ctx, busy);
+        if dismiss {
+            self.open = false;
+            self.offer = None;
+        }
+        installer
     }
     pub(super) fn show(&mut self, ctx: &Context) {
         if !self.open {

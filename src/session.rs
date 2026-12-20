@@ -279,6 +279,7 @@ impl Preferences {
     }
 }
 pub(super) enum Action {
+    Install(github::Installer),
     Open(PathBuf),
     Exit,
 }
@@ -361,7 +362,7 @@ impl Studio {
  if ui.checkbox(&mut self.prefs.reduced,"Reduced motion").on_hover_text("Reduce motion in the editor interface.").changed(){change=true;if self.prefs.reduced{self.playing=false;}}
  let mut daily=self.prefs.daily_updates;
  if ui.checkbox(&mut daily,"Check for updates daily").on_hover_text("While CodeThread is running, check GitHub at most once every 24 hours. Downloads stay manual.").changed(){self.set_daily(daily,ui.ctx());}
- if ui.button("Check releases on GitHub").on_hover_text("Open the public GitHub releases page to check for updates.").clicked()&&let Err(e)=std::process::Command::new("explorer.exe").arg("https://github.com/cantwalkwontrun/CodeThread/releases/latest").spawn(){self.note(Err(e.to_string()));}
+ if ui.button("Check for updates").on_hover_text("Check GitHub for a newer version or a replacement build.").clicked(){self.updates.start(ui.ctx());ui.close();}
  if ui.button("Keyboard shortcuts…").on_hover_text("Review, change or clear keyboard shortcuts.").clicked(){self.page=Page::Shortcuts;ui.close();}
             ui.small("Reopening stores the scene path on this PC. Scenes may contain project data and images.");
             change|=ui.checkbox(&mut self.prefs.lock_seconds,"Keep elapsed time when retiming").on_hover_text("Preserve elapsed time when changing timeline timing.").changed();
@@ -508,6 +509,16 @@ impl Studio {
     pub(super) fn proceed(&mut self, ctx: &Context, action: Action) {
         match action {
             Action::Open(path) => self.open(ctx, path),
+            Action::Install(installer) => {
+                if self.job.is_some() || self.batch.active() || self.take.is_some() {
+                    self.note(Err("Finish the current operation before updating.".into()));
+                } else if let Err(e) = installer.launch() {
+                    self.note(Err(format!("Windows Installer could not start. {e}")));
+                    self.details_open = true;
+                } else {
+                    self.proceed(ctx, Action::Exit);
+                }
+            }
             Action::Exit => {
                 self.committed_exit = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);

@@ -2353,6 +2353,8 @@ impl Studio {
             && self.trace_offer.is_none()
             && !self.picker.open
             && !self.can_choose_drop();
+        let update_prompt = free && !self.cinema && self.take.is_none() && self.updates.ready();
+        let free = free && !update_prompt;
         if self.page != Page::Shortcuts
             || self.desk.focus
             || self.cinema
@@ -2566,7 +2568,12 @@ impl Studio {
         if self.confirm.is_none() && self.trace_offer.is_none() {
             self.repository_dialog(&ctx);
         }
-        if free && !self.cinema && self.take.is_none() {
+        if update_prompt {
+            let busy = self.job.is_some() || self.batch.active() || self.closing;
+            if let Some(installer) = self.updates.prompt(&ctx, busy) {
+                self.request(&ctx, Action::Install(installer));
+            }
+        } else if free && !self.cinema && self.take.is_none() {
             self.updates.show(&ctx);
         }
         self.dialogs(&ctx);
