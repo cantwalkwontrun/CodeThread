@@ -3,7 +3,7 @@ pub(super) fn page(name: &str) -> &'static str {
     match name {
         "Shape" => "Change the weave’s geometry, size, sampling, lens and graphics settings.",
         "Light" => "Adjust brightness, palette, glow and background.",
-        "Motion" => "Set movement, rotation and camera paths.",
+        "Motion" => "Set movement, rotation and camera paths. Use Animate for keyframes.",
         "Effects" => "Apply display and film treatments to the weave.",
         "Labels" => "Attach optional markers to imported files and functions.",
         "Activity" => "Import sources and choose how their activity drives pulses.",

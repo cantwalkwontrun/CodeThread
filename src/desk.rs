@@ -8,6 +8,8 @@ pub(super) struct Desk {
     future: Vec<Scene>,
     merging: bool,
     pub(super) travel: bool,
+    pub(super) key_origin: Option<(Page, usize)>,
+    reveal_key: bool,
     channel: usize,
     key: usize,
     edit: Option<(usize, f64, f64)>,
@@ -115,7 +117,7 @@ pub(super) fn randomise_threads(s: &mut Scene, seed: u32, locks: &Locks) {
     v.auto_frame = true;
     let knots = [[2, 3], [3, 4], [2, 5], [3, 5], [4, 5], [3, 7], [5, 7]];
     v.winding = knots[(rand() * knots.len() as f32) as usize];
-    v.frequency = [2, 3, 1 + (rand() * 7.) as i32, 1 + (rand() * 7.) as i32];
+    v.frequency = std::array::from_fn(|_| 1 + (rand() * 7.) as i32);
     v.amplitude = std::array::from_fn(|_| 180. + rand() * 310.);
     v.offset = std::array::from_fn(|_| rand() * 360.);
     v.harmonic = std::array::from_fn(|_| rand() * 240. - 120.);
@@ -363,6 +365,9 @@ fn vary(s: &Scene, locks: [bool; 5], seed: u32) -> Scene {
     t
 }
 impl Desk {
+    pub(super) fn current_channel(&self) -> usize {
+        self.channel
+    }
     pub fn new() -> Self {
         Self {
             seed: 7389,
@@ -401,6 +406,8 @@ impl Desk {
         }
     }
     pub fn clear(&mut self) {
+        self.key_origin = None;
+        self.reveal_key = false;
         self.gallery.clear();
         self.compare = false;
         self.cursor = 0;
@@ -509,6 +516,12 @@ impl Desk {
         self.travel = false;
     }
 }
+fn can_set_key(tracks: &[Track], active: Option<&Track>, phase: f64) -> bool {
+    active.is_some_and(|tr| tr.keys.iter().any(|k| (k[0] - phase).abs() < 1e-9))
+        || (active.is_none_or(|tr| tr.keys.len() < 4096)
+            && tracks.iter().map(|t| t.keys.len()).sum::<usize>() < 65536)
+}
+
 fn smooth(path: &mut Arc<Vec<crate::camera::Key>>) {
     let old = path.clone();
     let n = old.len();
@@ -572,50 +585,160 @@ impl Studio {
             self.install_edit(s);
         }
     }
-    pub(super) fn tools_row(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            let wide = ui.available_width() > 380.;
-            ui.spacing_mut().button_padding.x = if wide { 7. } else { 4. };
-            ui.spacing_mut().item_spacing.x = if wide { 5. } else { 3. };
-            ui.spacing_mut().interact_size.y = 31.;
-            for i in Page::TOOLS {
-                let name = i.title();
-                ui.selectable_value(&mut self.page, i, name)
-                    .on_hover_text(crate::studio::help::page(name));
+    pub(super) fn slider_history(&self) -> (bool, bool) {
+        let enabled = self.take.is_none()
+            && self.job.is_none()
+            && self.rate_error.is_none()
+            && self.pending.is_none()
+            && !self.desk.has_draft();
+        (
+            enabled && !self.desk.past.is_empty(),
+            enabled && !self.desk.future.is_empty(),
+        )
+    }
+    pub(super) fn history_actions(&mut self, ui: &mut Ui, menu: bool) {
+        ui.add_enabled_ui(self.job.is_none(), |ui| {
+            if !menu {
+                ui.spacing_mut().item_spacing.x = 2.;
+                ui.spacing_mut().interact_size = vec2(28., 28.);
             }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    self.rate_error.is_some()
-                        || self.pending.is_some()
-                        || self.desk.has_draft()
-                        || !self.desk.past.is_empty(),
-                    Button::new("Undo"),
-                )
-                .on_hover_text("Undo the last edit or discard a pending preview.")
-                .on_disabled_hover_text("Undo the last edit or discard a pending preview.")
-                .clicked()
+            let command = |ui: &mut Ui, enabled: bool, icon: Icon, label: &str, key: &str| {
+                if menu {
+                    ui.add_enabled(enabled, icon.action(label).shortcut_text(key.to_owned()))
+                } else {
+                    ui.add_enabled(enabled, icon.compact(label))
+                }
+            };
+            let undo = if self.rate_error.is_some() {
+                "Undo invalid frame rate"
+            } else if self.pending.is_some() {
+                "Undo import preview"
+            } else if self.desk.has_draft() {
+                "Undo draft key"
+            } else {
+                "Undo"
+            };
+            if command(
+                ui,
+                self.rate_error.is_some()
+                    || self.pending.is_some()
+                    || self.desk.has_draft()
+                    || !self.desk.past.is_empty(),
+                Icon::Undo,
+                undo,
+                self.prefs.keys.name(5),
+            )
+            .on_hover_text(if undo == "Undo" {
+                "Undo the last edit"
+            } else {
+                undo
+            })
+            .on_disabled_hover_text("Undo the last edit or discard a pending preview.")
+            .clicked()
             {
+                if menu {
+                    ui.close();
+                }
                 self.history(false)
             }
-            if ui
-                .add_enabled(
-                    self.pending.is_none()
-                        && self.rate_error.is_none()
-                        && !self.desk.has_draft()
-                        && !self.desk.future.is_empty(),
-                    Button::new("Redo"),
-                )
-                .on_hover_text("Reapply the last edit you undid.")
-                .on_disabled_hover_text("Reapply the last edit you undid.")
-                .clicked()
+            if command(
+                ui,
+                self.pending.is_none()
+                    && self.rate_error.is_none()
+                    && !self.desk.has_draft()
+                    && !self.desk.future.is_empty(),
+                Icon::Redo,
+                "Redo",
+                self.prefs.keys.name(6),
+            )
+            .on_hover_text("Reapply the last edit you undid.")
+            .on_disabled_hover_text("Reapply the last edit you undid.")
+            .clicked()
             {
+                if menu {
+                    ui.close();
+                }
                 self.history(true)
             }
-            self.reset_panel(ui);
+            if !menu {
+                self.reset_panel(ui);
+            }
         });
     }
+    pub(super) fn open_curve(&mut self, ch: usize) {
+        if !self.desk.has_draft() {
+            self.desk.channel = ch;
+            self.desk.key = 0;
+            self.desk.find.clear();
+            self.desk.key_origin = None;
+            self.desk.reveal_key = true;
+        }
+        self.navigate(Page::Animate);
+    }
+    pub(super) fn key_slider(&mut self, ch: usize) {
+        if self.desk.has_draft() {
+            self.note(Err(
+                "Apply or cancel the draft in Animate before setting a key.".into(),
+            ));
+            return;
+        }
+        let phase = self.scene.phase(self.frame());
+        let (name, min, max, value) = param(&self.scene, ch);
+        let tracks = &self.scene.animation.tracks;
+        let active = tracks.iter().find(|t| t.channel == ch);
+        if !can_set_key(tracks, active, phase) {
+            self.note(Err("Key limit reached. Remove a key to add another.".into()));
+            return;
+        }
+        let tracks = Arc::make_mut(&mut self.scene.animation.tracks);
+        let index = tracks
+            .iter()
+            .position(|t| t.channel == ch)
+            .unwrap_or_else(|| {
+                tracks.push(Track {
+                    channel: ch,
+                    ease: Default::default(),
+                    keys: vec![],
+                });
+                tracks.len() - 1
+            });
+        let track = &mut tracks[index];
+        track.put(phase, value.clamp(min, max));
+        self.playing = false;
+        self.desk.key = track.keys.partition_point(|k| k[0] < phase - 1e-9);
+        self.desk.channel = ch;
+        self.desk.find.clear();
+        self.desk.key_origin = Some((self.page, ch));
+        self.desk.reveal_key = true;
+        self.navigate(Page::Animate);
+        self.note(Ok(format!("{name} key set at {:.2}%", phase * 100.)));
+    }
+
+    pub(super) fn key_back(&mut self, ui: &mut Ui) {
+        if let Some((page, ch)) = self.desk.key_origin {
+            let back = ui
+                .button(format!("Back to {} (Esc)", page.title()))
+                .on_hover_text("Return to the slider that opened this track.")
+                .clicked();
+            if back
+                || (ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+                    && !Popup::is_any_open(ui.ctx())
+                    && !ui.ctx().text_edit_focused()
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
+            {
+                self.navigate(page);
+                self.desk.key_origin = None;
+                self.desk.reveal_key = false;
+                ui.data_mut(|d| d.insert_temp(Id::unique("return-slider"), ch));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
     pub(super) fn timeline(&mut self, ui: &mut Ui) {
+        ui.small(
+            "Animate changes settings over time. Right-click a supported slider to set a keyframe.",
+        );
         title(ui, "Motion director");
         let phase = self.scene.phase(self.frame());
         if self.desk.expire_draft(phase) {
@@ -645,7 +768,7 @@ impl Studio {
                 for &i in &self.prefs.channels {
                     if i < CHANNELS
                         && ui
-                            .selectable_value(&mut d.channel, i, format!("★ {}", param(s, i).0))
+                            .choice(&mut d.channel, i, format!("★ {}", param(s, i).0))
                             .on_hover_text("Edit this pinned animation channel.")
                             .changed()
                     {
@@ -663,7 +786,7 @@ impl Studio {
                         let label = param(s, i).0;
                         if label.to_lowercase().contains(&d.find.to_lowercase())
                             && ui
-                                .selectable_value(&mut d.channel, i, label)
+                                .choice(&mut d.channel, i, label)
                                 .on_hover_text("Choose this setting for keyframe editing.")
                                 .changed()
                         {
@@ -677,7 +800,7 @@ impl Studio {
             ui.horizontal_wrapped(|ui| {
                 for tr in s.animation.tracks.iter() {
                     if ui
-                        .selectable_value(&mut d.channel, tr.channel, param(s, tr.channel).0)
+                        .choice(&mut d.channel, tr.channel, param(s, tr.channel).0)
                         .on_hover_text("Select this existing animation track.")
                         .changed()
                     {
@@ -688,6 +811,9 @@ impl Studio {
             });
         });
         let ch = d.channel;
+        if std::mem::take(&mut d.reveal_key) {
+            ui.scroll_to_cursor(Some(Align::Center));
+        }
         let (name, min, max, mut base) = param(s, ch);
         if (20..=22).contains(&ch) && s.camera.replay {
             base = f64::from(s.camera.recorded(phase)[ch - 20]);
@@ -707,7 +833,7 @@ impl Studio {
         if ui
             .scope_builder(
                 UiBuilder::new().scope_id(Id::unique("timeline-value").with(ch)),
-                |ui| value_reset(ui, &name, &mut v, min..=max, base),
+                |ui| slider_value(ui, &name, &mut v, min..=max, base, None),
             )
             .inner
         {
@@ -731,20 +857,13 @@ impl Studio {
                 return;
             }
         }
-        let limit = active.is_some_and(|tr| tr.keys.len() >= 4096)
-            || s.animation
-                .tracks
-                .iter()
-                .map(|t| t.keys.len())
-                .sum::<usize>()
-                >= 65536;
-        let update = active.is_some_and(|tr| tr.keys.iter().any(|k| (k[0] - phase).abs() < 1e-9));
-        if limit && !update {
+        let allowed = can_set_key(&s.animation.tracks, active, phase);
+        if !allowed {
             ui.colored_label(AMBER, "Key limit reached. Remove a key to add another.");
         }
         let add = ui
             .add_enabled(
-                !limit || update,
+                allowed,
                 Button::new(if d.has_draft() {
                     "Apply key".to_owned()
                 } else {
@@ -825,7 +944,9 @@ impl Studio {
         for (i, &[p, x]) in tr.keys.iter().enumerate() {
             painter.circle_filled(at(p, x), 4., if d.key == i { AMBER } else { MINT });
         }
-        if let Some(pos) = response.interact_pointer_pos() {
+        if d.edit.is_none()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
             let t = ((pos.x - box_.left()) / box_.width()).clamp(0., 0.999999) as f64;
             if response.drag_started() || response.clicked() {
                 let pos = response
@@ -839,7 +960,6 @@ impl Studio {
                     .min_by_key(|(_, k)| at(k[0], k[1]).distance(pos) as u32)
                     .unwrap()
                     .0;
-                d.edit = None;
             }
             if response.dragged() {
                 let lo = if d.key == 0 {
@@ -859,17 +979,17 @@ impl Studio {
         }
         use crate::camera::Ease;
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut tr.ease, Ease::Linear, "Linear")
+            ui.choice(&mut tr.ease, Ease::Linear, "Linear")
                 .on_hover_text("Change at a constant rate between keys.");
-            ui.selectable_value(&mut tr.ease, Ease::Smooth, "Smooth")
+            ui.choice(&mut tr.ease, Ease::Smooth, "Smooth")
                 .on_hover_text("Blend the curve smoothly through neighbouring keys.");
-            ui.selectable_value(&mut tr.ease, Ease::InOut, "Ease in/out")
+            ui.choice(&mut tr.ease, Ease::InOut, "Ease in/out")
                 .on_hover_text("Slow down as each key approaches and accelerate away from it.");
         });
         ui.horizontal_wrapped(|ui| {
             let mut k = d.key + 1;
             let l = ui.label("Key");
-            ui.add(DragValue::new(&mut k).range(1..=tr.keys.len()))
+            ui.number(DragValue::new(&mut k).range(1..=tr.keys.len()))
                 .on_hover_text("Choose a keyframe by its position in the track.")
                 .labelled_by(l.id);
             d.key = k - 1;
@@ -886,7 +1006,7 @@ impl Studio {
                 d.edit = None;
             }
             if ui
-                .button("Delete key")
+                .add(Icon::Trash.action("Delete key"))
                 .on_hover_text("Remove only the selected keyframe.")
                 .clicked()
             {
@@ -911,7 +1031,7 @@ impl Studio {
             };
             let hi = tr.keys.get(d.key + 1).map_or(0.99999999, |k| k[0] - 1e-8);
             if lo < hi {
-                ui.add(
+                ui.number(
                     Slider::new(&mut tr.keys[d.key][0], lo..=hi)
                         .text("Key time")
                         .max_decimals(8),
@@ -922,7 +1042,7 @@ impl Studio {
                 .animation
                 .key_frames(tr.keys[d.key][0], s.count(), s.reverse);
             ui.small(format!("Source frame {source} · Output frame {output}"));
-            ui.add(Slider::new(&mut tr.keys[d.key][1], min..=max).text("Key value"))
+            ui.number(Slider::new(&mut tr.keys[d.key][1], min..=max).text("Key value"))
                 .on_hover_text("Set the value of this channel at the selected key.");
         }
         if active != Some(&edited) {
@@ -944,14 +1064,14 @@ impl Studio {
             ui.label("Browsing saved scenes won't apply the imported preview.");
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button("Use project")
+                    .add(Icon::Check.action("Use project"))
                     .on_hover_text("Apply this import before comparing or creating variations.")
                     .clicked()
                 {
                     self.edit_import();
                 }
                 if ui
-                    .button("Discard preview")
+                    .add(Icon::Close.action("Discard preview"))
                     .on_hover_text("Return to the previous scene.")
                     .clicked()
                 {
@@ -973,15 +1093,15 @@ impl Studio {
             }
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button("Save preset")
-                    .on_hover_text("Save the current settings as a reusable preset.")
+                    .add(Icon::Save.action("Save scene as…"))
+                    .on_hover_text("Save a full scene, including source mapping and label text. Reopen it to reuse this setup.")
                     .clicked()
                 {
                     self.save_scene(ui.ctx(), None);
                 }
                 if ui
-                    .button("Pin A")
-                    .on_hover_text("Keep a temporary reference snapshot for comparison.")
+                    .add(Icon::Pin.action("Pin A"))
+                    .on_hover_text("Keep a temporary copy for comparison until this session ends. Use Queue to schedule a render.")
                     .clicked()
                 {
                     self.desk.pinned = Some(self.scene.clone());
@@ -1053,25 +1173,32 @@ impl Studio {
                 }
             }
         });
-        ui.collapsing("Pinned presets and recent scenes", |ui| {
-            ui.small("Enable recent scenes in Options. Only saved files appear here.");
-            let mut seen = std::collections::HashSet::new();
-            for (f, p) in self
-                .prefs
-                .favourites
-                .clone()
-                .into_iter()
-                .map(|p| (true, p))
-                .chain(self.prefs.recent.clone().into_iter().map(|p| (false, p)))
-            {
-                if !seen.insert(p.clone()) {
-                    continue;
-                }
-                let name = p.file_stem().unwrap_or_default().to_string_lossy();
-                if f {
-                    ui.push_id(&p, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
+        ui.collapsing(
+            (
+                crate::studio::icons::Icon::Pin.atom(),
+                "Pinned presets and recent scenes",
+            ),
+            |ui| {
+                ui.small(
+                    "Enable recent scenes in Edit > Preferences. Only saved files appear here.",
+                );
+                let mut seen = std::collections::HashSet::new();
+                for (f, p) in self
+                    .prefs
+                    .favourites
+                    .clone()
+                    .into_iter()
+                    .map(|p| (true, p))
+                    .chain(self.prefs.recent.clone().into_iter().map(|p| (false, p)))
+                {
+                    if !seen.insert(p.clone()) {
+                        continue;
+                    }
+                    let name = p.file_stem().unwrap_or_default().to_string_lossy();
+                    if f {
+                        ui.push_id(&p, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
                                 .small_button(format!("Unpin {name}"))
                                 .on_hover_text(
                                     "Remove this path from favourites without deleting the file.",
@@ -1100,66 +1227,67 @@ impl Studio {
                                     self.note(Err(e));
                                 }
                             }
-                        })
-                    });
-                }
-                if let Some(texture) = self.desk.thumbs.get(&p) {
-                    ui.add(
-                        Image::new((texture.id(), texture.resolution_vec2()))
-                            .alt_text(name.to_string()),
-                    );
-                } else if ui
-                    .small_button(format!("Preview {name}"))
-                    .on_hover_text("Preview this saved scene before applying it.")
-                    .clicked()
-                {
-                    let path = p.clone();
-                    let worker = self.preview_worker.tx.clone();
-                    let ctx = ui.ctx().clone();
-                    self.start(ui.ctx(), "Reading thumbnail", 0, move |_, stop| {
-                        let scene = export::load(&path)?.preview(212);
-                        if stop.load(Ordering::Relaxed) {
-                            return Err("Cancelled".into());
-                        }
-                        let (tx, rx) = mpsc::channel();
-                        let cancel = Arc::new(AtomicBool::new(false));
-                        worker
-                            .send((scene, 0, ctx, Some((tx, cancel.clone()))))
-                            .map_err(|_| "Preview unavailable")?;
-                        loop {
+                            })
+                        });
+                    }
+                    if let Some(texture) = self.desk.thumbs.get(&p) {
+                        ui.add(
+                            Image::new((texture.id(), texture.resolution_vec2()))
+                                .alt_text(name.to_string()),
+                        );
+                    } else if ui
+                        .small_button(format!("Preview {name}"))
+                        .on_hover_text("Preview this saved scene before applying it.")
+                        .clicked()
+                    {
+                        let path = p.clone();
+                        let worker = self.preview_worker.tx.clone();
+                        let ctx = ui.ctx().clone();
+                        self.start(ui.ctx(), "Reading thumbnail", 0, move |_, stop| {
+                            let scene = export::load(&path)?.preview(212);
                             if stop.load(Ordering::Relaxed) {
-                                cancel.store(true, Ordering::Relaxed);
                                 return Err("Cancelled".into());
                             }
-                            match rx.recv_timeout(Duration::from_millis(80)) {
-                                Ok(image) => return Ok(ResultKind::Thumb(path, image?)),
-                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                Err(_) => return Err("Preview worker stopped".into()),
+                            let (tx, rx) = mpsc::channel();
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            worker
+                                .send((scene, 0, ctx, Some((tx, cancel.clone()))))
+                                .map_err(|_| "Preview unavailable")?;
+                            loop {
+                                if stop.load(Ordering::Relaxed) {
+                                    cancel.store(true, Ordering::Relaxed);
+                                    return Err("Cancelled".into());
+                                }
+                                match rx.recv_timeout(Duration::from_millis(80)) {
+                                    Ok(image) => return Ok(ResultKind::Thumb(path, image?)),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                    Err(_) => return Err("Preview worker stopped".into()),
+                                }
                             }
-                        }
-                    });
-                }
+                        });
+                    }
 
-                if ui
-                    .button(format!("{}  {name}", if f { "Pinned" } else { "Recent" }))
-                    .on_hover_text(p.display().to_string())
-                    .clicked()
-                {
-                    self.request(ui.ctx(), Action::Open(p));
+                    if ui
+                        .button(format!("{}  {name}", if f { "Pinned" } else { "Recent" }))
+                        .on_hover_text(p.display().to_string())
+                        .clicked()
+                    {
+                        self.request(ui.ctx(), Action::Open(p));
+                    }
                 }
-            }
-        })
+            },
+        )
         .header_response
         .on_hover_text("Open pinned presets or revisit recently saved scenes.");
         if let Some(dir) = recovery_dir() {
-            let panel=ui.collapsing("Recover autosaves",|ui|{
-                ui.small("Recent local recovery copies and the latest for each session. Enable in Options.");
+            let panel=ui.collapsing((crate::studio::icons::Icon::Refresh.atom(),"Recover autosaves"),|ui|{
+                ui.small("Recent local recovery copies and the latest for each session. Enable in Edit > Preferences.");
                 ui.horizontal_wrapped(|ui|{
-                    if ui.button("Open recovery folder").on_hover_text("Show recovery files in Windows Explorer.").clicked(){
+                    if ui.add(Icon::Folder.action("Open recovery folder")).on_hover_text("Show recovery files in Windows Explorer.").clicked(){
                         let _=std::fs::create_dir_all(&dir);
                         let _=std::process::Command::new("explorer.exe").arg(&dir).spawn();
                     }
-                    if ui.button("Refresh list").on_hover_text("Check for new recovery copies from other windows.").clicked(){self.desk.recovery_list=None;}
+                    if ui.add(Icon::Refresh.action("Refresh list")).on_hover_text("Check for new recovery copies from other windows.").clicked(){self.desk.recovery_list=None;}
                 });
                 let files=self.desk.recovery_list.get_or_insert_with(||recoveries(&dir));
                 let protected=self.desk.recovery_origin.as_deref().or(self.current_path.as_deref());
@@ -1202,11 +1330,11 @@ impl Studio {
         });
         ui.horizontal(|ui| {
             let l = ui.label("Seed");
-            ui.add(DragValue::new(&mut d.seed))
+            ui.number(DragValue::new(&mut d.seed))
                 .on_hover_text("Set the seed used to reproduce this set of variations.")
                 .labelled_by(l.id);
             if ui
-                .button("Next set")
+                .add(Icon::Next.action("Next set"))
                 .on_hover_text("Change the seed to explore a new set of variations.")
                 .clicked()
             {
@@ -1216,7 +1344,7 @@ impl Studio {
         if ui
             .add_enabled(
                 d.locks.contains(&false) && self.scene.validate().is_ok(),
-                Button::new("Generate 12 previews"),
+                Icon::Library.action("Generate 12 previews"),
             )
             .on_hover_text("Create variations from the current scene using the unlocked groups.")
             .on_disabled_hover_text(
@@ -1334,7 +1462,7 @@ impl Studio {
                                         Color32::WHITE,
                                     );
                                 }
-                                if resp.has_focus() || resp.hovered(){ui.painter().rect_stroke(rect,4.,Stroke::new(2.,MINT),StrokeKind::Inside);}
+                                if resp.hovered(){ui.painter().rect_filled(rect,4.,Color32::from_white_alpha(12));}
                                 if resp.clicked(){pick=Some(i);}
                                 ui.add(Label::new(&card.name).truncate()).on_hover_text(&card.name);
                                 ui.horizontal_wrapped(|ui|{
@@ -1367,7 +1495,7 @@ impl Studio {
                 .batch
                 .enqueue_async(ui.ctx(), &d.gallery[i].scene, &folder, frame);
             if result.is_ok() {
-                self.page = Page::Queue;
+                self.navigate(Page::Queue);
             }
             self.note(result.map(|_| "Preparing job in Queue…".into()));
             return;
@@ -1386,30 +1514,35 @@ impl Studio {
         }
     }
     pub(super) fn open_find(&mut self) {
-        self.page = Page::Find;
+        self.navigate(Page::Find);
         self.desk.focus_lookup = true;
     }
-    pub(super) fn find_settings(&mut self, ui: &mut Ui) {
+    pub(super) fn find_header(&mut self, ui: &mut Ui) -> bool {
         title(ui, "Find a control");
         if ui
-            .button("Keyboard shortcuts")
+            .add(Icon::Keyboard.action("Keyboard shortcuts"))
             .on_hover_text("Review and change the keys assigned to editor commands.")
             .clicked()
         {
-            self.page = Page::Shortcuts;
+            self.navigate(Page::Shortcuts);
         }
         let label = ui.label("Search settings");
         let search = ui
-            .add(TextEdit::singleline(&mut self.desk.lookup).hint_text("Try bloom, seed or camera"))
+            .add(
+                TextEdit::singleline(&mut self.desk.lookup)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Try bloom, seed or camera"),
+            )
             .on_hover_text(
                 "Search settings by name or keyword. Press Enter to open the first result.",
             )
             .labelled_by(label.id);
         if std::mem::take(&mut self.desk.focus_lookup) {
             search.request_focus();
-            search.scroll_to_me(Some(Align::Min));
         }
-        let enter = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+    }
+    pub(super) fn find_settings(&mut self, ui: &mut Ui, enter: bool) {
         let query = self.desk.lookup.trim().to_lowercase();
         let mut count = 0;
         let sections = [
@@ -1436,7 +1569,7 @@ impl Studio {
             ("Follow pulses", Page::Animate, "Animate"),
             ("Speed ramp", Page::Animate, "Animate"),
         ];
-        for (name, page, group) in controls_index::ALL
+        let mut entries = controls_index::ALL
             .iter()
             .copied()
             .chain(
@@ -1449,7 +1582,10 @@ impl Studio {
             .chain([("Grain hold (frames)", Page::Effects, "Effects")])
             .chain(crate::finish::CONTROLS.map(|name| (name, Page::Effects, "Effects")))
             .chain(sections)
-        {
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(_, page, _)| *page as usize);
+        let mut last_page = None;
+        for (name, page, group) in entries {
             let label = format!("{group} · {name}");
             let aliases = match name {
                 "Output detail · 1:1" => "proof crop render pixels scanlines",
@@ -1472,13 +1608,19 @@ impl Studio {
             if !label.to_lowercase().contains(&query) && !aliases.contains(&query) {
                 continue;
             }
-            if ui
-                .button(label)
-                .on_hover_text("Open the matching section and reveal this setting.")
+            if last_page != Some(page) {
+                title(ui, &format!("{} controls", page.title()));
+                last_page = Some(page);
+            }
+            let entry = ui.button(if group == page.title() { name } else { &label });
+            ui.ctx()
+                .accesskit_node_builder(entry.id, |node| node.set_label(label.clone()));
+            if entry
+                .on_hover_text(format!("Open {} and reveal {name}.", page.title()))
                 .clicked()
                 || (enter && count == 0)
             {
-                self.page = page;
+                self.navigate(page);
                 if page == Page::Labels {
                     self.pin_browser.style =
                         name.starts_with("Typeface") || name == "Pulse markers";
@@ -1495,6 +1637,8 @@ impl Studio {
                 if matches!(
                     name,
                     "Pulse markers"
+                        | "Recovery and checksums"
+                        | "Palette and background"
                         | "Output detail · 1:1"
                         | "Mix"
                         | "Autopilot"
@@ -1776,7 +1920,7 @@ impl RecoveryCleanup {
             ui.label(&self.result);
         }
         let mut refresh = false;
-        let panel=ui.collapsing("Manage recovery storage",|ui|{
+        let panel=ui.collapsing((crate::studio::icons::Icon::Folder.atom(),"Manage recovery storage"),|ui|{
             ui.small("One-time cleanup. Active sessions and the open scene are protected. Close older versions before cleaning up.");
             if let Some(selected)=&self.selected{
                 let total=selected.iter().fold(0u64,|size,f| size.saturating_add(f.bytes));
@@ -1797,7 +1941,7 @@ impl RecoveryCleanup {
             }else{
                 ui.horizontal_wrapped(|ui|{
                     let label=ui.label("Keep newest");
-                    ui.add(DragValue::new(&mut self.keep).range(1..=files.len())).labelled_by(label.id).on_hover_text("Always keep this many recent copies, in addition to protected files.");
+                    ui.number(DragValue::new(&mut self.keep).range(1..=files.len())).labelled_by(label.id).on_hover_text("Always keep this many recent copies, in addition to protected files.");
                     if ui.button("Review cleanup").on_hover_text("List removable recovery copies without deleting them.").clicked(){
                         let rows=files.iter().skip(self.keep).filter(|r|r.removable(current)).cloned().collect::<Vec<_>>();
                         self.result.clear();
@@ -2012,7 +2156,7 @@ mod tests {
         let mut h = Harness::builder()
             .with_size(vec2(420., 570.))
             .with_context_setup(theme)
-            .build_ui_state(|ui, a: &mut Studio| a.side(ui), app);
+            .build_ui_state(|ui, a: &mut Studio| a.side(ui, None), app);
         for (query, label, page) in [
             ("camera", "Motion · Camera view", Page::Motion),
             ("zoom", "Motion · Camera view", Page::Motion),
@@ -2511,6 +2655,31 @@ fn locked_torus_stays_coprime() {
         assert!(coprime(s.visual.winding[0], 2));
     }
 }
+#[test]
+fn slider_key_uses_source_phase_and_replaces_only_the_current_key() {
+    let mut app = Studio::new().unwrap();
+    app.scene = Scene::default();
+    app.scene.reverse = true;
+    app.time = 0.5;
+    app.playing = true;
+    app.page = Page::Shape;
+    app.scene.scale = 0.75;
+    let phase = app.scene.phase(app.frame());
+    app.key_slider(0);
+    assert_eq!(app.page, Page::Animate);
+    assert_eq!(app.desk.key_origin, Some((Page::Shape, 0)));
+    assert!(!app.playing);
+    assert_eq!(app.scene.animation.tracks[0].keys, vec![[phase, 0.75]]);
+    app.page = Page::Shape;
+    app.scene.scale = 1.25;
+    app.key_slider(0);
+    assert_eq!(app.scene.animation.tracks[0].keys, vec![[phase, 1.25]]);
+    app.desk.edit = Some((0, 1., phase));
+    app.key_slider(1);
+    assert_eq!(app.scene.animation.tracks.len(), 1);
+    assert_eq!(app.desk.edit, Some((0, 1., phase)));
+}
+
 #[test]
 fn clearing_a_track_resolves_the_draft() {
     use egui_kittest::{Harness, kittest::Queryable};

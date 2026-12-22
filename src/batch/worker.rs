@@ -872,7 +872,7 @@ mod tests {
         let state = State::default();
         state.insert(new).unwrap();
         let report = preflight(&state, "libx264").unwrap();
-        assert!(report.contains("frame 1") && !report.contains("Blocked"));
+        assert!(report.contains("Frame 1 only") && !report.contains("Blocked"));
         std::fs::write(path.join(SCENE), b"changed").unwrap();
         assert!(recover_job(path.clone(), true).is_err());
     }

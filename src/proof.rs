@@ -26,7 +26,7 @@ impl Studio {
     pub(super) fn proof_ui(&mut self, ui: &mut Ui, scene: &Scene) {
         let name = "Output detail · 1:1";
         let show = target(ui) == Some(name);
-        CollapsingHeader::new(name)
+        CollapsingHeader::new((Icon::Lens.atom(),name))
             .open(show.then_some(true))
             .show(ui, |ui| {
                 if show {

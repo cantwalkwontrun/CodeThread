@@ -381,6 +381,7 @@ impl Index {
                 }
                 _ => {}
             }
+            let boundary = stack.len();
             let mut cursor = n.walk();
             if cursor.goto_first_child() {
                 loop {
@@ -393,6 +394,8 @@ impl Index {
                     }
                 }
             }
+            // LIFO traversal must visit siblings in source order.
+            stack[boundary..].reverse();
         }
     }
     pub fn finish(mut self) -> Profile {

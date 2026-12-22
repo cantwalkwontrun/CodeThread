@@ -23,6 +23,8 @@ pub struct Effects {
     #[serde(deserialize_with = "read_levels", serialize_with = "write_levels")]
     pub levels: [f32; 15],
     pub weights: [f32; LOOKS.len()],
+    // Bypassed looks keep their strength outside the mix and randomisation.
+    pub bypassed: [f32; LOOKS.len()],
     pub overrides: u16,
     // Randomised levels underneath the stack, independent of manual overrides.
     pub foundation: [f32; 15],
@@ -111,6 +113,22 @@ fn looks_stack_reversibly_and_keep_manual_edits() {
     assert!(!f.active());
 }
 #[test]
+fn bypass_restores_saved_strength_and_preserves_manual_edits() {
+    let mut fx = Effects::default();
+    fx.set_weight(5, 0.37);
+    fx.set_level(2, 0.6);
+    let original = fx.clone();
+    fx.toggle_bypass(5);
+    assert_eq!(fx.levels[9], 0.);
+    assert_eq!(fx.levels[2], 0.6);
+    let mut loaded: Effects = serde_json::from_str(&serde_json::to_string(&fx).unwrap()).unwrap();
+    loaded.toggle_bypass(5);
+    assert_eq!(loaded, original);
+    loaded.toggle_bypass(5);
+    loaded.set_weight(5, 0.);
+    assert_eq!(loaded.bypassed[5], 0.);
+}
+#[test]
 fn original_effects_load_and_extend() {
     let mut manual = Effects::default();
     manual.set_level(9, 0.7);
@@ -153,6 +171,7 @@ impl Default for Effects {
             grain_hold: 1,
             levels: LOOKS[0].1,
             weights: [0.; LOOKS.len()],
+            bypassed: [0.; LOOKS.len()],
             overrides: 0,
             foundation: [0.; 15],
         }
@@ -164,6 +183,7 @@ impl Effects {
         let mut weights = self.weights;
         if self.foundation == [0.; 15]
             && self.overrides == 0
+            && self.bypassed == [0.; LOOKS.len()]
             && weights == [0.; LOOKS.len()]
             && (self.enabled || self.levels != LOOKS[0].1)
             && let Some(i) = LOOKS.iter().position(|(_, v)| *v == self.levels)
@@ -212,8 +232,14 @@ impl Effects {
         self.levels[index] = level;
         self.overrides |= 1 << index;
     }
+    pub fn toggle_bypass(&mut self, index: usize) {
+        self.capture_stack();
+        std::mem::swap(&mut self.weights[index], &mut self.bypassed[index]);
+        self.rebuild();
+    }
     pub fn set_weight(&mut self, index: usize, weight: f32) {
         self.capture_stack();
+        self.bypassed[index] = 0.;
         self.weights[index] = weight;
         self.rebuild();
         if weight > 0. {
@@ -265,6 +291,7 @@ pub struct Labels {
     pub marker: usize,
     pub leader: usize,
     pub layout: usize,
+    pub follow: bool,
     pub text: [u8; 3],
     pub accent: [u8; 3],
     pub weight: f32,
@@ -285,6 +312,7 @@ impl Default for Labels {
             marker: 0,
             leader: 1,
             layout: 0,
+            follow: false,
             text: [228, 243, 248],
             accent: [83, 226, 191],
             weight: 1.35,
@@ -297,6 +325,12 @@ impl Default for Labels {
 }
 pub const FONTS: [&str; 4] = ["Ubuntu Light", "Hack Mono", "Georgia", "Segoe UI"];
 pub const MAX: usize = 8;
+pub const CAPACITY: usize = 4096;
+
+pub(crate) fn group_start(count: usize, phase: f32) -> usize {
+    let groups = count.div_ceil(MAX);
+    ((phase.rem_euclid(1.) * groups as f32) as usize).min(groups.saturating_sub(1)) * MAX
+}
 impl Finish {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -308,9 +342,16 @@ impl Finish {
             .levels
             .iter()
             .chain(&self.fx.weights)
+            .chain(&self.fx.bypassed)
             .chain(&self.fx.foundation)
             .chain([&self.fx.mix, &l.plate])
             .all(|v| (0.0..=1.).contains(v))
+            || self
+                .fx
+                .weights
+                .iter()
+                .zip(self.fx.bypassed)
+                .any(|(w, b)| *w > 0. && b > 0.)
             || self.fx.overrides >> CONTROLS.len() != 0
             || !(1..=120).contains(&self.fx.grain_hold)
             || !(12.0..=44.).contains(&l.size)
@@ -320,7 +361,7 @@ impl Finish {
             || l.marker >= 4
             || l.leader >= 4
             || l.layout >= 4
-            || l.retained() > MAX
+            || l.retained() > CAPACITY
             || l.pins.iter().chain(&l.unresolved).any(|p| {
                 p.side > 2
                     || !(-40.0..=40.).contains(&p.offset)
@@ -396,30 +437,29 @@ impl Labels {
         {
             return;
         }
+        // Index once per refresh. Duplicate names must remain unresolved.
+        let mut paths = std::collections::HashMap::new();
+        for (i, path) in b.local.paths.iter().enumerate() {
+            paths
+                .entry(path)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(i));
+        }
+        let mut symbols = std::collections::HashMap::new();
+        for (i, (sym, f)) in b.local.symbols.iter().zip(&b.functions).enumerate() {
+            if let Some((name, _)) = sym.rsplit_once(" · ") {
+                symbols
+                    .entry((f.module, name))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(i));
+            }
+        }
         let remap = |pin: &mut Pin| -> Option<()> {
             let path = a.local.paths.get(pin.module)?;
-            let mut paths = b
-                .local
-                .paths
-                .iter()
-                .enumerate()
-                .filter(|(_, name)| *name == path);
-            let (module, _) = paths.next()?;
-            if paths.next().is_some() {
-                return None;
-            }
+            let module = paths.get(path).copied().flatten()?;
             let function = if let Some(id) = pin.function {
-                let sym = a.local.symbols.get(id)?;
-                let (name, _) = sym.rsplit_once(" · ")?;
-                let mut found = b.local.symbols.iter().enumerate().filter(|(i, s)| {
-                    b.functions.get(*i).is_some_and(|f| f.module == module)
-                        && s.rsplit_once(" · ").is_some_and(|(n, _)| name == n)
-                });
-                let (fid, _) = found.next()?;
-                if found.next().is_some() {
-                    return None;
-                }
-                Some(fid)
+                let (name, _) = a.local.symbols.get(id)?.rsplit_once(" · ")?;
+                Some(symbols.get(&(module, name)).copied().flatten()?)
             } else {
                 None
             };
@@ -447,7 +487,7 @@ impl Labels {
         self.enabled = false;
     }
     // Projected vertex addresses, using the same strand reduction as Scene::strands.
-    pub fn anchors(&self, s: &Scene, routes: &[[f32; 4]]) -> Vec<(usize, u64)> {
+    pub fn anchors(&self, s: &Scene, routes: &[[f32; 4]], phase: f32) -> Vec<(usize, u64)> {
         let p = &s.workflow.profile;
         if !self.enabled
             || self.pins.is_empty()
@@ -465,6 +505,8 @@ impl Labels {
         self.pins
             .iter()
             .enumerate()
+            .skip(group_start(self.pins.len(), phase))
+            .take(MAX)
             .filter_map(|(index, pin)| {
                 if pin.module >= p.modules.len() {
                     return None;
@@ -495,12 +537,14 @@ impl Labels {
                             .0
                     }
                 };
-                let offset = if strand.is_some() {
-                    0.22 / (s.sections as usize).max(p.modules.len()) as f32
+                let position = if strand.is_some() && !p.links.is_empty() {
+                    routes.get(id)?[0]
+                } else if strand.is_some() {
+                    home + 0.22 / (s.sections as usize).max(p.modules.len()) as f32
                 } else {
-                    0.
+                    home
                 };
-                let step = (((home + offset) * n as f32).round() as usize) % n;
+                let step = ((position * n as f32).round() as usize) % n;
                 Some((index, ((id * n + step) * 32) as u64))
             })
             .collect()
@@ -580,12 +624,13 @@ impl Diagram {
             2 => false,
             _ => i.is_multiple_of(2),
         };
-        let count = cfg.pins.len();
+        let first = group_start(cfg.pins.len(), phase);
+        let end = (first + MAX).min(cfg.pins.len());
         for (i, anchor) in points {
             let pin = &cfg.pins[i];
             let left = on_left(i);
-            let rows = (0..count).filter(|&j| on_left(j) == left).count();
-            let rank = (0..i).filter(|&j| on_left(j) == left).count();
+            let rows = (first..end).filter(|&j| on_left(j) == left).count();
+            let rank = (first..i).filter(|&j| on_left(j) == left).count();
             let y = h * (0.1 + 0.8 * (rank as f32 + 0.5) / rows as f32 + pin.offset / 100.);
             let max = (w * 0.31 - size).max(size * 2.);
             let (title, tw) = if cfg.layout == 3 {
@@ -608,7 +653,7 @@ impl Diagram {
             };
             let mut rect = rect;
             let mut left = left;
-            if cfg.layout == 2 {
+            if cfg.layout == 2 || cfg.follow && cfg.layout < 2 {
                 // Search both sides by increasing distance, keeping text within
                 // the canvas. Never reuse an occupied tag position.
                 'place: for row in 0..=MAX * 2 {
@@ -655,7 +700,7 @@ impl Diagram {
             for left in [true, false] {
                 let mut column: Vec<_> = items
                     .iter_mut()
-                    .filter(|it| it.left == left || cfg.layout == 2)
+                    .filter(|it| it.left == left || cfg.layout == 2 || cfg.follow)
                     .collect();
                 column.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
                 if column.iter().enumerate().any(|(i, it)| {
@@ -677,7 +722,7 @@ impl Diagram {
                         remaining -= r.height() + gap;
                     }
                 }
-                if cfg.layout == 2 {
+                if cfg.layout == 2 || cfg.follow {
                     break;
                 }
             }
@@ -712,6 +757,7 @@ impl Diagram {
     fn elbow(&self, cfg: &Labels) -> f32 {
         match (cfg.leader, cfg.layout) {
             (1, 2) => self.size * 0.5,
+            (1, _) if cfg.follow => self.size * 0.5,
             (1, _) => self.size,
             _ => 0.,
         }
@@ -1095,6 +1141,28 @@ fn pin_refresh_versioning_and_inline_layout() {
     adjusted.finish.labels.pins[0].offset = 15.;
     let d = Diagram::new(&adjusted, vec![(0, [500., 500.])], 0.);
     assert!(!d.items[0].left && d.items[0].rect.y() > 540.);
+    adjusted.finish.labels.follow = true;
+    let near = Diagram::new(&adjusted, vec![(0, [500., 500.])], 0.);
+    let moved = Diagram::new(&adjusted, vec![(0, [600., 520.])], 0.5);
+    assert!((moved.items[0].rect.x() - near.items[0].rect.x() - 100.).abs() < 0.01);
+    assert!((moved.items[0].rect.y() - near.items[0].rect.y() - 20.).abs() < 0.01);
+    adjusted
+        .finish
+        .labels
+        .pins
+        .resize(MAX + 1, adjusted.finish.labels.pins[0].clone());
+    let indices = |phase| {
+        adjusted
+            .finish
+            .labels
+            .anchors(&adjusted, &adjusted.strands(), phase)
+            .into_iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(indices(0.), (0..MAX).collect::<Vec<_>>());
+    assert_eq!(indices(0.75), [MAX]);
+    assert_eq!(indices(1.), indices(0.));
     let mut crowded = s.clone();
     crowded.finish.labels.pins = vec![s.finish.labels.pins[0].clone(); MAX];
     let d = Diagram::new(&crowded, (0..MAX).map(|i| (i, [960., 540.])).collect(), 0.);
@@ -1108,7 +1176,7 @@ fn pin_refresh_versioning_and_inline_layout() {
     crate::live::map_workflow(&mut s, source("fn other(){}"));
     assert!(s.finish.labels.pins.is_empty());
     assert_eq!(s.finish.labels.unresolved[0].caption, "Dispatch");
-    assert!(s.finish.labels.anchors(&s, &s.strands()).is_empty());
+    assert!(s.finish.labels.anchors(&s, &s.strands(), 0.).is_empty());
     s.finish.labels.clear();
     assert_eq!(s.finish.labels.retained(), 0);
 }

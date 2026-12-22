@@ -90,14 +90,8 @@ fn dice(ui: &mut Ui, name: &str, group: bool) -> bool {
     let colour = if r.hovered() || r.has_focus() {
         Color32::from_rgb(86, 228, 193)
     } else {
-        Color32::from_rgb(148, 169, 183)
+        Color32::from_gray(171)
     };
-    if r.hovered() {
-        p.rect_filled(r.rect, 5., Color32::from_rgb(41, 55, 68));
-    }
-    if r.has_focus() {
-        p.rect_stroke(r.rect, 5., Stroke::new(1.5, colour), StrokeKind::Inside);
-    }
     let c = r.rect.center();
     p.rect_stroke(
         Rect::from_center_size(c, Vec2::splat(14.)),
@@ -139,7 +133,84 @@ impl Locks {
             ..self.clone()
         }
     }
-    pub(crate) fn section_button(&mut self, ui: &mut Ui, page: Page) {
+    pub(crate) fn unlocked(&self, s: &Scene, scope: Option<Section>) -> usize {
+        let mut count = 0;
+        self.visit_fields(s, scope, false, |key| {
+            if !self.locked(key) {
+                count += 1;
+            }
+        });
+        count
+    }
+    fn visit_fields(
+        &self,
+        s: &Scene,
+        scope: Option<Section>,
+        all: bool,
+        mut visit: impl FnMut(Field),
+    ) {
+        use Field::*;
+        let mut add = |key: Field| {
+            if scope.is_none_or(|section| section == key.section()) {
+                visit(key);
+            }
+        };
+        for k in [
+            Seed, Samples, Straight, Square, Profile, Scale, Volume, Facets, Twist, Split, Family,
+            Fit, Taper, Contrast, Grade, Thread, Exposure, Bloom, Energy, Drift, Spin, Automate,
+            Cycles,
+        ] {
+            add(k);
+        }
+        if all || !self.locked(Automate) || s.auto_motion != 0. {
+            add(Strength);
+        }
+        if all || !s.auto_detail || s.fixed_weave || s.mode == crate::mapping::Mode::Obsidian {
+            add(Filaments);
+            add(Sections);
+        }
+        for i in 0..12 {
+            for j in 0..4 {
+                add(Point(i, j));
+            }
+            add(Radius(i));
+        }
+        for i in 0..2 {
+            add(Winding(i));
+        }
+        for i in 0..4 {
+            add(Frequency(i));
+            add(Amplitude(i));
+            add(Phase(i));
+            add(Harmonic(i));
+        }
+        for i in 1..9 {
+            add(Colour(i));
+        }
+        for i in 0..3 {
+            add(Rotation(i));
+            add(Orbit(i));
+            add(Swing(i));
+        }
+        let f = &s.finish.fx;
+        if scope == Some(Section::Effects) || (scope.is_none() && f.enabled) {
+            add(FxMix);
+            add(FxHold);
+            for i in 0..f.levels.len() {
+                add(FxLevel(i));
+            }
+            for (i, w) in f.stack().into_iter().enumerate() {
+                if all || w > 0. && f.look_can_roll(i, self, true) {
+                    add(FxLook(i));
+                }
+            }
+        }
+    }
+    fn lock_section(&mut self, s: &Scene, section: Section, lock: bool) {
+        let original = self.clone();
+        original.visit_fields(s, Some(section), true, |key| self.set(key, lock));
+    }
+    pub(crate) fn section_button(&mut self, ui: &mut Ui, page: Page, scene: &Scene) {
         let (section, label, hint) = match page {
             Page::Shape => (
                 Section::Shape,
@@ -163,16 +234,35 @@ impl Locks {
             ),
             _ => return,
         };
-        if ui
-            .add_enabled(
-                !self.all_locked()
-                    && (!self.default_locked
-                        || self.exceptions.iter().any(|key| key.section() == section)),
-                Button::new(label),
-            )
-            .on_hover_text(format!("{hint} · Respects locks"))
-            .clicked()
-        {
+        let count = self.unlocked(scene, Some(section));
+        let action = ui
+            .horizontal_wrapped(|ui| {
+                let action = ui
+                    .add_enabled(count > 0, crate::studio::icons::Icon::Shuffle.action(label))
+                    .on_disabled_hover_text("Unlock a setting in this section first.")
+                    .on_hover_text(format!("{hint} · {count} unlocked in this section"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let lock = count != 0;
+                    let verb = if lock { "Lock" } else { "Unlock" };
+                    let name = label.trim_start_matches("Randomise ");
+                    let icon = match section {
+                        Section::Shape => crate::studio::icons::Icon::ShapeLock(lock),
+                        Section::Motion => crate::studio::icons::Icon::MotionLock(lock),
+                        _ => crate::studio::icons::Icon::Pin,
+                    };
+                    let response = ui
+                        .add(icon.action(&format!("{verb} {name}")))
+                        .on_hover_text(format!(
+                            "{verb} all {name} settings for randomisation. {count} unlocked."
+                        ));
+                    if response.clicked() {
+                        self.lock_section(scene, section, lock);
+                    }
+                });
+                action
+            })
+            .inner;
+        if action.clicked() {
             self.pending = Some(Roll::Section(section));
         }
     }
@@ -200,23 +290,28 @@ impl Locks {
             self.exceptions.remove(&key);
         }
     }
+    pub(crate) const ACTION_WIDTH: f32 = 50.;
     pub fn icon(&mut self, ui: &mut Ui, key: Field, name: &str) {
         self.icon_enabled(ui, key, name, true);
     }
     pub fn icon_enabled(&mut self, ui: &mut Ui, key: Field, name: &str, can_roll: bool) {
         let locked = self.locked(key);
-        ui.allocate_ui_with_layout(vec2(50., 24.), Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
-            if button(ui, locked, name) {
-                self.set(key, !locked);
-            }
-            if ui
-                .add_enabled_ui(can_roll, |ui| dice(ui, name, false))
-                .inner
-            {
-                self.pending = Some(Roll::One(key));
-            }
-        });
+        ui.allocate_ui_with_layout(
+            vec2(Self::ACTION_WIDTH, 24.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 2.;
+                if button(ui, locked, name) {
+                    self.set(key, !locked);
+                }
+                if ui
+                    .add_enabled_ui(can_roll, |ui| dice(ui, name, false))
+                    .inner
+                {
+                    self.pending = Some(Roll::One(key));
+                }
+            },
+        );
     }
     pub fn palette(&mut self, ui: &mut Ui) {
         let locked = (1..9).all(|i| self.locked(Field::Colour(i)));
@@ -310,10 +405,44 @@ impl Locks {
         }
     }
 }
+#[test]
+fn roll_count_respects_section_and_automation() {
+    let mut locks = Locks::default();
+    let mut scene = Scene::default();
+    locks.set_all(true);
+    locks.set(Field::Strength, false);
+    scene.auto_motion = 0.;
+    assert_eq!(locks.unlocked(&scene, None), 0);
+    scene.auto_motion = 1.;
+    assert_eq!(locks.unlocked(&scene, Some(Section::Motion)), 1);
+    assert_eq!(locks.unlocked(&scene, Some(Section::Shape)), 0);
+    locks.set(Field::FxMix, false);
+    scene.finish.fx.enabled = false;
+    assert_eq!(locks.unlocked(&scene, None), 1);
+    assert_eq!(locks.unlocked(&scene, Some(Section::Effects)), 1);
+    scene.finish.fx.enabled = true;
+    assert_eq!(locks.unlocked(&scene, None), 2);
+}
+
+pub(crate) fn global_actions(ui: &mut Ui, locks: &mut Locks) {
+    for lock in [false, true] {
+        let label = if lock { "Lock all" } else { "Unlock all" };
+        if lock_icon(ui, label, lock, None) {
+            locks.set_all(lock);
+        }
+    }
+}
 fn button(ui: &mut Ui, locked: bool, name: &str) -> bool {
     let label = format!("{} {name}", if locked { "Unlock" } else { "Lock" });
+    lock_icon(ui, &label, locked, Some(locked))
+}
+fn lock_icon(ui: &mut Ui, label: &str, closed: bool, state: Option<bool>) -> bool {
+    let locked = state.unwrap_or(false);
     let r = ui.allocate_response(Vec2::splat(24.), Sense::click());
-    r.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), locked, &label));
+    r.widget_info(|| match state {
+        Some(on) => WidgetInfo::selected(Role::Button, ui.is_enabled(), on, label),
+        None => WidgetInfo::labeled(Role::Button, ui.is_enabled(), label),
+    });
     let p = ui.painter();
     let c = r.rect.center();
     let colour = if locked {
@@ -321,23 +450,9 @@ fn button(ui: &mut Ui, locked: bool, name: &str) -> bool {
     } else if r.hovered() || r.has_focus() {
         Color32::WHITE
     } else {
-        Color32::from_rgb(148, 169, 183)
+        Color32::from_gray(171)
     };
     let stroke = Stroke::new(1.5, colour);
-    if locked || r.hovered() {
-        p.rect_filled(
-            r.rect,
-            5.,
-            if locked {
-                Color32::from_rgb(22, 62, 57)
-            } else {
-                Color32::from_rgb(41, 55, 68)
-            },
-        );
-    }
-    if r.has_focus() {
-        p.rect_stroke(r.rect, 5., stroke, StrokeKind::Inside);
-    }
     let body = Rect::from_center_size(c + vec2(0., 3.), vec2(12., 9.));
     p.rect_stroke(body, 2., stroke, StrokeKind::Inside);
     let mut arch = vec![c + vec2(-3.5, -1.)];
@@ -345,7 +460,7 @@ fn button(ui: &mut Ui, locked: bool, name: &str) -> bool {
         let a = std::f32::consts::PI * i as f32 / 12.;
         arch.push(c + vec2(-3.5 * a.cos(), -4. - 3.5 * a.sin()));
     }
-    if locked {
+    if closed {
         arch.push(c + vec2(3.5, -1.));
     }
     p.add(Shape::line(arch, stroke));

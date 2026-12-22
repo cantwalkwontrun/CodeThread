@@ -1,22 +1,8 @@
-use eframe::egui::{self, IconData};
+use eframe::egui::IconData;
 
 pub fn window_icon() -> Result<IconData, String> {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/CodeThread.png"))
         .map_err(|e| e.to_string())
-}
-
-pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
-    let image =
-        eframe::icon_data::from_png_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/logo.png")))
-            .expect("Build-generated CodeThread wordmark");
-    ctx.load_texture(
-        "CodeThread",
-        egui::ColorImage::from_rgba_unmultiplied(
-            [image.width as usize, image.height as usize],
-            &image.rgba,
-        ),
-        egui::TextureOptions::LINEAR,
-    )
 }
 
 #[cfg(windows)]
@@ -255,6 +241,5 @@ mod tests {
         for color in [[171, 135, 255, 255], [73, 244, 193, 255], [0, 0, 0, 0]] {
             assert!(icon.rgba.as_chunks::<4>().0.contains(&color));
         }
-        assert_eq!(logo(&egui::Context::default()).resolution(), [536, 128]);
     }
 }

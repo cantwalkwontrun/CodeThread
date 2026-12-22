@@ -3,6 +3,8 @@
 //! under the directory chosen by the user, never paths read from a manifest.
 pub(crate) mod precision;
 mod worker;
+use crate::studio::NumericUi;
+use crate::studio::icons::Icon;
 use crate::{export, gpu::Renderer, scene::Scene};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -83,19 +85,48 @@ impl Plan {
             })
             / 1048576.
     }
-    fn label(self, s: &Scene) -> String {
-        let range = self
-            .frame
-            .map_or_else(|| format!("{} frames", s.total()), |f| format!("frame {f}"));
+    fn summary(self, s: &Scene) -> String {
+        let alpha = s.background == crate::Background::Transparent;
+        let format = match self.format {
+            Format::Movie if alpha => "ProRes 4444 MOV",
+            Format::Movie => "H.264 MP4",
+            other => other.name(),
+        };
+        let range = match self.frame {
+            Some(frame) => format!("Frame {frame} only"),
+            None => format!(
+                "{} fps · {:.3} s total · {} {} · {} frames",
+                s.rate_name(),
+                s.period() * f64::from(s.repeats),
+                s.repeats,
+                if s.repeats == 1 { "loop" } else { "loops" },
+                s.total()
+            ),
+        };
         format!(
-            "{} · {} × {} · {range} · {:.1} MiB raw · {} saved points",
-            self.format.name(),
+            "{} · {} × {} · {format} · {}\n{range}",
+            s.workflow.title(),
             s.width,
             s.height,
+            if alpha { "alpha" } else { "opaque" }
+        )
+    }
+    fn label(self, s: &Scene) -> String {
+        format!(
+            "{} · {:.1} MiB raw · {} saved points",
+            self.summary(s),
             self.raw_mib(s),
             s.finish.labels.retained()
         )
     }
+}
+
+pub(crate) fn delivery_summary(s: &Scene) -> String {
+    Plan {
+        format: Format::Movie,
+        frame: None,
+    }
+    .summary(s)
 }
 
 #[derive(Clone)]
@@ -387,7 +418,7 @@ impl Batch {
             }
         }
         if ui
-            .button("Find saved jobs…")
+            .add(Icon::Search.action("Find saved jobs…"))
             .on_hover_text("Choose a trusted output folder containing CodeThread job folders.")
             .clicked()
             && let Some(folder) = rfd::FileDialog::new().pick_folder()
@@ -467,9 +498,29 @@ impl Batch {
     }
 
     fn options(&mut self, ui: &mut egui::Ui, s: &Scene, frame: Option<u32>) {
+        ui.strong("New job destination");
+        if ui
+            .add(
+                Icon::Folder.action(
+                    self.folder
+                        .as_ref()
+                        .map_or("Choose output folder…", |_| "Change output folder…"),
+                ),
+            )
+            .on_hover_text(
+                "Choose where new jobs store their scenes, frames and completed exports.",
+            )
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new().pick_folder()
+        {
+            self.folder = Some(path)
+        }
+        if let Some(path) = &self.folder {
+            ui.label(path.display().to_string());
+        }
         ui.horizontal_wrapped(|ui| {
             for f in [Format::Movie, Format::Png, Format::Png16, Format::Exr] {
-                ui.selectable_value(&mut self.format, f, f.name())
+                ui.radio_value(&mut self.format, f, f.name())
                     .on_hover_text(match f {
                         Format::Movie => "Encode the rendered frames as a video file.",
                         Format::Png => "Save 8-bit PNG files for general viewing.",
@@ -488,13 +539,42 @@ impl Batch {
             ).on_hover_text("Export only the frame currently visible in the preview instead of a complete sequence.");
         }
         let plan = self.plan(frame.unwrap_or_default());
+        let waiting = plan.frame.is_some() && frame.is_none();
+        if !waiting {
+            ui.label(plan.summary(s));
+        }
+        ui.small("Choose a private folder. Queueing saves the scene, labels and any embedded image now. Later edits leave the snapshot unchanged. Removing the job keeps its files.");
+        let problem = if self.folder.is_none() {
+            Some("Choose an output folder first.".to_owned())
+        } else if waiting {
+            Some("Wait for the preview or clear Displayed frame only.".to_owned())
+        } else {
+            plan.validate(s).err()
+        };
+        if self.folder.is_some()
+            && let Some(message) = &problem
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, message);
+        }
+        if ui
+            .add_enabled(problem.is_none(), Icon::Add.action("Queue current scene"))
+            .on_hover_text("Save the current scene and output settings in a new job folder.")
+            .on_disabled_hover_text(
+                problem
+                    .as_deref()
+                    .unwrap_or("Finish the current edit first."),
+            )
+            .clicked()
+            && let Some(path) = self.folder.clone()
+        {
+            self.note = self
+                .enqueue_async(ui.ctx(), s, &path, frame.unwrap_or_default())
+                .err()
+                .unwrap_or_default();
+        }
         let raw = plan.raw_mib(s);
         if self.format == Format::Movie {
-            ui.small(if s.background == crate::Background::Transparent {
-                "Transparent ProRes 4444 MOV + PNG checkpoints"
-            } else {
-                "H.264 MP4 + PNG checkpoints"
-            });
+            ui.small("Movie jobs keep PNG checkpoints for recovery.");
         }
         if self.format == Format::Movie && s.repeats > 1 {
             ui.small(format!(
@@ -509,65 +589,32 @@ impl Batch {
         ui.small(format!(
             "Raw frames · {raw:.1} MiB before compression and movie encoding"
         ));
-        ui.small("Queueing saves the scene, labels and any embedded image immediately. Removing a job keeps its folder for recovery. Use a private destination.");
-        if ui
-            .button(
-                self.folder
-                    .as_ref()
-                    .map_or("Choose output folder…", |_| "Change output folder…"),
-            )
-            .on_hover_text(
-                "Choose where new jobs store their scenes, frames and completed exports.",
-            )
-            .clicked()
-            && let Some(path) = rfd::FileDialog::new().pick_folder()
-        {
-            self.folder = Some(path)
-        }
-        if let Some(path) = self.folder.clone() {
-            ui.small(path.display().to_string());
-            if ui
-                .add_enabled(
-                    plan.frame.is_none() || frame.is_some(),
-                    egui::Button::new("Queue current scene"),
-                )
-                .on_hover_text(
-                    "Save a snapshot of this scene and its output settings as a new queue entry.",
-                )
-                .on_disabled_hover_text(
-                    "Save a snapshot of this scene and its output settings as a new queue entry.",
-                )
-                .clicked()
-            {
-                self.note = self
-                    .enqueue_async(ui.ctx(), s, &path, frame.unwrap_or_default())
-                    .err()
-                    .unwrap_or_default();
+        let recovery=egui::CollapsingHeader::new((crate::studio::icons::Icon::Refresh.atom(),"Recover saved jobs")).open((crate::studio::target(ui)==Some("Recovery and checksums")).then_some(true)).show(ui, |ui| {
+            self.recovery(ui);
+            if ui.add(Icon::Folder.action("Recover job folder…")).on_hover_text("Choose a trusted CodeThread job folder containing scene.json and job.json. Existing frames are reused. Encoding restarts from the saved frames.").clicked()
+                && let Some(path)=rfd::FileDialog::new().pick_folder(){
+                self.note=self.restore_async(ui.ctx(),path,false).err().unwrap_or_default();
             }
-        }
-        self.recovery(ui);
-        if ui.button("Recover job folder…").on_hover_text("Choose a trusted CodeThread job folder containing scene.json and job.json. Existing frames are reused. Encoding restarts from the saved frames.").clicked()
-            && let Some(path)=rfd::FileDialog::new().pick_folder(){
-            self.note=self.restore_async(ui.ctx(),path,false).err().unwrap_or_default();
-        }
-        if ui.button("Requeue as new…").on_hover_text("Choose a trusted job folder. Save a new scene and render plan next to it without reusing its frames.").clicked()
-            && let Some(path)=rfd::FileDialog::new().pick_folder(){
-            self.note=self.restore_async(ui.ctx(),path,true).err().unwrap_or_default();
-        }
-        ui.checkbox(&mut self.settings.repair,"Rebuild damaged checkpoints")
-            .on_hover_text("Preserve unverified frames and checksums in a separate folder, then render those frames again. Applies to the next queue run.");
-        ui.collapsing("Queue settings · resources and encoding",|ui|{
+            if ui.add(Icon::Copy.action("Requeue as new…")).on_hover_text("Choose a trusted job folder. Save a new scene and render plan next to it without reusing its frames.").clicked()
+                && let Some(path)=rfd::FileDialog::new().pick_folder(){
+                self.note=self.restore_async(ui.ctx(),path,true).err().unwrap_or_default();
+            }
+        }).header_response.on_hover_text("Find, resume or copy a saved job from a trusted folder.");
+        crate::studio::reveal(&recovery, "Recovery and checksums");
+        ui.collapsing((crate::studio::icons::Icon::Settings.atom(),"Queue settings · resources and encoding"),|ui|{
+            ui.checkbox(&mut self.settings.repair,"Rebuild damaged checkpoints")
+                .on_hover_text("Preserve unverified frames and checksums in a separate folder, then render those frames again. Applies to the next queue run.");
             ui.small("Applies to all queued jobs on start. Transparent movies always use ProRes 4444 MOV.");
-            ui.add(egui::Slider::new(&mut self.settings.duty,10..=100).suffix("%").text("Render duty")).on_hover_text("Adds idle time between frames. Approximate, not a driver-level GPU cap.");
-            ui.add(egui::Slider::new(&mut self.settings.threads,1..=16).text("FFmpeg threads")).on_hover_text("Limit how many CPU threads FFmpeg can use when encoding.");
+            ui.number(egui::Slider::new(&mut self.settings.duty,10..=100).suffix("%").text("Render duty")).on_hover_text("Adds idle time between frames. Approximate, not a driver-level GPU cap.");
+            ui.number(egui::Slider::new(&mut self.settings.threads,1..=16).text("FFmpeg threads")).on_hover_text("Limit how many CPU threads FFmpeg can use when encoding.");
             ui.label("Opaque movies · H.264 MP4");
             ui.horizontal_wrapped(|ui|{
                 for (id,label) in [("libx264","CPU"),("h264_nvenc","NVIDIA"),("h264_amf","AMD"),("h264_qsv","Intel")]{
-                    ui.selectable_value(&mut self.settings.codec,id,label).on_hover_text("Select the processor and encoder used to compress the movie.");
+                    ui.radio_value(&mut self.settings.codec,id,label).on_hover_text("Select the processor and encoder used to compress the movie.");
                 }
             });
             if self.settings.codec!="libx264"{
-                ui.add(egui::Slider::new(&mut self.settings.mbps,1..=500).text("Mbps")).on_hover_text("Set the target video bitrate. Higher values usually produce larger files.");
+                ui.number(egui::Slider::new(&mut self.settings.mbps,1..=500).text("Mbps")).on_hover_text("Set the target video bitrate. Higher values usually produce larger files.");
                 ui.small(format!("Target {:.1} MiB for current movie. Needs compatible FFmpeg and drivers. If encoding fails, choose CPU and restart the queue.",self.settings.mbps as f64*1e6*s.total() as f64/s.rate()/8./1048576.));
             }else{ui.small("CPU encoding uses each scene’s CRF.");}
         }).header_response.on_hover_text("Adjust the encoder and processing limits for future jobs.");
@@ -582,8 +629,7 @@ impl Batch {
             self.note = "Worker failed. Recover saved job folders to continue.".into();
         }
         let n = self.state.queue.lock().unwrap().len();
-        ui.separator();
-        egui::CollapsingHeader::new(format!("Render queue · {n}"))
+        egui::CollapsingHeader::new((crate::studio::icons::Icon::Queue.atom(),format!("Render queue · {n}")))
             .id_salt("batch-v1")
             .default_open(true)
             .show(ui, |ui| {
@@ -615,7 +661,7 @@ impl Batch {
                     }
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                 } else {
-                    if n>0 && ui.button("Queue preflight").on_hover_text("Check saved snapshots, free disk space and advertised encoders without rendering. Drivers are tested at render time.").clicked(){
+                    if n>0 && ui.add(Icon::Check.action("Queue preflight")).on_hover_text("Check saved snapshots, free disk space and advertised encoders without rendering. Drivers are tested at render time.").clicked(){
                         let codec=self.settings.codec;
                         self.note=self.background(ui.ctx(),"Checking queued snapshots…",move|state|worker::preflight(state,codec)).err().unwrap_or_default();
                         self.checking=self.note.is_empty();
@@ -625,8 +671,8 @@ impl Batch {
                     if self.settings.codec!=previous_codec {
                         self.invalidate_preflight();
                     }
-                    if ui
-                        .add_enabled(n > 0, egui::Button::new("Start queue")).on_hover_text("Begin processing waiting jobs in order.").on_disabled_hover_text("Begin processing waiting jobs in order.")
+                    if n > 0 && ui
+                        .add(Icon::Play.action("Start queue")).on_hover_text("Begin processing waiting jobs in order.")
                         .clicked()
                     {
                         self.start(ui.ctx())
@@ -658,8 +704,8 @@ impl Batch {
                 if !state.folder.as_os_str().is_empty() {
                     ui.small(state.folder.display().to_string());
                     #[cfg(windows)]
-                    if ui.button("Open job folder").on_hover_text("Open the folder containing this job’s scene and rendered files.").clicked() && let Err(e)=std::process::Command::new("explorer.exe").arg(&state.folder).spawn(){self.note=e.to_string();}
-                    if ui.button("Copy job path").on_hover_text("Copy the full path of this job’s folder to the clipboard.").clicked() {
+                    if ui.add(Icon::Folder.action("Open job folder")).on_hover_text("Open the folder containing this job’s scene and rendered files.").clicked() && let Err(e)=std::process::Command::new("explorer.exe").arg(&state.folder).spawn(){self.note=e.to_string();}
+                    if ui.add(Icon::Copy.action("Copy job path")).on_hover_text("Copy the full path of this job’s folder to the clipboard.").clicked() {
                         ui.ctx().copy_text(state.folder.display().to_string());
                     }
                 }
@@ -675,7 +721,8 @@ impl Batch {
                                 }
                                 ui.label(format!("{}. {}", i + 1, job.label))
                                     .on_hover_text(job.path.display().to_string());
-                            })
+                            });
+                            ui.small(job.path.display().to_string());
                         });
                     }
                     if let Some(i) = remove {
@@ -686,6 +733,33 @@ impl Batch {
                 }
             }).header_response.on_hover_text("Show queued scenes, progress and controls for starting or stopping a render.");
     }
+}
+
+#[test]
+fn delivery_summary_uses_rounded_frames_and_actual_plan() {
+    let mut scene = Scene {
+        seconds: 1,
+        speed: 2.,
+        repeats: 2,
+        background: crate::Background::Solid,
+        ..Default::default()
+    };
+    scene.set_rate("30000/1001").unwrap();
+    let movie = delivery_summary(&scene);
+    assert!(movie.contains(scene.workflow.title()));
+    assert!(movie.contains("1920 × 1080"));
+    assert!(movie.contains("H.264 MP4 · opaque"));
+    assert!(movie.contains("30000/1001 fps · 1.001 s total · 2 loops · 30 frames"));
+    scene.background = crate::Background::Transparent;
+    assert!(delivery_summary(&scene).contains("ProRes 4444 MOV · alpha"));
+    let still = Plan {
+        format: Format::Exr,
+        frame: Some(4),
+    }
+    .summary(&scene);
+    assert!(still.contains("HDR EXR · alpha"));
+    assert!(still.contains("Frame 4 only"));
+    assert!(!still.contains("loops"));
 }
 
 #[test]

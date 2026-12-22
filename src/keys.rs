@@ -326,11 +326,11 @@ impl Studio {
                 }
             }
             10 => self.save_scene(ctx, None),
-            11 => self.page = Page::Activity,
-            12 => self.page = Page::Animate,
-            13 => self.page = Page::Library,
-            14 => self.page = Page::Queue,
-            15 => self.page = Page::Shortcuts,
+            11 => self.navigate(Page::Activity),
+            12 => self.navigate(Page::Animate),
+            13 => self.navigate(Page::Library),
+            14 => self.navigate(Page::Queue),
+            15 => self.navigate(Page::Shortcuts),
             16 => {
                 if self.require_review() {
                     return;

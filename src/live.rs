@@ -1,4 +1,5 @@
 //! Opt-in project monitoring, rolling trace ingest and structural mapping.
+use crate::studio::Choice as _;
 use crate::{
     activity::{self, Workflow},
     mapping::Mode,
@@ -477,13 +478,25 @@ impl Monitor {
             refresh(s,w);
             self.status="Previous source restored. Live updates stopped.".into();
         }
-        ui.collapsing("Live sources and history", |ui| self.sources(ui, s))
-            .header_response
-            .on_hover_text("Watch a folder, follow trace events or explore Git history.");
+        ui.collapsing(
+            (
+                crate::studio::icons::Icon::Activity.atom(),
+                "Live sources and history",
+            ),
+            |ui| self.sources(ui, s),
+        )
+        .header_response
+        .on_hover_text("Watch a folder, follow trace events or explore Git history.");
         if s.mode != Mode::Obsidian && !s.fixed_weave {
-            ui.collapsing("Dependency geometry and heatmaps", |ui| self.mapping(ui, s))
-                .header_response
-                .on_hover_text("View activity on the weave by function, dependency or revision.");
+            ui.collapsing(
+                (
+                    crate::studio::icons::Icon::Nodes.atom(),
+                    "Dependency geometry and heatmaps",
+                ),
+                |ui| self.mapping(ui, s),
+            )
+            .header_response
+            .on_hover_text("View activity on the weave by function, dependency or revision.");
         }
     }
     fn sources(&mut self, ui: &mut Ui, s: &mut Scene) {
@@ -531,7 +544,7 @@ impl Monitor {
                 self.open(Source::History, s);
             }
             ui.small("Time travel reads up to 16 matched revisions from a local Git folder and interpolates structural changes. Your checkout stays unchanged.");
-            ui.collapsing("Trace format",|ui|{
+            ui.collapsing((crate::studio::icons::Icon::Code.atom(),"Trace format"),|ui|{
                     ui.small("Append one UTF-8 Chrome Trace event followed by a newline. Times are microseconds. Optional status values are error, retry and recovered.");
                     ui.monospace(r#"{"name":"fetch","ts":200,"dur":12,"tid":1,"status":"retry"}"#);
                     ui.small("The loop uses up to 4,096 complete lines from the last 8 MiB. It refreshes when the file changes. Names stay local.");
@@ -657,9 +670,9 @@ impl Monitor {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Heatmap");
-            ui.selectable_value(&mut s.live.heat, Heat::Off, "Off")
+            ui.choice(&mut s.live.heat, Heat::Off, "Off")
                 .on_hover_text("Turn off the activity heatmap.");
-            ui.selectable_value(
+            ui.choice(
                 &mut s.live.heat,
                 Heat::Frequency,
                 if p.trace.is_empty() {
@@ -670,7 +683,7 @@ impl Monitor {
             )
             .on_hover_text("Highlight functions by inbound links or recorded event count.");
             if !p.trace.is_empty() {
-                ui.selectable_value(&mut s.live.heat, Heat::Duration, "Total time")
+                ui.choice(&mut s.live.heat, Heat::Duration, "Total time")
                     .on_hover_text("Highlight functions by accumulated recorded duration.");
             }
         });
@@ -698,8 +711,8 @@ impl Monitor {
         ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Find function or file"))
             .on_hover_text("Filter the focus list by function or file name.");
         let count = s.counts().1.clamp(4, 1024) as usize;
-        if ui
-            .selectable_label(s.live.focus.is_none(), "All functions")
+        let all = ui.selectable_label(s.live.focus.is_none(), "All functions");
+        if crate::studio::mark_selected(ui, all, s.live.focus.is_none())
             .on_hover_text("Clear the function focus and show the full project.")
             .clicked()
         {
@@ -765,8 +778,9 @@ impl Monitor {
                         self.matches[row]
                     };
                     let name = label(i);
-                    if ui
-                        .add(egui::Button::selectable(s.live.focus == Some(i), &name).truncate())
+                    let entry =
+                        ui.add(egui::Button::selectable(s.live.focus == Some(i), &name).truncate());
+                    if crate::studio::mark_selected(ui, entry, s.live.focus == Some(i))
                         .on_hover_text(name)
                         .clicked()
                     {

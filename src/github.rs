@@ -1,5 +1,6 @@
 //! GitHub discovery is public and opt-in. Git handles source downloads separately.
 use super::*;
+use crate::studio::Choice as _;
 #[path = "whats_new.rs"]
 mod whats_new;
 use std::process::{Command, Stdio};
@@ -447,7 +448,7 @@ impl Updates {
             .resizable(false)
             .default_width(344.)
             .default_pos(ctx.content_rect().center() - vec2(172., 95.))
-            .frame(Frame::window(&ctx.global_style()).inner_margin(18))
+            .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
                 dialogue_spacing(ui);
                 ui.strong(concat!("Installed version ", env!("CARGO_PKG_VERSION")));
@@ -468,9 +469,9 @@ impl Updates {
                 ui.small(
                     "Checks include replacement builds. Downloads and installation are manual.",
                 );
-                ui.horizontal(|ui| {
+                dialog_footer(ui, |ui| {
                     if ui
-                        .button("View release")
+                        .add(dialog_primary("View release"))
                         .on_hover_text(
                             "Open the latest CodeThread release on GitHub in your browser.",
                         )
@@ -484,7 +485,7 @@ impl Updates {
                     }
                     if self.pending.is_none()
                         && ui
-                            .button("Check again")
+                            .add(dialog_secondary("Check again"))
                             .on_hover_text("Request the latest stable version from GitHub.")
                             .clicked()
                     {
@@ -683,28 +684,38 @@ impl Picker {
             return None;
         }
         ui.horizontal_wrapped(|ui| {
-            for (m, label) in [
-                (Choice::One, "One"),
-                (Choice::Several, "Several"),
-                (Choice::All, "All"),
+            ui.spacing_mut().button_padding.x = 8.;
+            for (mode, label, hint) in [
+                (Choice::One, "One", "Choose a single repository."),
+                (
+                    Choice::Several,
+                    "Several",
+                    "Tick individual repositories to combine them in one weave.",
+                ),
+                (
+                    Choice::All,
+                    "All repositories",
+                    "Include every repository, including hidden rows.",
+                ),
             ] {
-                if ui
-                    .add(Button::selectable(self.choice==m,label))
-                    .on_hover_text(
-                        match m{
-Choice::One=>"Choose a single repository. Selecting a different row replaces the selection.",
-Choice::Several=>"Tick individual repositories to combine them in one weave.",
-Choice::All=>"Include every repository, even rows hidden by the filter. Untick a row to switch to Several.",
-},
-                    )
+                let option = ui.add(Button::selectable(self.choice == mode, label));
+                if crate::studio::mark_selected(ui, option, self.choice == mode)
+                    .on_hover_text(hint)
                     .clicked()
                 {
                     changed = true;
-                    if m==Choice::Several {self.several()} else {self.choice=m;}
+                    if mode == Choice::Several {
+                        self.several();
+                    } else if mode == Choice::One && self.choice != mode {
+                        self.one = self.visible.iter().copied().find(|&i| self.selected(i));
+                        self.choice = mode;
+                    } else {
+                        self.choice = mode;
+                    }
                 }
             }
             if ui
-                .button("Clear all")
+                .button("Clear selection")
                 .on_hover_text("Deselect every repository, including rows hidden by the filter.")
                 .clicked()
             {
@@ -715,8 +726,6 @@ Choice::All=>"Include every repository, even rows hidden by the filter. Untick a
                 }
                 changed = true;
             }
-            let n = (0..self.repos.len()).filter(|&i| self.selected(i)).count();
-            ui.colored_label(MINT, format!("{n} / {} selected", self.repos.len()));
         });
         ui.add(
             TextEdit::singleline(&mut self.query)
@@ -728,31 +737,42 @@ Choice::All=>"Include every repository, even rows hidden by the filter. Untick a
         if !self.query.trim().is_empty() {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button("Select filtered")
+                    .add(Icon::Select.action("Select filtered"))
                     .on_hover_text("Add matching repositories while keeping hidden selections.")
                     .clicked()
                 {
                     self.mark_visible(true);
                 }
                 if ui
-                    .button("Deselect filtered")
+                    .add(Icon::Clear.action("Deselect filtered"))
                     .on_hover_text("Remove matching repositories while keeping hidden selections.")
                     .clicked()
                 {
                     self.mark_visible(false);
                 }
             });
-            let count = self.visible.len();
-            let hidden = (0..self.repos.len()).filter(|&i| self.selected(i)).count()
-                - self.visible.iter().filter(|&&i| self.selected(i)).count();
-            ui.small(format!("{count} visible · {hidden} selected outside this filter · All includes hidden repositories"));
         }
-        let compact = ui.available_width() < 530.;
+        let total = self.repos.len();
+        let shown = self.visible.len();
+        let selected = (0..total).filter(|&i| self.selected(i)).count();
+        let hidden = selected - self.visible.iter().filter(|&&i| self.selected(i)).count();
+        ui.colored_label(
+            MINT,
+            format!(
+                "{shown} of {total} shown · {selected} selected · {hidden} selected but hidden"
+            ),
+        );
+        let compact = ui.available_width() < 570.;
+        let date_width = if compact {
+            (ui.available_width() - 226.).clamp(0., 130.)
+        } else {
+            130.
+        };
         let height = (ui.ctx().content_rect().height() - 405.).clamp(90., 420.);
         let name_width = if compact {
             ui.available_width() - 16.
         } else {
-            ui.available_width() - 330.
+            ui.available_width() - 380.
         };
         let row = |ui: &mut Ui, width: f32, label: &str| {
             ui.allocate_ui_with_layout(
@@ -760,7 +780,7 @@ Choice::All=>"Include every repository, even rows hidden by the filter. Untick a
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.set_width(width);
-                    ui.colored_label(MUTED, label);
+                    ui.add(Label::new(RichText::new(label).color(MUTED)).truncate());
                 },
             );
         };
@@ -768,14 +788,18 @@ Choice::All=>"Include every repository, even rows hidden by the filter. Untick a
             ui.horizontal(|ui| {
                 row(ui, name_width, "Repository");
                 row(ui, 130., "Last push");
-                row(ui, 150., "Source");
+                row(ui, 200., "Import source");
             });
             ui.separator();
         }
         if self.visible.is_empty() {
             ui.colored_label(MUTED, "No repositories match this filter.");
         }
-        let height_per_row = if compact { 78. } else { 34. };
+        let height_per_row = if compact {
+            68. + ui.spacing().item_spacing.y
+        } else {
+            34.
+        };
         ScrollArea::vertical()
             .id_salt("github list")
             .max_height(height)
@@ -815,7 +839,7 @@ Choice::All=>"Include every repository, even rows hidden by the filter. Untick a
                             ui.horizontal(|ui|{
                             row(
                                 ui,
-                                130.,
+                                date_width,
                                 r.pushed_at
                                     .as_deref()
                                     .and_then(|s| s.get(..10))
@@ -823,20 +847,20 @@ Choice::All=>"Include every repository, even rows hidden by the filter. Untick a
                             );
                             if let Some(tags) = &r.tags {
                                 if tags.is_empty() && r.tag.is_empty() {
-                                    ui.small("No releases");
+                                    ui.label("Default branch").on_hover_text("No releases available.");
                                 } else {
                                     let missing = r.missing_tag();
                                     ComboBox::from_id_salt("revision")
-                                        .width(150.)
+                                        .width(200.)
                                         .truncate()
                                         .selected_text(if r.tag.is_empty() {
-                                            "Default branch"
+                                            "Default branch".to_owned()
                                         } else {
-                                            &r.tag
+                                            format!("Release · {}", r.tag)
                                         })
                                         .show_ui(ui, |ui| {
                                             changed |= ui
-                                                .selectable_value(
+                                                .choice(
                                                     &mut r.tag,
                                                     String::new(),
                                                     "Default branch",
@@ -844,12 +868,16 @@ Choice::All=>"Include every repository, even rows hidden by the filter. Untick a
                                                 .changed();
                                             for tag in tags {
                                                 changed |= ui
-                                                    .selectable_value(&mut r.tag, tag.clone(), tag).on_hover_text("Import the snapshot at this release tag.")
+                                                    .choice(&mut r.tag, tag.clone(), tag).on_hover_text("Import the snapshot at this release tag.")
                                                     .changed();
                                             }
                                         })
                                         .response
-                                        .on_hover_text(format!("Source for {}", r.name));
+                                        .on_hover_text(if r.tag.is_empty() {
+                                            format!("Choose a release tag for {}", r.name)
+                                        } else {
+                                            format!("Release tag for {} · {}", r.name, r.tag)
+                                        });
                                     if missing {
                                         ui.colored_label(AMBER, "!").on_hover_text(
                                             "Release unavailable. Choose another source.",
@@ -857,9 +885,19 @@ Choice::All=>"Include every repository, even rows hidden by the filter. Untick a
                                     }
                                 }
                             } else {
+                                let source = if r.tag.is_empty() {
+                                    "Default branch".to_owned()
+                                } else {
+                                    format!("Release · {}", r.tag)
+                                };
+                                ui.allocate_ui_with_layout(vec2(105., 30.), Layout::left_to_right(Align::Center), |ui| {
+                                    ui.set_width(105.);
+                                    ui.add(Label::new(&source).truncate()).on_hover_text(&source);
+                                });
+                                ui.spacing_mut().button_padding.x = 8.;
                                 let releases = ui
-                                    .add_sized([150., 30.], Button::new("Releases"))
-                                    .on_hover_text(format!("Load releases for {}", r.name));
+                                    .add_sized([85., 30.], Button::new("Releases…"))
+                                    .on_hover_text(format!("Load release tags for {}", r.name));
                                 ui.ctx().accesskit_node_builder(releases.id, |n| {
                                     n.set_label(format!("Releases for {}", r.name))
                                 });
@@ -912,6 +950,7 @@ impl Studio {
             Discovery::Tags(owner, name, tags) if owner == self.picker.owner => {
                 if let Some(r) = self.picker.repos.iter_mut().find(|r| r.name == name) {
                     r.tags = Some(tags);
+                    self.picker.stamp.take();
                     self.note(Ok(format!("Release list loaded for {name}")));
                 }
             }
@@ -971,7 +1010,7 @@ impl Studio {
             });
             ui.colored_label(
                 MUTED,
-                "Public repositories, newest push first. Choose Releases to use a source tag.",
+                "Public repositories, newest push first. Use the default branch or load Releases to choose a tag.",
             );
             ui.separator();
             ui.add_enabled_ui(!busy, |ui| {
@@ -999,29 +1038,27 @@ impl Studio {
             } else if self.error && !busy {
                 ui.colored_label(AMBER, &self.note);
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                close = ui
-                    .button("Close")
-                    .on_hover_text("Close the picker without importing repositories.")
-                    .clicked();
-                if busy {
+            if busy {
+                ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Loading releases…");
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    import = ui
-                        .add_enabled(
-                            !busy && count > 0 && !conflict && !missing,
-                            Button::new(RichText::new("Import selected").color(INK).strong())
-                                .fill(MINT),
-                        )
-                        .on_hover_text("Analyse the selected repositories together in one preview.")
-                        .on_disabled_hover_text(
-                            "Analyse the selected repositories together in one preview.",
-                        )
-                        .clicked();
                 });
+            }
+            dialog_footer(ui, |ui| {
+                import = ui
+                    .add_enabled(
+                        !busy && count > 0 && !conflict && !missing,
+                        dialog_primary("Import selected"),
+                    )
+                    .on_hover_text("Analyse the selected repositories together in one preview.")
+                    .on_disabled_hover_text(
+                        "Choose an available source and resolve any conflicts first.",
+                    )
+                    .clicked();
+                close = ui
+                    .add(dialog_secondary("Close"))
+                    .on_hover_text("Close the picker without importing repositories.")
+                    .clicked();
             });
         });
         if modal.should_close() || close || import {
@@ -1091,7 +1128,7 @@ impl Studio {
             }
             if loaded {
                 if ui
-                    .button("Choose repositories…")
+                    .add(Icon::Branch.action("Choose repositories…"))
                     .on_hover_text("Open the repository picker to choose sources and revisions.")
                     .clicked()
                 {
@@ -1108,7 +1145,7 @@ impl Studio {
             ui.checkbox(&mut self.auth, "Use Git sign-in for private access")
                 .on_hover_text("Use local Git credentials to access a private repository.");
             if ui
-                .button("Import repository")
+                .add(Icon::Import.action("Import repository"))
                 .on_hover_text("Download this repository for local analysis and preview.")
                 .clicked()
                 || enter
@@ -1258,6 +1295,7 @@ mod tests {
     }
     #[test]
     fn picker_layout() {
+        let _adapter = crate::gpu::test_adapter();
         use egui_kittest::{Harness, kittest::Queryable};
         let mut app = Studio::new().unwrap();
         app.source_tab = 1;
@@ -1300,7 +1338,7 @@ mod tests {
                 .write_image_data(&h.render().unwrap())
                 .unwrap();
         }
-        h.get_by_label("All").click();
+        h.get_by_label("All repositories").click();
         h.run();
         assert_eq!(h.state().git_selection().len(), 3);
         h.get_by_label("Close").click();
@@ -1314,6 +1352,8 @@ mod tests {
         h.state_mut().picker.query = "engine".into();
         h.run();
         h.get_by_label("Releases for engine");
+        h.get_by_label("Default branch");
+        h.get_by_label("1 of 3 shown · 3 selected · 2 selected but hidden");
         h.get_by_label("engine").click();
         h.run();
         assert_eq!(h.state().git_selection().len(), 2);
@@ -1324,7 +1364,8 @@ mod tests {
                 .iter()
                 .all(|r| !r.0.ends_with("/engine"))
         );
-        h.get_by_label("Clear all").click();
+        h.get_by_label("1 of 3 shown · 2 selected · 2 selected but hidden");
+        h.get_by_label("Clear selection").click();
         h.run();
         assert!(h.state().git_selection().is_empty());
         h.key_press(Key::Escape);

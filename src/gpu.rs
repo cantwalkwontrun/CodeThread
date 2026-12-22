@@ -732,7 +732,7 @@ impl Renderer {
                 self.dispatch(central, pass)?;
                 central
             };
-            self.queue_anchors(&sample.layout)?
+            self.queue_anchors(&sample.layout, mid as f32)?
         } else {
             None
         };
@@ -847,10 +847,11 @@ impl Renderer {
     }
     // Snapshot the centre projection before jittered samples overwrite
     // geometry. The first colour readback maps this small header too.
-    fn queue_anchors(&self, s: &Scene) -> Result<Option<Vec<(usize, u64)>>, String> {
+    fn queue_anchors(&self, s: &Scene, phase: f32) -> Result<Option<Vec<(usize, u64)>>, String> {
         let anchors = s.finish.labels.anchors(
             s,
             &self.routes.as_ref().ok_or("Missing source routes")?.values,
+            phase,
         );
         if anchors.is_empty() {
             return Ok(None);

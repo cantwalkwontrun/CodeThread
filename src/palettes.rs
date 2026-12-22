@@ -1,3 +1,5 @@
+use crate::studio::Choice as _;
+use crate::studio::icons::Icon;
 use eframe::egui::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -258,11 +260,11 @@ impl PalettePanel {
         });
         let paint = ui.painter();
         let fill = if chosen {
-            Color32::from_rgb(22, 56, 59)
+            Color32::from_gray(62)
         } else if r.hovered() {
-            Color32::from_rgb(41, 59, 74)
+            Color32::from_gray(58)
         } else {
-            Color32::from_rgb(29, 40, 52)
+            Color32::from_gray(43)
         };
         paint.rect_filled(rect, 6., fill);
         if chosen || r.hovered() {
@@ -310,7 +312,7 @@ impl PalettePanel {
                 .selected_text(GROUPS[self.group])
                 .show_ui(ui, |ui| {
                     for (i, name) in GROUPS.iter().enumerate() {
-                        ui.selectable_value(&mut self.group, i, *name)
+                        ui.choice(&mut self.group, i, *name)
                             .on_hover_text("Choose a palette category to browse.");
                     }
                 })
@@ -324,13 +326,17 @@ impl PalettePanel {
             }
             let mut step = 0isize;
             if ui
-                .button("Prev")
+                .add(Icon::Back.action("Prev"))
                 .on_hover_text("Previous colour set")
                 .clicked()
             {
                 step = -1;
             }
-            if ui.button("Next").on_hover_text("Next colour set").clicked() {
+            if ui
+                .add(Icon::Next.action("Next"))
+                .on_hover_text("Next colour set")
+                .clicked()
+            {
                 step = 1;
             }
             if step != 0 {
@@ -351,9 +357,13 @@ impl PalettePanel {
                 self.remove = None;
             }
         });
-        let width = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5)
-            .floor()
-            .clamp(115., 162.);
+        let gap = ui.spacing().item_spacing.x;
+        let columns = if ui.available_width() >= 230. + gap {
+            2
+        } else {
+            1
+        };
+        let width = (ui.available_width() + gap) / columns as f32 - gap;
         let visible = self
             .sets
             .iter()
@@ -362,7 +372,7 @@ impl PalettePanel {
         if visible.is_empty() {
             ui.label("Choose a set or edit the colours, then use Save set to keep a copy here.");
         }
-        for row in visible.chunks(2) {
+        for row in visible.chunks(columns) {
             ui.horizontal(|ui| {
                 for item in row {
                     if Self::card(ui, item, item.colours == *p, width).clicked() {
@@ -387,7 +397,7 @@ impl PalettePanel {
             ui.label(format!("Remove {name} from Saved?"));
             ui.horizontal(|ui| {
                 if ui
-                    .button("Remove")
+                    .add(Icon::Trash.action("Remove"))
                     .on_hover_text("Delete this saved palette from the local library.")
                     .clicked()
                 {
@@ -397,7 +407,7 @@ impl PalettePanel {
                     self.remove = None;
                 }
                 if ui
-                    .button("Keep")
+                    .add(Icon::Check.action("Keep"))
                     .on_hover_text("Cancel deletion and keep the saved palette.")
                     .clicked()
                 {
@@ -495,14 +505,14 @@ impl PalettePanel {
         });
         ui.horizontal(|ui| {
             if ui
-                .button("Copy all")
+                .add(Icon::Copy.action("Copy all"))
                 .on_hover_text("Copy nine hex colours")
                 .clicked()
             {
                 ui.ctx().copy_text(share(p));
             }
             if ui
-                .button("Paste set")
+                .add(Icon::Import.action("Paste set"))
                 .on_hover_text("Paste a set of colour values from the clipboard for review.")
                 .clicked()
             {
@@ -522,7 +532,7 @@ impl PalettePanel {
             let mut close = false;
             ui.horizontal(|ui| {
                 if ui
-                    .button("Apply colours")
+                    .add(Icon::Check.action("Apply colours"))
                     .on_hover_text("Apply the parsed palette to this scene.")
                     .clicked()
                 {
@@ -560,12 +570,15 @@ impl PalettePanel {
             .map_or("Custom", |s| s.name.as_str());
         ui.horizontal(|ui| {
             locks.palette(ui);
-            ui.label(RichText::new("PALETTE").color(MINT).size(12.).strong());
+            crate::studio::reveal(
+                &ui.label(RichText::new("PALETTE").color(MINT).size(12.).strong()),
+                "Palette and background",
+            );
             ui.add(Label::new(RichText::new(name).strong()).truncate());
         });
         ui.horizontal(|ui| {
             if ui
-                .selectable_value(&mut self.editing, false, "Colour sets")
+                .choice(&mut self.editing, false, "Colour sets")
                 .on_hover_text("Browse built-in and saved palettes.")
                 .clicked()
             {
@@ -575,14 +588,14 @@ impl PalettePanel {
                 self.follow(p);
             }
             if ui
-                .selectable_value(&mut self.editing, true, "Edit colours")
+                .choice(&mut self.editing, true, "Edit colours")
                 .on_hover_text("Edit the individual colours in this palette.")
                 .clicked()
             {
                 self.remove = None;
             }
             if ui
-                .button("Save set")
+                .add(Icon::Save.action("Save set"))
                 .on_hover_text("Save the current palette under a new name.")
                 .clicked()
             {
@@ -603,7 +616,7 @@ impl PalettePanel {
                     )
                     .on_hover_text("Colour set name");
                 if ui
-                    .button("Save")
+                    .add(Icon::Save.action("Save"))
                     .on_hover_text("Store this named set locally.")
                     .clicked()
                     || r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
@@ -658,7 +671,7 @@ impl PalettePanel {
                 }
             }
             if ui
-                .button("Restore colours")
+                .add(Icon::Reset.action("Restore colours"))
                 .on_hover_text("Restore the original Obsidian Weave colours.")
                 .clicked()
             {

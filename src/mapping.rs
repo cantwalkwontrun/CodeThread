@@ -90,6 +90,129 @@ fn strand_source(
     };
     (fid, from)
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Hop {
+    from: usize,
+    to: usize,
+    returning: bool,
+}
+
+// Allocate functions distinct addresses within their file sector. The parser
+// appends a contiguous run of functions for each module.
+fn address(p: &Profile, id: usize) -> f32 {
+    let module = p.functions[id].module;
+    let first = p.functions.partition_point(|f| f.module < module);
+    let count = p.modules[module].functions.max(1) as usize;
+    let slot = id.saturating_sub(first).min(count - 1);
+    (module as f32 + (slot as f32 + 0.5) / count as f32) / p.modules.len() as f32
+}
+
+// Visit each call site once. An explicit stack bounds recursion even for cyclic projects.
+fn call_walk(p: &Profile) -> Vec<Hop> {
+    let mut calls = vec![Vec::new(); p.functions.len()];
+    for &(a, b) in &p.links {
+        calls[a].push(b);
+    }
+    let mut seen = vec![false; p.functions.len()];
+    let mut walk = Vec::with_capacity(2 * p.links.len());
+    let mut stack = Vec::new();
+    let ids = 0..p.functions.len();
+    for root in ids
+        .clone()
+        .filter(|&i| p.functions[i].entry)
+        .chain(ids.clone().filter(|&i| p.functions[i].incoming == 0))
+        .chain(ids)
+    {
+        if seen[root] {
+            continue;
+        }
+        seen[root] = true;
+        stack.push((root, 0));
+        while let Some((caller, index)) = stack.pop() {
+            let from = caller;
+            if let Some(&callee) = calls[caller].get(index) {
+                let to = callee;
+                walk.push(Hop {
+                    from,
+                    to,
+                    returning: false,
+                });
+                stack.push((caller, index + 1));
+                if !std::mem::replace(&mut seen[callee], true) {
+                    stack.push((callee, 0));
+                } else {
+                    walk.push(Hop {
+                        from: to,
+                        to: from,
+                        returning: true,
+                    });
+                }
+            } else if let Some(&(parent, _)) = stack.last() {
+                walk.push(Hop {
+                    from,
+                    to: parent,
+                    returning: true,
+                });
+            }
+        }
+    }
+    walk
+}
+
+#[test]
+fn follows_calls_returns_and_recursive_edges_in_source_order() {
+    let workflow = crate::activity::from_buffer(
+        "fn main(){alpha();beta();} fn beta(){} fn alpha(){alpha();}",
+        "demo.rs",
+    )
+    .unwrap();
+    let s = Scene {
+        workflow,
+        mode: Mode::Architectural,
+        filaments: 6,
+        ..Default::default()
+    };
+    let p = &s.workflow.profile;
+    assert_eq!(p.links, [(0, 2), (0, 1), (2, 2)]);
+    let steps: Vec<_> = call_walk(p)
+        .into_iter()
+        .map(|h| (h.from, h.to, h.returning))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            (0, 2, false),
+            (2, 2, false),
+            (2, 2, true),
+            (2, 0, true),
+            (0, 1, false),
+            (1, 0, true)
+        ]
+    );
+    let strands = s.strands();
+    assert_eq!(strands[0][1], strands[2][0]);
+    assert_eq!(strands[3][1], strands[1][0]);
+    assert_ne!(strands[0][1], strands[3][1]);
+    assert_eq!(s.traffic(0.)[0].position, strands[0][0] * 12.);
+    assert_eq!(s.traffic(1.)[0].position, s.traffic(0.)[0].position);
+}
+fn cached_walk(p: &std::sync::Arc<Profile>) -> std::rc::Rc<[Hop]> {
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::{Arc, Weak},
+    };
+    thread_local! {
+        static CACHE: RefCell<(Weak<Profile>, Rc<[Hop]>)> = RefCell::default();
+    }
+    CACHE.with_borrow_mut(|(key, walk)| {
+        if key.as_ptr() != Arc::as_ptr(p) {
+            *key = Arc::downgrade(p);
+            *walk = call_walk(p).into();
+        }
+        walk.clone()
+    })
+}
 impl Scene {
     pub(crate) fn repository_samples(&self) -> Vec<usize> {
         let p = &self.workflow.profile;
@@ -204,10 +327,10 @@ impl Scene {
                 module_targets[e.from].get_or_insert(e.to);
             }
         }
-        let mut targets = vec![None; p.functions.len()];
+        let mut targets = vec![Vec::new(); p.functions.len()];
         for &(caller, target) in &p.links {
             if let Some(t) = targets.get_mut(caller) {
-                t.get_or_insert(p.functions[target].module);
+                t.push(target);
             }
         }
         let mut highlighted = Vec::new();
@@ -217,11 +340,15 @@ impl Scene {
                 let f = p.functions.get(fid);
                 let target = targets
                     .get(fid)
+                    .and_then(|dest| dest.get((i / p.functions.len().max(1)) % dest.len().max(1)))
                     .copied()
-                    .flatten()
-                    .or(module_targets[from])
-                    .unwrap_or(from);
-                let home = from as f32 / n as f32;
+                    .map(|id| address(p, id))
+                    .or_else(|| module_targets[from].map(|m| m as f32 / n as f32));
+                let home = if !p.links.is_empty() && f.is_some() {
+                    address(p, fid)
+                } else {
+                    from as f32 / n as f32
+                };
                 let gain = f.map_or(1., |func| {
                     1. + 0.38 * (func.incoming as f32).ln_1p() + if func.entry { 0.6 } else { 0. }
                 });
@@ -243,7 +370,7 @@ impl Scene {
                 {
                     highlighted.push(i);
                 }
-                [home, target as f32 / n as f32, weight, turn]
+                [home, target.unwrap_or(home), weight, turn]
             })
             .collect();
         // A tiny project in a reduced sample may own no visible strand.
@@ -267,7 +394,12 @@ impl Scene {
             Mode::Evolution => timeline(&p.commits, n, phase, &[], self, &[]),
             Mode::Architectural => {
                 let mut out = vec![];
-                let edges = p.edges.len();
+                let walk = if p.links.is_empty() {
+                    None
+                } else {
+                    Some(cached_walk(p))
+                };
+                let edges = walk.as_ref().map_or(p.edges.len(), |w| w.len());
                 let count = if edges > 0 { edges.min(6) } else { n.min(6) };
                 for i in 0..count {
                     let x = phase * self.cycles as f32 + i as f32 / count as f32;
@@ -281,8 +413,17 @@ impl Scene {
                         sequence % available
                     };
                     let edge = p.edges.get(idx % edges.max(1));
-                    let from = edge.map_or(idx % n, |e| e.from);
-                    let to = edge.map_or(from, |e| e.to);
+                    // Each pulse follows consecutive hops. Spread starting points over the graph.
+                    let hop = walk
+                        .as_ref()
+                        .map(|w| w[(i * w.len() / count + step % self.cycles as usize) % w.len()]);
+                    let from = hop.map_or_else(
+                        || edge.map_or(idx % n, |e| e.from),
+                        |h| p.functions[h.from].module,
+                    );
+                    let to = hop
+                        .map_or_else(|| edge.map_or(from, |e| e.to), |h| p.functions[h.to].module);
+                    let returning = hop.is_some_and(|h| h.returning);
                     let m = &p.modules[from];
                     let primary = p.source_lanes.get(from).map_or(i % 4, |v| *v as usize);
                     let gain = (0.8
@@ -295,17 +436,27 @@ impl Scene {
                     let gain = if lanes == 4 { gain * 0.68 } else { gain };
                     for j in 0..lanes {
                         let u = t.powf(1. + 0.25 * j as f32);
-                        let a = from as f32 / n as f32;
-                        let len = if from == to {
+                        let a = hop.map_or(from as f32 / n as f32, |h| address(p, h.from));
+                        let dest = hop.map_or(to as f32 / n as f32, |h| address(p, h.to));
+                        let len = if a == dest {
                             1.
                         } else {
-                            (to as f32 / n as f32 - a).rem_euclid(1.)
+                            (dest - a).rem_euclid(1.)
                         };
-                        let pos = (a + len * u).fract() * 12.;
+                        let pos = if returning {
+                            let back = if a == dest { 1. } else { 1. - len };
+                            (a - back * u).rem_euclid(1.) * 12.
+                        } else {
+                            (a + len * u).fract() * 12.
+                        };
                         out.push(Event {
                             source: from,
                             target: to,
-                            status: if edge.is_some() {
+                            status: if returning {
+                                "Inferred return"
+                            } else if hop.is_some() {
+                                "Inferred call"
+                            } else if edge.is_some() {
                                 "Inferred route"
                             } else {
                                 "Source activity"
@@ -315,10 +466,10 @@ impl Scene {
                             position: pos,
                             width: 0.065,
                             lane: (primary + j) % 4,
-                            reverse: false,
+                            reverse: returning,
                             strength: gain * env,
                         });
-                        if m.recursive > 0 && j == 0 {
+                        if hop.is_none() && m.recursive > 0 && j == 0 {
                             out.push(Event {
                                 source: from,
                                 target: from,

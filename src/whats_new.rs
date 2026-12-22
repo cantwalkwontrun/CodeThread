@@ -342,7 +342,6 @@ impl Offer {
         let ready = self.verified.is_some();
         let blocked = busy && !self.portable;
         let modal = dialogue(ctx, Id::unique("update-offer"), 506., |ui| {
-            ui.spacing_mut().item_spacing.y = 12.;
             self.header(ui);
             ui.add_space(3.);
             if self.same {
@@ -406,7 +405,63 @@ impl Offer {
                     ui.label("Downloading and verifying…");
                 });
             }
-            ui.horizontal_wrapped(|ui| {
+            dialog_footer(ui, |ui| {
+                if !self.saved
+                    && !downloading
+                    && let Some(package) = &self.package
+                {
+                    let label = match (self.portable, ready) {
+                        (true, false) => "Download ZIP",
+                        (true, true) => "Save ZIP…",
+                        (false, false) => "Download update",
+                        (false, true) => "Install and reopen",
+                    };
+                    if ui
+                        .add_enabled(!blocked, dialog_primary(label))
+                        .on_hover_text(if ready {
+                            if self.portable {
+                                "Save the verified archive to a new file."
+                            } else {
+                                "Continue to Windows Installer after resolving any unsaved changes."
+                            }
+                            .to_owned()
+                        } else {
+                            format!(
+                                "Download {:.1} MB from GitHub and verify SHA-256.",
+                                package.size as f64 / 1_000_000.
+                            )
+                        })
+                        .on_disabled_hover_text(
+                            "Wait for the current job and export queue to finish.",
+                        )
+                        .clicked()
+                    {
+                        if let Some(bytes) = self.verified.take() {
+                            if self.portable {
+                                self.save_zip(bytes);
+                            } else {
+                                install = Some(Installer(bytes));
+                                close = true;
+                            }
+                        } else {
+                            self.start(ctx);
+                        }
+                    }
+                }
+                let label = if self.saved {
+                    "Done"
+                } else if downloading {
+                    "Cancel"
+                } else {
+                    "Later"
+                };
+                if ui
+                    .add(dialog_secondary(label))
+                    .on_hover_text("Return to the editor. Check for updates again at any time.")
+                    .clicked()
+                {
+                    close = true;
+                }
                 if ui
                     .link("Release notes")
                     .on_hover_text("View the complete release on GitHub.")
@@ -415,49 +470,6 @@ impl Offer {
                 {
                     self.error = Some(e.to_string());
                 }
-                if ui.available_width()<290. { ui.end_row(); }
-                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
-                    if !self.saved && !downloading && let Some(package)=&self.package {
-                        let label = match (self.portable, ready) {
-                            (true, false) => "Download ZIP",
-                            (true, true) => "Save ZIP…",
-                            (false, false) => "Download update",
-                            (false, true) => "Install and reopen",
-                        };
-                        if ui
-                            .add_enabled(
-                                !blocked,
-                                Button::new(RichText::new(label).strong().color(INK))
-                                    .fill(MINT)
-                                    .corner_radius(18),
-                            )
-                            .on_hover_text(if ready {if self.portable {"Save the verified archive to a new file."}else{"Continue to Windows Installer after resolving any unsaved changes."}.to_owned()} else {format!("Download {:.1} MB from GitHub and verify SHA-256.",package.size as f64/1_000_000.)})
-                            .on_disabled_hover_text("Wait for the current job and export queue to finish.")
-                            .clicked()
-                        {
-                            if let Some(bytes) = self.verified.take() {
-                                if self.portable {
-                                    self.save_zip(bytes);
-                                } else {
-                                    install = Some(Installer(bytes));
-                                    close = true;
-                                }
-                            } else {
-                                self.start(ctx);
-                            }
-                        }
-                    }
-                    let label = if self.saved {
-                        "Done"
-                    } else if downloading {
-                        "Cancel"
-                    } else {
-                        "Later"
-                    };
-                    if ui.add(Button::new(label).corner_radius(18)).on_hover_text("Return to the editor. Check for updates again at any time.").clicked() {
-                        close = true;
-                    }
-                });
             });
         });
         (close || modal.should_close(), install)

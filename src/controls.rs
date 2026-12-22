@@ -93,7 +93,7 @@ impl Studio {
         {
             ui.data_mut(|d| d.remove::<RepositorySelection>(id));
         }
-        ui.collapsing("Repository breakdown",|ui|{
+        ui.collapsing((crate::studio::icons::Icon::Branch.atom(),"Repository breakdown"),|ui|{
             let counts=RepositorySamples::for_scene(ui.ctx(),scene);
             let disabled=scene.fixed_weave || scene.mode==Mode::Obsidian;
             if disabled {ui.small("Choose a project mode and turn off Fixed geometry to highlight repositories.");}
@@ -104,7 +104,7 @@ impl Studio {
                     let text=format!("{} · {revision}",r.name);
                     let count=counts[i];
                     let reason=if disabled{"Repository highlighting needs project geometry."}else if r.modules==0{"No non-empty source modules to highlight."}else{"This repository has no sampled strands in the current weave."};
-                    if ui.add_enabled(count>0, Button::selectable(selected==Some(i),text.as_str()).truncate())
+                    let option=ui.add_enabled(count>0, Button::selectable(selected==Some(i),text.as_str()).truncate()); if mark_selected(ui,option,selected==Some(i))
                         .on_hover_text(format!("{text}\nToggle preview highlight for strands originating here."))
                         .on_disabled_hover_text(reason).clicked(){
                             ui.data_mut(|d|{if selected==Some(i){d.remove::<RepositorySelection>(id);}else{d.insert_temp(id,RepositorySelection(Arc::downgrade(&w.profile),i));}});
@@ -121,7 +121,6 @@ impl Studio {
         palettes: &mut crate::palettes::PalettePanel,
     ) -> bool {
         use crate::{Background::*, Fit};
-        title(ui, "BACKGROUND");
         let mut pick = false;
         ui.horizontal_wrapped(|ui| {
             for (kind, name) in [
@@ -130,8 +129,8 @@ impl Studio {
                 (Picture, "Picture"),
                 (Transparent, "Transparent"),
             ] {
-                if ui
-                    .selectable_label(s.background == kind, name)
+                let option = ui.selectable_label(s.background == kind, name);
+                if mark_selected(ui, option, s.background == kind)
                     .on_hover_text(match kind {
                         Vignette => "Shade the background towards the edges of the frame.",
                         Solid => "Fill the background with one flat colour.",
@@ -162,7 +161,7 @@ impl Studio {
         if s.background == Picture {
             ui.horizontal(|ui| {
                 if ui
-                    .button("Change image")
+                    .add(Icon::Image.action("Change image"))
                     .on_hover_text("Choose a replacement picture for the background.")
                     .clicked()
                 {
@@ -173,7 +172,7 @@ impl Studio {
                     (Fit::Contain, "Fit"),
                     (Fit::Stretch, "Stretch"),
                 ] {
-                    ui.selectable_value(&mut s.fit, kind, label)
+                    ui.choice(&mut s.fit, kind, label)
                         .on_hover_text(match kind {
                             Fit::Cover => "Fill the frame and crop any excess at the edges.",
                             Fit::Contain => {
@@ -213,7 +212,7 @@ impl Studio {
         if live && self.source_tab == 0 {
             ui.small("Use a Git folder or clear comparison to enable ZIP import.");
         }
-        CollapsingHeader::new(if live{"Git comparison · active"}else{"Git comparison"}).id_salt("git-compare").show(ui,|ui|{
+        CollapsingHeader::new((crate::studio::icons::Icon::Branch.atom(),if live{"Git comparison · active"}else{"Git comparison"})).id_salt("git-compare").show(ui,|ui|{
         ui.small("Choose a Git folder or remote. Leave blank for working files or the remote default branch.");
         let l=ui.label("Branch");
         ui.add(TextEdit::singleline(&mut self.opt.branch).hint_text("e.g. main")).on_hover_text("Choose the Git branch to analyse. Leave blank for the default.").labelled_by(l.id);
@@ -228,12 +227,15 @@ impl Studio {
         let p = &w.profile;
         let local = &p.local;
         if !p.history_note.is_empty() || !local.scopes.is_empty() {
-            ui.collapsing("Git diagnostics", |ui| {
-                ui.small(&p.history_note);
-                for scope in &local.scopes {
-                    ui.small(scope);
-                }
-            })
+            ui.collapsing(
+                (crate::studio::icons::Icon::Code.atom(), "Git diagnostics"),
+                |ui| {
+                    ui.small(&p.history_note);
+                    for scope in &local.scopes {
+                        ui.small(scope);
+                    }
+                },
+            )
             .header_response
             .on_hover_text("Inspect the revisions and history used to calculate activity.");
         }
@@ -306,7 +308,7 @@ impl Studio {
         .into_iter()
         .enumerate()
         {
-            ui.collapsing(label, |ui| {
+            ui.collapsing((crate::studio::icons::Icon::File.atom(), label), |ui| {
                 let list = filtered.as_ref().map(|v| &v.matches[slot]);
                 ScrollArea::vertical()
                     .max_height(138.)
@@ -330,7 +332,7 @@ impl Studio {
             .header_response
             .on_hover_text("Review file paths and the reasons files were included or skipped.");
         }
-        ui.collapsing(format!("Inferred links · {}",p.edges.len()),|ui|{
+        ui.collapsing((crate::studio::icons::Icon::Nodes.atom(),format!("Inferred links · {}",p.edges.len())),|ui|{
         ui.small("Direct import paths and calls in the same file have stronger evidence. Other calls are estimates.");
         ScrollArea::vertical().max_height(170.).id_salt("edges").show(ui,|ui|{
 
@@ -393,10 +395,10 @@ impl Studio {
                         .as_deref()
                         .is_some_and(|p| project::extension(p) == "zip"))
             {
-                ui.collapsing("Compare revisions",|ui|{
+                ui.collapsing((crate::studio::icons::Icon::Branch.atom(),"Compare revisions"),|ui|{
                     ComboBox::from_id_salt("branches").width(250.).selected_text(if self.opt.branch.is_empty(){"Current / default"}else{&self.opt.branch}).show_ui(ui,|ui|{
                         for b in std::iter::once(&String::new()).chain(&local.branches){
-                            if ui.selectable_value(&mut self.opt.branch,b.clone(),if b.is_empty(){"Current / default"}else{b}).on_hover_text("Choose the branch used when reloading this comparison.").changed(){self.opt.range.clear();}
+                            if ui.choice(&mut self.opt.branch,b.clone(),if b.is_empty(){"Current / default"}else{b}).on_hover_text("Choose the branch used when reloading this comparison.").changed(){self.opt.range.clear();}
                         }
                     }).response.on_hover_text("Comparison branch");
                     let range=self.opt.range.trim();
@@ -405,11 +407,11 @@ impl Studio {
                     ui.horizontal(|ui|{
                         for (i,label) in ["From (excluded)","To (included)"].iter().enumerate(){
                             ComboBox::from_id_salt(("commit",i)).width(136.).selected_text(if pair[i].is_empty(){*label}else{&pair[i]}).show_ui(ui,|ui|{
-                                if i==0{ui.selectable_value(&mut pair[i],String::new(),"Full history").on_hover_text("Remove the revision range filter.");}
-                                else{ui.selectable_value(&mut pair[i],"HEAD".into(),"HEAD").on_hover_text("Use the current Git revision as the end of the range.");}
+                                if i==0{ui.choice(&mut pair[i],String::new(),"Full history").on_hover_text("Remove the revision range filter.");}
+                                else{ui.choice(&mut pair[i],"HEAD".into(),"HEAD").on_hover_text("Use the current Git revision as the end of the range.");}
                                 for item in local.commits.iter().rev(){
                                     let id=item.split_whitespace().next().unwrap_or("");
-                                    ui.selectable_value(&mut pair[i],id.to_owned(),id).on_hover_text(item);
+                                    ui.choice(&mut pair[i],id.to_owned(),id).on_hover_text(item);
                                 }
                             }).response.on_hover_text(*label);
                         }
@@ -420,7 +422,7 @@ impl Studio {
                             else{pair[1].clone()};
                     }
                     ui.small("Reload after choosing a branch to see its commits. Leave From empty for all available history through To.");
-                    rerun=ui.button("Reload comparison").on_hover_text("Analyse the selected revisions again and update the preview.").clicked();
+                    rerun=ui.add(Icon::Refresh.action("Reload comparison")).on_hover_text("Analyse the selected revisions again and update the preview.").clicked();
                 }).header_response.on_hover_text("Compare activity between Git revisions before applying this import.");
             }
             let fresh = self.stamp.as_ref() == Some(&self.stamp());
@@ -433,7 +435,7 @@ impl Studio {
             let (accept, discard) = ui
                 .horizontal_wrapped(|ui| {
                     let accept = ui
-                        .add_enabled(fresh, Button::new("Use project"))
+                        .add_enabled(fresh, Icon::Check.action("Use project"))
                         .on_hover_text(
                             "Keep this import and its current edits as the active scene.",
                         )
@@ -443,7 +445,7 @@ impl Studio {
                         .clicked();
                     if same_origin
                         && ui
-                            .button("Reload")
+                            .add(Icon::Refresh.action("Reload"))
                             .on_hover_text("Read the source again and refresh this preview.")
                             .clicked()
                     {
@@ -451,7 +453,7 @@ impl Studio {
                     }
                     (
                         accept,
-                        ui.button("Discard")
+                        ui.add(Icon::Close.action("Discard"))
                             .on_hover_text("Cancel this import and return to the previous scene.")
                             .clicked(),
                     )
@@ -459,9 +461,13 @@ impl Studio {
                 .inner;
             let preview = self.render_scene();
             if project {
-                ui.collapsing("Source files and analysis", |ui| {
-                    Self::details(ui, &preview, &mut self.filter)
-                })
+                ui.collapsing(
+                    (
+                        crate::studio::icons::Icon::Folder.atom(),
+                        "Source files and analysis",
+                    ),
+                    |ui| Self::details(ui, &preview, &mut self.filter),
+                )
                 .header_response
                 .on_hover_text(
                     "Inspect source files, exclusions and inferred connections for the preview.",
@@ -520,7 +526,7 @@ impl Studio {
         if self.receiver.is_some() {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button("Copy window code")
+                    .add(Icon::Copy.action("Copy window code"))
                     .on_hover_text(
                         "Copy the private code used to connect an editor to this window.",
                     )
@@ -552,7 +558,7 @@ impl Studio {
             }
             ui.small("Keep this code private. Use CodeThreadConnect in Neovim or Connect to window in VS Code.");
         } else if ui
-            .button("Enable IDE refresh")
+            .add(Icon::Refresh.action("Enable IDE refresh"))
             .on_hover_text("Create a private window code for live updates from a local editor.")
             .clicked()
         {
@@ -567,26 +573,27 @@ impl Studio {
     }
     pub(super) fn inspector(&mut self, ctx: &Context) {
         let mut open = true;
-        Window::new("Event inspector").frame(Frame::window(&ctx.global_style()).inner_margin(18)).open(&mut open).default_pos(pos2((ctx.content_rect().right()-434.).max(8.),84.)).default_height(350.).default_width(397.).vscroll(true).max_height(500.).show(ctx,|ui|{dialogue_spacing(ui);
-        if ui.button(if self.playing{"Freeze"}else{"Resume"}).on_hover_text("Pause or resume playback while inspecting events.").clicked(){self.toggle_playback();}
+        let mut close = false;
+        Window::new("Event inspector").frame(dialog_frame(ctx)).open(&mut open).default_pos(pos2((ctx.content_rect().right()-510.).max(8.),84.)).default_height(560.).default_width(440.).min_height(180.).show(ctx,|ui|{dialogue_spacing(ui);
+        ScrollArea::vertical().id_salt("inspector-content").max_height((ui.available_height()-72.).max(64.)).auto_shrink([false,false]).show(ui, |ui| {
         let s=&self.render_scene();
         let p=&s.workflow.profile;
 
         let period=s.period();
         let (pulses,names)=if s.mode==Mode::Evolution{(&p.commits,&p.local.commits)}else{(&p.trace,&p.local.trace)};
-        ui.horizontal(|ui|{
+        ui.horizontal_wrapped(|ui|{
             ui.label(format!("{}   ·   Loop position {:.3} s",s.mode.label(),self.time));
             ui.label(match s.mode{Mode::Obsidian=>"Simulated", Mode::Architectural=>"Inferred",Mode::Execution=>"Recorded sample",Mode::Evolution=>"Git history"});
         });
         if matches!(s.mode,Mode::Execution|Mode::Evolution)&& !pulses.is_empty(){
             ui.strong("Selected event");let last=pulses.len()-1;self.selected_event=self.selected_event.min(last);
             let mut seek=false;
-            ui.horizontal(|ui|{
-                if ui.button("Previous").on_hover_text("Select the preceding recorded event.").clicked(){self.selected_event=self.selected_event.saturating_sub(1);seek=true;}
+            ui.horizontal_wrapped(|ui|{
+                if ui.add(Icon::Back.action("Previous event")).on_hover_text("Select the preceding recorded event.").clicked(){self.selected_event=self.selected_event.saturating_sub(1);seek=true;}
                 let mut index=self.selected_event+1;
-                if ui.add(DragValue::new(&mut index).range(1..=last+1)).on_hover_text("Enter the event number to pause and jump to its recorded time.").changed(){self.selected_event=index-1;seek=true;}
+                if ui.number(DragValue::new(&mut index).range(1..=last+1)).on_hover_text("Enter the event number to pause and jump to its recorded time.").changed(){self.selected_event=index-1;seek=true;}
                 ui.label(format!("/ {}",last+1));
-                if ui.button("Next").on_hover_text("Select the next recorded event.").clicked(){self.selected_event=(self.selected_event+1).min(last);seek=true;}
+                if ui.add(Icon::Next.action("Next event")).on_hover_text("Select the next recorded event.").clicked(){self.selected_event=(self.selected_event+1).min(last);seek=true;}
                 if ui.button("Locate").on_hover_text("Jump to the selected event on the timeline.").clicked(){seek=true;}
             });
             let x=&pulses[self.selected_event];
@@ -594,7 +601,7 @@ impl Studio {
             if let Some(name)=names.get(self.selected_event){
                 if s.mode==Mode::Execution && let Some((label,meta))=name.rsplit_once("   ·   PID:TID ") {
                     ui.label(label);
-                    ui.collapsing("Recorded timing and identifiers",|ui|{ui.label(format!("PID:TID {meta}"));}).header_response.on_hover_text("Show the original timestamps and execution identifiers.");
+                    ui.collapsing((crate::studio::icons::Icon::Timing.atom(),"Recorded timing and identifiers"),|ui|{ui.label(format!("PID:TID {meta}"));}).header_response.on_hover_text("Show the original timestamps and execution identifiers.");
                 } else {ui.label(name);}
             }
             ui.label(format!("Lane {} · Mapped start {:.3} s · mapped duration {:.3} s",x.lane+1,x.start as f64*period,x.duration as f64*period));
@@ -617,176 +624,194 @@ impl Studio {
             let lane=if (s.mode==Mode::Obsidian&&(7.0..=9.).contains(&e.position)) || (s.mode==Mode::Architectural && !p.source_lanes.is_empty()){s.workflow.stream(e.lane).to_owned()}else{format!("Lane {}",e.lane+1)};
             ui.small(format!("{lane} · {} · mapped start {:.3} s · visible {:.3} s",if e.reverse!=s.reverse{"return"}else{"forward"},e.start as f64*period,e.duration as f64*period));
         }
+        });
+        dialog_footer(ui, |ui| {
+            if ui.add(dialog_primary(if self.playing {"Freeze"}else{"Resume"})).on_hover_text("Pause or resume playback while inspecting events.").clicked(){self.toggle_playback();}
+            close = ui.add(dialog_secondary("Close")).on_hover_text("Close the event inspector.").clicked();
+        });
     });
-        self.inspect = open;
+        self.inspect = open && !close;
     }
     pub(super) fn output(&mut self, ui: &mut Ui) {
         let s = &mut self.scene;
-        title(ui, "OUTPUT SIZE");
-        ui.horizontal_wrapped(|ui| {
-            for (label, w, h) in [
-                ("720p", 1280, 720),
-                ("1080p", 1920, 1080),
-                ("1440p", 2560, 1440),
-                ("4K", 3840, 2160),
-                ("DCI 4K", 4096, 2160),
-                ("5K", 5120, 2880),
-                ("6K", 6144, 3456),
-                ("8K", 7680, 4320),
-                ("12K", 11520, 6480),
-                ("16K", 15360, 8640),
-                ("32K", 30720, 17280),
-            ] {
+        if section(ui, "Output size", true, find_group(ui, "Output").is_some()) {
+            ui.horizontal_wrapped(|ui| {
+                for (label, w, h) in [
+                    ("720p", 1280, 720),
+                    ("1080p", 1920, 1080),
+                    ("1440p", 2560, 1440),
+                    ("4K", 3840, 2160),
+                    ("DCI 4K", 4096, 2160),
+                    ("5K", 5120, 2880),
+                    ("6K", 6144, 3456),
+                    ("8K", 7680, 4320),
+                    ("12K", 11520, 6480),
+                    ("16K", 15360, 8640),
+                    ("32K", 30720, 17280),
+                ] {
+                    if ui
+                        .radio(s.width == w && s.height == h, label)
+                        .on_hover_text("Set the output dimensions to this resolution.")
+                        .clicked()
+                    {
+                        s.width = w;
+                        s.height = h;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let l = ui.label(crate::studio::controls_index::WIDTH);
+                reveal(
+                    &ui.number(DragValue::new(&mut s.width).range(64..=32768).speed(2.))
+                        .on_hover_text("Set the exported image width in pixels.")
+                        .labelled_by(l.id),
+                    crate::studio::controls_index::WIDTH,
+                );
+                let l = ui.label(crate::studio::controls_index::HEIGHT);
+                reveal(
+                    &ui.number(DragValue::new(&mut s.height).range(64..=32768).speed(2.))
+                        .on_hover_text("Set the exported image height in pixels.")
+                        .labelled_by(l.id),
+                    crate::studio::controls_index::HEIGHT,
+                );
                 if ui
-                    .selectable_label(s.width == w && s.height == h, label)
-                    .on_hover_text("Set the output dimensions to this resolution.")
+                    .button("Swap")
+                    .on_hover_text("Exchange width and height to switch orientation.")
                     .clicked()
                 {
-                    s.width = w;
-                    s.height = h;
+                    std::mem::swap(&mut s.width, &mut s.height);
+                }
+            });
+            if !s.width.is_multiple_of(2) || !s.height.is_multiple_of(2) {
+                ui.colored_label(AMBER, "Width and height must be even.");
+                if ui
+                    .button("Round up to even")
+                    .on_hover_text("Increase odd dimensions by one pixel for video encoding.")
+                    .clicked()
+                {
+                    s.width += s.width % 2;
+                    s.height += s.height % 2;
                 }
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let l = ui.label(crate::studio::controls_index::WIDTH);
-            reveal(
-                &ui.add(DragValue::new(&mut s.width).range(64..=32768).speed(2.))
-                    .on_hover_text("Set the exported image width in pixels.")
-                    .labelled_by(l.id),
-                crate::studio::controls_index::WIDTH,
-            );
-            let l = ui.label(crate::studio::controls_index::HEIGHT);
-            reveal(
-                &ui.add(DragValue::new(&mut s.height).range(64..=32768).speed(2.))
-                    .on_hover_text("Set the exported image height in pixels.")
-                    .labelled_by(l.id),
-                crate::studio::controls_index::HEIGHT,
-            );
-            if ui
-                .button("Swap")
-                .on_hover_text("Exchange width and height to switch orientation.")
-                .clicked()
-            {
-                std::mem::swap(&mut s.width, &mut s.height);
-            }
-        });
-        if !s.width.is_multiple_of(2) || !s.height.is_multiple_of(2) {
-            ui.colored_label(AMBER, "Width and height must be even.");
-            if ui
-                .button("Round up to even")
-                .on_hover_text("Increase odd dimensions by one pixel for video encoding.")
-                .clicked()
-            {
-                s.width += s.width % 2;
-                s.height += s.height % 2;
-            }
         }
-        title(ui, "LOOP TIMING");
-        ui.horizontal(|ui| {
-            let l = ui.label(crate::studio::controls_index::FPS);
-            ui.spacing_mut().item_spacing.x = 3.;
-            let edit = ui
-                .add(TextEdit::singleline(&mut self.rate).desired_width(116.))
-                .on_hover_text(
-                    "Enter frames per second as a number or fraction, then choose Apply.",
-                )
-                .labelled_by(l.id)
-                .on_hover_text("Enter a rate or fraction such as 30000/1001");
-            reveal(&edit, crate::studio::controls_index::FPS);
-            ComboBox::from_id_salt("rates")
-                .width(38.)
-                .selected_text("")
-                .show_ui(ui, |ui| {
-                    for r in [
-                        "24",
-                        "25",
-                        "30",
-                        "48",
-                        "50",
-                        "60",
-                        "90",
-                        "120",
-                        "144",
-                        "165",
-                        "200",
-                        "240",
-                        "360",
-                        "480",
-                        "500",
-                        "600",
-                        "960",
-                        "1000",
-                        "24000/1001",
-                        "30000/1001",
-                        "60000/1001",
-                        "120000/1001",
-                    ] {
-                        if ui
-                            .selectable_label(s.rate_name() == r, r)
-                            .on_hover_text("Set the output frame rate to this preset.")
-                            .clicked()
-                        {
-                            s.set_rate(r).unwrap();
-                            self.rate = r.into();
-                            self.rate_error = None;
+        if section(
+            ui,
+            "Loop timing",
+            true,
+            self.rate_error.is_some() || find_group(ui, "Output").is_some(),
+        ) {
+            ui.horizontal(|ui| {
+                let l = ui.label(crate::studio::controls_index::FPS);
+                ui.spacing_mut().item_spacing.x = 3.;
+                let edit = ui
+                    .add(TextEdit::singleline(&mut self.rate).desired_width(116.))
+                    .on_hover_text(
+                        "Enter frames per second as a number or fraction, then choose Apply.",
+                    )
+                    .labelled_by(l.id)
+                    .on_hover_text("Enter a rate or fraction such as 30000/1001");
+                reveal(&edit, crate::studio::controls_index::FPS);
+                ComboBox::from_id_salt("rates")
+                    .width(38.)
+                    .selected_text("")
+                    .show_ui(ui, |ui| {
+                        for r in [
+                            "24",
+                            "25",
+                            "30",
+                            "48",
+                            "50",
+                            "60",
+                            "90",
+                            "120",
+                            "144",
+                            "165",
+                            "200",
+                            "240",
+                            "360",
+                            "480",
+                            "500",
+                            "600",
+                            "960",
+                            "1000",
+                            "24000/1001",
+                            "30000/1001",
+                            "60000/1001",
+                            "120000/1001",
+                        ] {
+                            if ui
+                                .radio(s.rate_name() == r, r)
+                                .on_hover_text("Set the output frame rate to this preset.")
+                                .clicked()
+                            {
+                                s.set_rate(r).unwrap();
+                                self.rate = r.into();
+                                self.rate_error = None;
+                            }
                         }
-                    }
-                })
-                .response
-                .labelled_by(l.id)
-                .on_hover_text("Choose a standard or fractional frame rate.");
+                    })
+                    .response
+                    .labelled_by(l.id)
+                    .on_hover_text("Choose a standard or fractional frame rate.");
 
-            if edit.changed() {
-                self.rate_error = Some("Apply the new frame rate.".into());
+                if edit.changed() {
+                    self.rate_error = Some("Apply the new frame rate.".into());
+                }
+                if ui
+                    .add(Icon::Check.action("Apply"))
+                    .on_hover_text("Apply the typed frame rate to the scene timeline.")
+                    .clicked()
+                    || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                {
+                    self.rate_error = s.set_rate(&self.rate).err();
+                }
+            });
+            if let Some(e) = self.rate_error.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(AMBER, e);
+                    if ui
+                        .small_button(format!("Restore {} fps", s.rate_name()))
+                        .on_hover_text("Discard the typed value and keep the last applied rate.")
+                        .clicked()
+                    {
+                        self.rate = s.rate_name();
+                        self.rate_error = None;
+                    }
+                });
             }
-            if ui
-                .button("Apply")
-                .on_hover_text("Apply the typed frame rate to the scene timeline.")
-                .clicked()
-                || edit.lost_focus()
-            {
-                self.rate_error = s.set_rate(&self.rate).err();
-            }
-        });
-        if let Some(e) = &self.rate_error {
-            ui.colored_label(AMBER, e);
+            ui.horizontal_wrapped(|ui| {
+                let l = ui.label(crate::studio::controls_index::SECONDS);
+                reveal(
+                    &ui.number(DragValue::new(&mut s.seconds).range(1..=3600))
+                        .on_hover_text("Set the duration of one animation cycle in seconds.")
+                        .labelled_by(l.id),
+                    crate::studio::controls_index::SECONDS,
+                );
+                let l = ui.label(crate::studio::controls_index::LOOPS);
+                reveal(
+                    &ui.number(DragValue::new(&mut s.repeats).range(1..=100))
+                        .on_hover_text(
+                            "Repeat the same cycle this many times in the exported movie.",
+                        )
+                        .labelled_by(l.id),
+                    crate::studio::controls_index::LOOPS,
+                );
+            });
+            motion::speed(ui, s);
         }
-        ui.horizontal_wrapped(|ui| {
-            let l = ui.label(crate::studio::controls_index::SECONDS);
-            reveal(
-                &ui.add(DragValue::new(&mut s.seconds).range(1..=3600))
-                    .on_hover_text("Set the duration of one animation cycle in seconds.")
-                    .labelled_by(l.id),
-                crate::studio::controls_index::SECONDS,
-            );
-            let l = ui.label(crate::studio::controls_index::LOOPS);
-            reveal(
-                &ui.add(DragValue::new(&mut s.repeats).range(1..=100))
-                    .on_hover_text("Repeat the same cycle this many times in the exported movie.")
-                    .labelled_by(l.id),
-                crate::studio::controls_index::LOOPS,
-            );
-        });
-        motion::speed(ui, s);
-        if s.repeats > 1 {
-            ui.label(format!(
-                "Total export  ·  {} frames  ·  {:.3} s",
-                s.total(),
-                s.period() * s.repeats as f64
-            ));
-        }
-        if s.background != crate::Background::Transparent {
-            value_reset(
-                ui,
-                crate::studio::controls_index::QUALITY,
-                &mut s.crf,
-                0..=51,
-                ORIGINAL.crf,
-            );
-            ui.small("CodeThread.mp4 · H.264 · lower CRF gives higher quality");
-        } else {
-            ui.small("CodeThread.mov · ProRes 4444 preserves transparency.");
-            if ui
+        if section(ui, "Encoding", true, find_group(ui, "Output").is_some()) {
+            if s.background != crate::Background::Transparent {
+                value_reset(
+                    ui,
+                    crate::studio::controls_index::QUALITY,
+                    &mut s.crf,
+                    0..=51,
+                    ORIGINAL.crf,
+                );
+                ui.small("CodeThread.mp4 · H.264 · lower CRF gives higher quality");
+            } else {
+                ui.small("CodeThread.mov · ProRes 4444 preserves transparency.");
+                if ui
                 .button("Use solid background for MP4")
                 .on_hover_text(
                     "Replace transparency with the background colour so the movie can be encoded.",
@@ -795,78 +820,92 @@ impl Studio {
             {
                 s.background = crate::Background::Solid;
             }
+            }
         }
         let source = self.render_scene();
         let s = &source;
-        title(ui, "EXPORT PREFLIGHT");
+        title(ui, "MOVIE OUTPUT");
         if self.batch.active() {
             ui.label("Finish or stop the render queue before starting another export.");
             if ui
-                .button("Show queue")
+                .add(Icon::Queue.action("Show queue"))
                 .on_hover_text("Open the render queue to manage jobs and resume interrupted work.")
                 .clicked()
             {
-                self.page = Page::Queue;
+                self.navigate(Page::Queue);
             }
             return;
         }
-        if !self.export_ready() {
-            ui.colored_label(AMBER, "Finish any pending operation, resolve keys and check the frame rate before exporting.");
+        if let Some(reason) = self.export_blocker() {
+            ui.colored_label(AMBER, reason);
             return;
         }
         if let Some(frame) = self.displayed_frame(s) {
-            ui.label(format!(
-                "Displayed frame {frame} · {} × {}",
-                s.width, s.height
-            ));
+            ui.small(format!("Displayed frame {frame}"));
         }
         self.sharing(ui, s);
-        self.proof_ui(ui, s);
-        ui.label(export::estimate(s));
-        ui.small("Excludes encoder and driver memory. Test large settings first. PNG sequences bypass video limits.");
-        let ready = s.video_ready().is_ok() && self.rate_error.is_none();
-        if let Err(e) = s.video_ready() {
+        let video = s.video_ready();
+        let ready = video.is_ok();
+        if let Err(e) = video {
             ui.colored_label(AMBER, e);
         }
         let mut test = false;
         let mut check = false;
-        let mut sequence = false;
         let mut ends = false;
         let mut sample = false;
-        ui.horizontal_wrapped(|ui| {
-            test = ui
-                .add_enabled(ready, Button::new("Test encode"))
-                .on_hover_text("Encode a short sample to check FFmpeg and estimate export time.")
-                .on_disabled_hover_text(
-                    "Encode a short sample to check FFmpeg and estimate export time.",
-                )
-                .clicked();
-            check = ui
-                .add_enabled(ready && s.count() >= 4, Button::new("Check loop"))
-                .on_hover_text("Check the motion at the end and beginning of the loop.")
-                .on_disabled_hover_text("Check the motion at the end and beginning of the loop.")
-                .clicked();
-            sequence = ui
-                .add_enabled(
-                    s.validate().is_ok() && self.rate_error.is_none(),
-                    Button::new("PNG sequence"),
-                )
-                .on_hover_text("Save each frame as a separate PNG image.")
-                .on_disabled_hover_text("Save each frame as a separate PNG image.")
-                .clicked();
-            ends = ui
-                .add_enabled(ready, Button::new("Compare ends"))
-                .on_hover_text("Render the beginning and end of the loop for visual comparison.")
-                .on_disabled_hover_text(
-                    "Render the beginning and end of the loop for visual comparison.",
-                )
-                .clicked();
-            sample = ui
-                .add_enabled(ready, Button::new("Render up to 2 s"))
-                .on_hover_text("Render a short sample using the current output settings.")
-                .on_disabled_hover_text("Render a short sample using the current output settings.")
-                .clicked();
-        });
+        let sequence = ui
+            .add_enabled(s.validate().is_ok(), Icon::Image.action("PNG sequence"))
+            .on_hover_text("Save each frame as a separate PNG image.")
+            .on_disabled_hover_text("Save each frame as a separate PNG image.")
+            .clicked();
+        self.proof_ui(ui, s);
+        ui.small("Test large settings first. PNG sequences bypass video limits.");
+        ui.collapsing(
+            (
+                crate::studio::icons::Icon::Check.atom(),
+                "Render checks and estimates",
+            ),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    test = ui
+                        .add_enabled(ready, Icon::Video.action("Test encode"))
+                        .on_hover_text(
+                            "Encode a short sample to check FFmpeg and estimate export time.",
+                        )
+                        .on_disabled_hover_text(
+                            "Encode a short sample to check FFmpeg and estimate export time.",
+                        )
+                        .clicked();
+                    check = ui
+                        .add_enabled(ready && s.count() >= 4, Icon::Refresh.action("Check loop"))
+                        .on_hover_text("Check the motion at the end and beginning of the loop.")
+                        .on_disabled_hover_text(
+                            "Check the motion at the end and beginning of the loop.",
+                        )
+                        .clicked();
+                    ends = ui
+                        .add_enabled(ready, Icon::Expand.action("Compare ends"))
+                        .on_hover_text(
+                            "Render the beginning and end of the loop for visual comparison.",
+                        )
+                        .on_disabled_hover_text(
+                            "Render the beginning and end of the loop for visual comparison.",
+                        )
+                        .clicked();
+                    sample = ui
+                        .add_enabled(ready, Icon::Play.action("Render up to 2 s"))
+                        .on_hover_text("Render a short sample using the current output settings.")
+                        .on_disabled_hover_text(
+                            "Render a short sample using the current output settings.",
+                        )
+                        .clicked();
+                });
+                ui.label(export::estimate(s));
+                ui.small("Estimates exclude encoder and driver memory.");
+            },
+        )
+        .header_response
+        .on_hover_text("Test encoding, inspect the loop and estimate memory use.");
         for (i, result) in self.checks.iter().enumerate() {
             if let Some((old, msg)) = result {
                 let stale = old != s || self.rate_error.is_some();

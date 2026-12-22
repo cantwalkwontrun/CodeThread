@@ -17,6 +17,10 @@ pub(super) struct Preferences {
     pub recent: Vec<PathBuf>,
     pub keys: super::keys::Keys,
     pub sidebar_width: f32,
+    pub combined_width: Option<f32>,
+    pub design_width: f32,
+    pub single_inspector: bool,
+    pub hidden: workspace::Hidden,
     pub contrast: bool,
     pub reduced: bool,
     large: bool,
@@ -40,6 +44,10 @@ impl Default for Preferences {
             recent: Vec::new(),
             keys: Default::default(),
             sidebar_width: 0.,
+            combined_width: None,
+            design_width: 0.,
+            single_inspector: false,
+            hidden: Default::default(),
             contrast: false,
             reduced: false,
             large: false,
@@ -345,7 +353,7 @@ impl Studio {
         self.start(ctx, "Reading source", 0, f);
     }
     pub(super) fn preferences(&mut self, ui: &mut Ui) {
-        ui.menu_button("Options",|ui|{
+        ui.menu_button((Icon::Settings.atom(),"Preferences"),|ui|{
             ui.set_width(300.);
             ScrollArea::vertical().max_height((ui.ctx().content_rect().height()-96.).max(100.)).show(ui,|ui|{
             ui.spacing_mut().item_spacing.y=10.;
@@ -362,8 +370,8 @@ impl Studio {
  if ui.checkbox(&mut self.prefs.reduced,"Reduced motion").on_hover_text("Reduce motion in the editor interface.").changed(){change=true;if self.prefs.reduced{self.playing=false;}}
  let mut daily=self.prefs.daily_updates;
  if ui.checkbox(&mut daily,"Check for updates daily").on_hover_text("While CodeThread is running, check GitHub at most once every 24 hours. Downloads stay manual.").changed(){self.set_daily(daily,ui.ctx());}
- if ui.button("Check for updates").on_hover_text("Check GitHub for a newer version or a replacement build.").clicked(){self.updates.start(ui.ctx());ui.close();}
- if ui.button("Keyboard shortcuts…").on_hover_text("Review, change or clear keyboard shortcuts.").clicked(){self.page=Page::Shortcuts;ui.close();}
+ if ui.add(Icon::Refresh.action("Check for updates")).on_hover_text("Check GitHub for a newer version or a replacement build.").clicked(){self.updates.start(ui.ctx());ui.close();}
+ if ui.add(Icon::Keyboard.action("Keyboard shortcuts…")).on_hover_text("Review, change or clear keyboard shortcuts.").clicked(){self.navigate(Page::Shortcuts);ui.close();}
             ui.small("Reopening stores the scene path on this PC. Scenes may contain project data and images.");
             change|=ui.checkbox(&mut self.prefs.lock_seconds,"Keep elapsed time when retiming").on_hover_text("Preserve elapsed time when changing timeline timing.").changed();
             if change{
@@ -466,24 +474,39 @@ impl Studio {
     fn save_choice(&mut self, ctx: &Context, action: Option<Action>, preview: bool) {
         if self.rate_error.is_some() {
             self.confirm = action;
-            self.page = Page::Output;
+            self.navigate(Page::Output);
             return;
         }
-        if let Some(path) = save_dialog("json", "Weave.json") {
-            if preview {
-                self.edit_import();
-            }
-            self.resume = action;
-            self.confirm = None;
-            let scene = self.scene.clone();
-            self.start(ctx, "Saving scene", 0, move |_, _| {
-                export::save(&path, &scene)?;
-                Ok(ResultKind::SceneSaved(path, Box::new(scene)))
-            });
-            self.job.as_mut().unwrap().cancellable = false;
+        let title = if Self::saved_names(&self.scene)
+            + Self::saved_names(&self.scene)
+            + self.scene.finish.labels.retained()
+            > 0
+        {
+            "Save scene · Includes source labels and custom names. Review before sharing."
+        } else {
+            "Save editable scene"
+        };
+        if let Some(path) = save_named("json", "Weave.json", title) {
+            self.save_to(ctx, action, preview, path);
         } else {
             self.confirm = action;
         }
+    }
+    fn save_to(&mut self, ctx: &Context, action: Option<Action>, preview: bool, path: PathBuf) {
+        // Keep both choices intact until the worker confirms the write.
+        let apply_preview = preview && self.preview_import().is_some();
+        self.resume = action;
+        self.confirm = None;
+        let scene = if apply_preview {
+            self.render_scene()
+        } else {
+            self.scene.clone()
+        };
+        self.start(ctx, "Saving scene", 0, move |_, _| {
+            export::save(&path, &scene)?;
+            Ok(ResultKind::SceneSaved(path, Box::new(scene), apply_preview))
+        });
+        self.job.as_mut().unwrap().cancellable = false;
     }
     pub(super) fn dirty(&self) -> bool {
         self.recovered
@@ -527,126 +550,156 @@ impl Studio {
     }
     pub(super) fn dialogs(&mut self, ctx: &Context) {
         if self.confirm.is_some() {
-            let m = dialogue(ctx, Id::unique("unsaved"), 510., |ui| {
-                ui.heading("Unsaved changes");
-                let installing = matches!(self.confirm, Some(Action::Install(_)));
-                let pending = self.pending.is_some();
-                if let Some(w) = &self.pending {
-                    ui.label(format!("Preview · {}", w.title()));
-                    ui.label(format!("Current · {}", self.scene.workflow.title()));
-                    ui.small("Save one scene and continue. Cancel to return and keep both.");
-                    if self.stale_import() {
+            let m = dialogue(
+                ctx,
+                Id::unique("unsaved"),
+                if self.pending.is_some() { 540. } else { 410. },
+                |ui| {
+                    let name = self
+                        .current_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Untitled");
+                    let installing = matches!(self.confirm, Some(Action::Install(_)));
+                    let pending = self.pending.is_some();
+                    let title = if pending {
+                        "Which scene do you want to save?".to_owned()
+                    } else {
+                        format!("Save changes to “{name}”?")
+                    };
+                    ui.add(Label::new(RichText::new(title).heading().strong()).wrap());
+                    if !pending {
+                        ui.label(match &self.confirm {
+                        Some(Action::Open(_)) => "Opening another scene without saving will discard your edits.",
+                        Some(Action::Install(_)) => "Save a file or keep a temporary copy to resume editing after the update.",
+                        _ => "Closing CodeThread without saving will discard your edits.",
+                    });
+                    }
+                    if self.scene.finish.labels.retained() > 0 {
+                        ui.small("Saved scenes include label text. Review names before sharing.");
+                    }
+                    if let Some(w) = &self.pending {
+                        ui.label(format!("Preview · {}", w.title()));
+                        ui.label(format!("Current · {}", self.scene.workflow.title()));
+                        ui.small("Save one scene and continue. Cancel to return and keep both.");
+                        if self.stale_import() {
+                            ui.colored_label(
+                                AMBER,
+                                "Source changed. Cancel to reload or discard the preview.",
+                            );
+                        }
+                    }
+                    if self.desk.has_draft() {
                         ui.colored_label(
                             AMBER,
-                            "Source changed. Cancel to reload or discard the preview.",
+                            "An unset key is excluded from saves. Cancel to apply it.",
                         );
                     }
-                }
-                if self.desk.has_draft() {
-                    ui.colored_label(
-                        AMBER,
-                        "An unset key is excluded from saves. Cancel to apply it.",
-                    );
-                }
-                if self.take.is_some() {
-                    ui.label("Cancel to finish or discard your camera take before saving.");
-                } else if self.rate_error.is_some() {
-                    ui.colored_label(
-                        AMBER,
-                        "Cancel and correct the frame rate in Output before saving.",
-                    );
-                } else if !pending {
-                    if installing {
-                        ui.label("Save your scene to a file, or keep a temporary copy so you can continue editing after the update.");
-                    } else {
-                        ui.label("Save your scene before continuing?");
+                    if self.take.is_some() {
+                        ui.label("Cancel to finish or discard your camera take before saving.");
+                    } else if self.rate_error.is_some() {
+                        ui.colored_label(
+                            AMBER,
+                            "Cancel and correct the frame rate in Output before saving.",
+                        );
                     }
-                }
-                ui.add_space(5.);
-                ui.horizontal_wrapped(|ui| {
-                    if pending
-                        && self.take.is_none()
-                        && ui
-                            .add_enabled(self.rate_error.is_none(), Button::new("Save current…"))
-                            .on_hover_text("Save the current scene before continuing.")
-                            .on_disabled_hover_text("Save the current scene before continuing.")
+                    dialog_footer(ui, |ui| {
+                        if self.take.is_none() {
+                            let save = if pending {
+                                "Save preview…"
+                            } else {
+                                "Save as…"
+                            };
+                            if ui
+                                .add_enabled(
+                                    self.rate_error.is_none() && !self.stale_import(),
+                                    dialog_primary(save),
+                                )
+                                .on_hover_text("Save to a scene file before continuing.")
+                                .clicked()
+                            {
+                                let a = self.confirm.take();
+                                self.save_scene(ctx, a);
+                            }
+                            if pending
+                                && ui
+                                    .add_enabled(
+                                        self.rate_error.is_none(),
+                                        dialog_secondary("Save current…"),
+                                    )
+                                    .on_hover_text(
+                                        "Save the current scene without the import preview.",
+                                    )
+                                    .clicked()
+                            {
+                                let a = self.confirm.take();
+                                self.save_choice(ctx, a, false);
+                            }
+                        }
+                        if ui
+                            .add(dialog_secondary("Cancel"))
+                            .on_hover_text("Return to editing without discarding your work.")
                             .clicked()
-                    {
-                        let a = self.confirm.take();
-                        self.save_choice(ctx, a, false);
-                    }
-                    if self.take.is_none()
-                        && ui
-                            .add_enabled(
-                                self.rate_error.is_none() && !self.stale_import(),
-                                Button::new(if pending {
-                                    "Save preview…"
-                                } else {
-                                    "Save as…"
-                                }),
+                        {
+                            self.confirm = None;
+                        }
+                        let (button, hint) = if installing {
+                            (
+                                dialog_secondary("Keep for restart"),
+                                "Restore these unsaved edits without overwriting your original file.",
                             )
-                            .on_hover_text("Save the current preview or scene to a chosen file.")
-                            .on_disabled_hover_text(
-                                "Save the current preview or scene to a chosen file.",
+                        } else {
+                            (
+                                Button::new(
+                                    RichText::new("Discard changes")
+                                        .color(Color32::from_rgb(245, 176, 167)),
+                                )
+                                .corner_radius(6),
+                                "Continue without saving the edits in this window.",
                             )
-                            .clicked()
-                    {
-                        let a = self.confirm.take();
-                        self.save_scene(ctx, a);
-                    }
-                    if ui
-                        .button(if installing {
-                            "Keep for restart"
-                        } else {
-                            "Discard changes"
-                        })
-                        .on_hover_text(if installing {
-                            "Restore these unsaved edits without overwriting your original file."
-                        } else {
-                            "Continue without saving the edits in this window."
-                        })
-                        .clicked()
-                        && let Some(a) = self.confirm.take()
-                    {
-                        self.proceed(ctx, a);
-                    }
-                    if ui
-                        .button("Cancel")
-                        .on_hover_text("Return to editing without discarding your work.")
-                        .clicked()
-                    {
-                        self.confirm = None;
-                    }
-                });
-            });
+                        };
+                        if ui.add(button).on_hover_text(hint).clicked()
+                            && let Some(a) = self.confirm.take()
+                        {
+                            self.proceed(ctx, a);
+                        }
+                    });
+                },
+            );
             if m.should_close() {
                 self.confirm = None;
             }
             self.last = None;
         }
-        if let Some(path) = self.trace_offer.clone() {
+        if self.confirm.is_none()
+            && let Some(path) = self.trace_offer.clone()
+        {
             let m = dialogue(ctx, Id::unique("trace-offer"), 420., |ui| {
-                ui.heading("Execution trace detected");
-                ui.label("Review this trace in Activity? Your scene will stay open.");
-                if ui
-                    .button("Import trace")
-                    .on_hover_text("Read the suggested execution trace into the scene.")
-                    .clicked()
-                {
-                    self.trace_offer = None;
-                    self.page = Page::Activity;
-                    self.source_tab = 3;
-                    self.import(ctx, move |_, c| {
-                        project::trace(&path, || c.load(Ordering::Relaxed)).map(ResultKind::Preview)
-                    });
-                }
-                if ui
-                    .button("Cancel")
-                    .on_hover_text("Dismiss the trace suggestion.")
-                    .clicked()
-                {
-                    self.trace_offer = None;
-                }
+                ui.heading("Import this execution trace?");
+                ui.label("Review the trace in Activity without closing your scene.");
+                dialog_footer(ui, |ui| {
+                    if ui
+                        .add(dialog_primary("Import trace"))
+                        .on_hover_text("Read the suggested execution trace into the scene.")
+                        .clicked()
+                    {
+                        self.trace_offer = None;
+                        self.navigate(Page::Activity);
+                        self.source_tab = 3;
+                        self.import(ctx, move |_, c| {
+                            project::trace(&path, || c.load(Ordering::Relaxed))
+                                .map(ResultKind::Preview)
+                        });
+                    }
+                    if ui
+                        .add(dialog_secondary("Cancel"))
+                        .on_hover_text("Dismiss the trace suggestion.")
+                        .clicked()
+                    {
+                        self.trace_offer = None;
+                    }
+                });
             });
             if m.should_close() {
                 self.trace_offer = None;
@@ -654,8 +707,9 @@ impl Studio {
         }
         if self.details_open && !self.cinema {
             let issues = self.status_issues();
+            let mut close = false;
             Window::new("Status details")
-                .frame(Frame::window(&ctx.global_style()).inner_margin(18))
+                .frame(dialog_frame(ctx))
                 .open(&mut self.details_open)
                 .default_width(420.)
                 .vscroll(true)
@@ -671,9 +725,25 @@ impl Studio {
                     ui.label(&self.note);
                     if let Some(p) = &self.saved {
                         ui.strong("Last saved location");
-                        ui.label(p.display().to_string());
+                        let path = p.display().to_string();
+                        ui.add(Label::new(&path).wrap().selectable(true));
                     }
+                    dialog_footer(ui, |ui| {
+                        close = ui
+                            .add(dialog_secondary("Close"))
+                            .on_hover_text("Return to the editor.")
+                            .clicked();
+                        if let Some(p) = &self.saved
+                            && ui
+                                .add(dialog_secondary("Copy path"))
+                                .on_hover_text("Copy the full saved location to the clipboard.")
+                                .clicked()
+                        {
+                            ctx.copy_text(p.display().to_string());
+                        }
+                    });
                 });
+            self.details_open &= !close;
         }
     }
     pub(super) fn reset_panel(&mut self, ui: &mut Ui) {
@@ -686,26 +756,30 @@ impl Studio {
             Page::Output => "Reset output size, frame rate, timing and compression",
             Page::Motion if self.motion_tab == 1 => "Reset camera settings and recorded path",
             Page::Motion => "Reset movement and automation, keeping the camera",
-            _ => "Select Shape, Motion, Light, Activity or Output to reset a section",
+            _ => {
+                "Choose Shape, Motion, Light, Effects, Labels, Activity or Output to reset a section"
+            }
         };
-        if !ui
+        let reset = ui
             .add_enabled(
-                matches!(
-                    self.page,
-                    Page::Shape
-                        | Page::Light
-                        | Page::Activity
-                        | Page::Output
-                        | Page::Motion
-                        | Page::Effects
-                        | Page::Labels
-                ),
-                Button::new("Reset"),
+                !self.prefs.hidden.inspector(self.page.left())
+                    && matches!(
+                        self.page,
+                        Page::Shape
+                            | Page::Light
+                            | Page::Activity
+                            | Page::Output
+                            | Page::Motion
+                            | Page::Effects
+                            | Page::Labels
+                    ),
+                Icon::Reset.compact("Reset"),
             )
             .on_hover_text(tip)
-            .on_disabled_hover_text(tip)
-            .clicked()
-        {
+            .on_disabled_hover_text(tip);
+        ui.ctx()
+            .accesskit_node_builder(reset.id, |node| node.set_description(tip));
+        if !reset.clicked() {
             return;
         }
         let src = Scene::default();
@@ -917,16 +991,24 @@ fn accessible_layout_matrix() {
             h.set_size(vec2(width, height));
             h.run();
             let rect = |name: &str| h.get_by_label(name).rect();
-            let cinema = if width == 920. {
+            // Long custom chords stay in View and the tooltip on narrower windows.
+            let cinema = if width < 1400. {
                 "Cinema"
             } else {
                 "Cinema   Ctrl+Alt+Shift+PrintScreen"
             };
             let buttons = [
-                "Open scene",
-                "Import",
-                "Save as",
-                "Options",
+                "Reset",
+                "File",
+                "Edit",
+                "View",
+                "Window",
+                "Design",
+                "Animation",
+                "Playback",
+                "Library",
+                "Find",
+                "Queue",
                 cinema,
                 "Save PNG",
                 "Export MP4",
@@ -937,6 +1019,35 @@ fn accessible_layout_matrix() {
                     !a.intersects(b) && b.right() <= width,
                     "{width} {scale} {pair:?} {a:?} {b:?}"
                 );
+            }
+            let centre = |name: &str| (rect(name).left() + rect(name).right()) * 0.5;
+            for (design, movement) in [
+                ("Shape", "Motion"),
+                ("Light", "Animate"),
+                ("Effects", "Activity"),
+                ("Labels", "Output"),
+            ] {
+                if width < 1280. {
+                    assert!((centre(design) - centre(movement)).abs() < 1.);
+                } else {
+                    assert!(rect(design).right() <= rect("Time").left());
+                    assert!(rect(movement).left() >= rect("Loop").right());
+                    assert!((rect(design).top() - rect(movement).top()).abs() < 1.);
+                }
+            }
+            let axis = (rect("Reset").top() + rect("Reset").bottom()) * 0.5;
+            for name in ["Undo", "Redo", "Reset"] {
+                let r = rect(name);
+                assert!(
+                    r.right() - r.left() >= 24. && ((r.top() + r.bottom()) * 0.5 - axis).abs() < 1.
+                );
+            }
+            assert!(
+                (centre("Play") - (rect("Time").left() + rect("Loop").right()) * 0.5).abs() < 2.
+            );
+            for pair in ["Undo", "Redo", "Reset"].windows(2) {
+                let (left, right) = (rect(pair[0]), rect(pair[1]));
+                assert!(left.right() <= right.left() && right.right() <= width);
             }
             let controls = [
                 "Restart",
@@ -950,12 +1061,19 @@ fn accessible_layout_matrix() {
             for pair in controls.windows(2) {
                 let (a, b) = (rect(pair[0]), rect(pair[1]));
                 assert!(
-                    !a.intersects(b) && b.right() <= rect("Shape").left() && b.bottom() <= height,
+                    !a.intersects(b)
+                        && b.right()
+                            <= if width < 1280. {
+                                width
+                            } else {
+                                rect("Motion").left()
+                            }
+                        && b.bottom() <= height,
                     "{width} {scale} {pair:?} {a:?} {b:?}"
                 );
             }
             if scale == 1. && width == 920. {
-                for order in [&buttons, &controls] {
+                for order in [&buttons[..], &controls[..]] {
                     h.get_by_label(order[0]).focus();
                     h.run();
                     for name in &order[1..] {
@@ -1052,6 +1170,7 @@ fn close_dialogue_spacing_and_status() {
         .build_ui_state(
             |ui, a: &mut Studio| {
                 a.transport(ui);
+                a.status_bar(ui);
                 a.dialogs(ui.ctx());
             },
             studio,
@@ -1060,7 +1179,10 @@ fn close_dialogue_spacing_and_status() {
     let discard = h.get_by_label("Discard changes").rect();
     let cancel = h.get_by_label("Cancel").rect();
     assert!(cancel.right() <= 640. && cancel.bottom() <= 360.);
-    assert!(cancel.left() - discard.right() >= 10. || cancel.top() - discard.bottom() >= 10.);
+    let save = h.get_by_label("Save as…").rect();
+    assert!(cancel.left() - discard.right() >= 9.);
+    assert!(save.left() - cancel.right() >= 9.);
+    assert!((save.center().y - discard.center().y).abs() <= 1.);
     if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
         let mut png = png::Encoder::new(
             std::fs::File::create(PathBuf::from(dir).join("close-dialogue.png")).unwrap(),
@@ -1097,4 +1219,48 @@ fn close_dialogue_spacing_and_status() {
     assert!(h.state().details_open);
     assert!(h.query_all_by_label("Frame rate").next().is_some());
     assert!(h.query_all_by_label("Preview unavailable").next().is_some());
+}
+
+#[test]
+fn failed_preview_save_preserves_both_scenes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = Studio::new().unwrap();
+    app.scene.seed = 345;
+    app.pending = Some(activity::from_text("fn preview(){}").unwrap());
+    app.stamp = Some(app.stamp());
+    let original = app.scene.clone();
+    let preview = app.render_scene();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "not a directory").unwrap();
+    app.save_to(&ctx, Some(Action::Exit), true, file.join("save.json"));
+    for _ in 0..200 {
+        app.poll(&ctx);
+        if app.job.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.job.is_none() && app.error && !app.committed_exit);
+    assert!(app.pending.is_some());
+    assert_eq!(app.scene, original);
+    assert_eq!(app.render_scene(), preview);
+    app.prefs.history = false;
+    app.prefs.restore = false;
+    let dest = dir.path().join("preview.json");
+    app.save_to(&ctx, None, true, dest.clone());
+    for _ in 0..200 {
+        app.poll(&ctx);
+        if app.job.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.job.is_none() && app.pending.is_none() && !app.dirty());
+    assert_eq!(app.scene, preview);
+    assert_eq!(app.baseline, preview);
+    assert_eq!(
+        export::load(&dest).unwrap().workflow.profile,
+        preview.workflow.profile
+    );
 }

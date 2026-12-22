@@ -33,35 +33,33 @@ impl Take {
 fn stationary(keys: &[CameraKey]) -> bool {
     keys.windows(2).all(|pair| pair[0].view == pair[1].view)
 }
-fn view_sliders(ui: &mut Ui, view: &mut [f32; 3]) {
-    value_reset(
-        ui,
-        "View angle °",
-        &mut view[0],
-        -360.0..=360.,
-        ORIGINAL.camera.view[0],
-    );
-    value_reset(
-        ui,
-        "Tilt °",
-        &mut view[1],
-        -180.0..=180.,
-        ORIGINAL.camera.view[1],
-    );
-    value_reset(
-        ui,
-        "Zoom ×",
-        &mut view[2],
-        0.1..=5.,
-        ORIGINAL.camera.view[2],
-    );
+fn view_sliders(ui: &mut Ui, view: &mut [f32; 3], manual: bool) {
+    for (i, (label, range)) in [
+        ("View angle °", -360.0..=360.),
+        ("Tilt °", -180.0..=180.),
+        ("Zoom ×", 0.1..=5.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        Locks::property_cells(ui, |ui| {
+            slider_value(
+                ui,
+                label,
+                &mut view[i],
+                range,
+                ORIGINAL.camera.view[i],
+                manual.then_some(20 + i),
+            );
+        });
+    }
 }
 pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
-    ui.horizontal(|ui| {
-        let label = ui.label(crate::studio::controls_index::SPEED);
-        ui.spacing_mut().slider_width = (ui.available_width() - 155.).clamp(85., 230.);
+    let mut actions = Locks::property_cells(ui, |ui| {
+        let label = property_label(ui, controls_index::SPEED);
+        slider_columns(ui);
         let speed = ui
-            .add(
+            .number(
                 Slider::new(&mut s.speed, 0.125..=32.)
                     .logarithmic(true)
                     .suffix("×")
@@ -70,14 +68,14 @@ pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
             .on_hover_text("Change animation speed in the rendered scene, including exports.")
             .labelled_by(label.id);
         reveal(&speed, crate::studio::controls_index::SPEED);
-        if ui
-            .button("1×")
-            .on_hover_text("Restore normal speed")
-            .clicked()
-        {
-            s.speed = 1.;
-        }
     });
+    if actions
+        .button("1×")
+        .on_hover_text("Restore normal speed")
+        .clicked()
+    {
+        s.speed = 1.;
+    }
     ui.horizontal(|ui| {
         reveal(
             &ui.checkbox(&mut s.reverse, crate::studio::controls_index::REVERSE)
@@ -107,6 +105,178 @@ pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
 }
 
 impl Studio {
+    fn keyed_camera(&self) -> bool {
+        self.scene
+            .animation
+            .tracks
+            .iter()
+            .any(|t| (20..=22).contains(&t.channel))
+    }
+
+    pub(super) fn camera_ready(&self) -> bool {
+        !self.keyed_camera()
+            && self.export_ready()
+            && self.scene.validate().is_ok()
+            && self.scene.count() >= 4
+            && self
+                .displayed_frame(&self.render_scene())
+                .is_some_and(|frame| self.playing || frame == self.frame())
+    }
+
+    pub(super) fn camera_record_button(&mut self, ui: &mut Ui) {
+        let ready = self.camera_ready();
+        let button = if ui.available_width() > 340. {
+            ui.add_enabled(ready, Icon::Record.action("Record"))
+        } else {
+            ui.add_enabled(ready, Icon::Record.compact("Record"))
+        };
+        if button.on_hover_text("Record camera movement · drag to orbit, right-drag or scroll to zoom. Review before keeping.")
+            .on_disabled_hover_text(if self.keyed_camera(){"Clear camera tracks in Animate before recording."}else{"Wait for a valid preview with at least four frames and finish any pending edits."}).clicked(){
+            self.edit_import();
+            self.begin_take(false);
+        }
+    }
+
+    fn preview_menu(&mut self, ui: &mut Ui) {
+        ui.set_min_width(218.);
+        self.history_actions(ui, true);
+        ui.separator();
+        let action = |ui: &mut Ui, icon: Icon, label: &str, enabled: bool| {
+            let button = Button::new((icon.atom(), label, Atom::grow())).gap(6.);
+            if ui.add_enabled(enabled, button).clicked() {
+                ui.close();
+                true
+            } else {
+                false
+            }
+        };
+        if action(
+            ui,
+            Icon::Reset,
+            "Reset camera to default",
+            self.export_ready() && !self.keyed_camera(),
+        ) {
+            self.edit_import();
+            self.camera_undo = Some(self.scene.camera.clone());
+            let path = self.scene.camera.path.clone();
+            self.scene.camera = Camera {
+                path,
+                ..Default::default()
+            };
+        }
+        if action(ui, Icon::Expand, "Fit preview", true) {
+            ui.data_mut(|d| d.insert_temp(Id::unique("preview-zoom"), 100_u32));
+        }
+        if action(ui, Icon::Camera, "Camera controls", self.job.is_none()) {
+            self.motion_tab = 1;
+            self.navigate(Page::Motion);
+        }
+        if action(
+            ui,
+            Icon::Record,
+            "Record camera movement",
+            self.camera_ready(),
+        ) {
+            self.edit_import();
+            self.begin_take(false);
+        }
+        ui.separator();
+        if action(
+            ui,
+            Icon::Play,
+            if self.playing {
+                "Pause preview"
+            } else {
+                "Play preview"
+            },
+            self.job.is_none(),
+        ) {
+            self.toggle_playback();
+        }
+        if action(ui, Icon::Back, "Return to start", self.job.is_none()) {
+            self.seek_frame(0);
+        }
+        if action(ui, Icon::Expand, "Cinema view", true) {
+            self.toggle(ui.ctx());
+        }
+        ui.separator();
+        self.panel_menu(ui);
+    }
+
+    pub(super) fn preview_gestures(&mut self, ui: &mut Ui, rect: Rect) {
+        let stage = self.take.as_ref().map(|t| t.stage);
+        let can_move = !self.cinema
+            && self.job.is_none()
+            && self.confirm.is_none()
+            && !self.desk.has_draft()
+            && !self.stale_import()
+            && !self.scene.camera.replay
+            && !self.keyed_camera()
+            && matches!(stage, None | Some(Stage::Rehearse | Stage::Capture));
+        // Leave the resize hit zones on both sides to the dock handles.
+        let inset = ui.style().interaction.resize_grab_radius_side + 2.;
+        let response = ui.interact(
+            rect.intersect(ui.max_rect().shrink2(vec2(inset, 0.))),
+            ui.scope_id().with("cinema"),
+            if can_move {
+                Sense::click_and_drag()
+            } else {
+                Sense::click()
+            },
+        );
+        if stage.is_none()
+            && !self.cinema
+            && response.context_menu(|ui| self.preview_menu(ui)).is_some()
+        {
+            return;
+        }
+        if response.double_clicked() && stage.is_none() {
+            self.toggle(ui.ctx());
+            return;
+        }
+        if !can_move {
+            return;
+        }
+        let primary = response.dragged_by(PointerButton::Primary);
+        let secondary = response.dragged_by(PointerButton::Secondary);
+        let delta = response.drag_delta();
+        let wheel = if response.hovered() {
+            ui.input(|i| i.smooth_scroll_delta.y)
+        } else {
+            0.
+        };
+        let zoom_drag = secondary || (primary && ui.input(|i| i.modifiers.shift));
+        let cursor = if zoom_drag {
+            CursorIcon::ResizeVertical
+        } else if primary {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::Grab
+        };
+        response.on_hover_cursor(cursor).on_hover_text(
+            "Drag to orbit · Right-drag, Shift-drag or scroll to zoom · Double-click for Cinema",
+        );
+        if (primary || secondary) && delta != Vec2::ZERO || wheel != 0. {
+            if stage.is_none() {
+                self.edit_import();
+            }
+            let view = &mut self.scene.camera.view;
+            let height = rect.height().max(1.);
+            if primary && !zoom_drag {
+                view[0] = (view[0] + delta.x * 360. / rect.width().max(1.)).clamp(-360., 360.);
+                view[1] = (view[1] - delta.y * 180. / height).clamp(-180., 180.);
+            }
+            let z = wheel * 0.0025
+                - if zoom_drag {
+                    delta.y * 2.5 / height
+                } else {
+                    0.
+                };
+            view[2] = (view[2] * z.exp()).clamp(0.1, 5.);
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub(super) fn begin_take(&mut self, rehearse: bool) {
         if self.rate_error.is_some()
             || self.scene.validate().is_err()
@@ -117,6 +287,7 @@ impl Studio {
         {
             return;
         }
+        self.desk.focus = false;
         let camera = &mut self.scene.camera;
         let original = camera.clone();
         let initial = original.recorded(0.);
@@ -272,7 +443,7 @@ impl Studio {
             if ui
                 .add_enabled(
                     self.preview_error.is_none(),
-                    Button::new(RichText::new("Keep take").color(INK)).fill(MINT),
+                    Button::new(RichText::new("Keep take").color(MINT)),
                 )
                 .on_hover_text("Apply the recorded camera path to the scene as one edit.")
                 .on_disabled_hover_text("Apply the recorded camera path to the scene as one edit.")
@@ -288,10 +459,10 @@ impl Studio {
             if stage == Stage::Rehearse {
                 ui.label("Try a move without recording. Your previous take is safe.");
             } else {
-                ui.label("Move the sliders. The last 8% returns to your first view.");
+                ui.label("Drag the preview to orbit. Right-drag or scroll to zoom. The last 8% returns to your first view.");
             }
             ui.add_enabled_ui(stage != Stage::Counting, |ui| {
-                view_sliders(ui, &mut self.scene.camera.view)
+                view_sliders(ui, &mut self.scene.camera.view, false)
             });
             if stage == Stage::Capture
                 && ui
@@ -332,8 +503,7 @@ impl Studio {
             self.scene.period()
         ));
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.), Sense::hover());
-        ui.painter()
-            .rect_filled(bar, 3., Color32::from_rgb(35, 52, 68));
+        ui.painter().rect_filled(bar, 3., Color32::from_gray(59));
         let at = |x: f64| bar.left() + bar.width() * x as f32;
         ui.painter().rect_filled(
             Rect::from_min_max(pos2(at(RETURN), bar.top()), bar.max),
@@ -358,7 +528,7 @@ impl Studio {
         let c = &mut s.camera;
         ui.small("Set a view at the playhead. Select a key to edit its time and framing.");
         if ui
-            .button("Add key at playhead")
+            .add(Icon::Keyframe.action("Add key at playhead"))
             .on_hover_text("Insert a camera position at the current frame.")
             .clicked()
         {
@@ -387,7 +557,7 @@ impl Studio {
         ui.horizontal(|ui| {
             let label = ui.label("Key");
             if ui
-                .add(DragValue::new(&mut number).range(1..=len))
+                .number(DragValue::new(&mut number).range(1..=len))
                 .on_hover_text("Choose a camera key by its position on the path.")
                 .labelled_by(label.id)
                 .changed()
@@ -408,7 +578,7 @@ impl Studio {
         ui.horizontal(|ui| {
             let l = ui.label("Source frame");
             if ui
-                .add(DragValue::new(&mut at).range(0..=n - 1))
+                .number(DragValue::new(&mut at).range(0..=n - 1))
                 .on_hover_text("Move the selected camera position to a different frame.")
                 .labelled_by(l.id)
                 .changed()
@@ -426,7 +596,7 @@ impl Studio {
                 }
             }
         });
-        view_sliders(ui, &mut k.view);
+        view_sliders(ui, &mut k.view, false);
         if k != c.path[i] {
             self.camera_undo = Some(c.clone());
             let keys = Arc::make_mut(&mut c.path);
@@ -455,37 +625,45 @@ impl Studio {
         }
     }
     fn camera_panel(&mut self, ui: &mut Ui) {
-        ui.collapsing("Keyframes and easing", |ui| {
-            ui.horizontal(|ui| {
-                use crate::camera::Ease;
-                ui.label("Easing");
-                for (v, name) in [
-                    (Ease::Smooth, "Smooth"),
-                    (Ease::Linear, "Linear"),
-                    (Ease::InOut, "Ease in/out"),
-                ] {
-                    ui.selectable_value(&mut self.scene.camera.ease, v, name)
-                        .on_hover_text("Choose how camera motion accelerates between positions.");
-                }
-            });
-            self.key_editor(ui);
-        })
+        ui.collapsing(
+            (
+                crate::studio::icons::Icon::Keyframe.atom(),
+                "Keyframes and easing",
+            ),
+            |ui| {
+                ui.horizontal(|ui| {
+                    use crate::camera::Ease;
+                    ui.label("Easing");
+                    for (v, name) in [
+                        (Ease::Smooth, "Smooth"),
+                        (Ease::Linear, "Linear"),
+                        (Ease::InOut, "Ease in/out"),
+                    ] {
+                        ui.choice(&mut self.scene.camera.ease, v, name)
+                            .on_hover_text(
+                                "Choose how camera motion accelerates between positions.",
+                            );
+                    }
+                });
+                self.key_editor(ui);
+            },
+        )
         .header_response
         .on_hover_text("Edit camera positions and how the path moves between them.");
         let phase = self.scene.phase(self.frame());
         let c = &mut self.scene.camera;
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut c.replay, false, "Manual view")
+            ui.choice(&mut c.replay, false, "Manual view")
                 .on_hover_text("Control the view directly with the camera sliders.");
             ui.add_enabled_ui(!c.path.is_empty(), |ui| {
-                ui.selectable_value(&mut c.replay, true, "Recorded path")
+                ui.choice(&mut c.replay, true, "Recorded path")
                     .on_hover_text(
                         "Follow your saved camera positions during playback and export.",
                     );
             });
         });
         if !c.replay {
-            view_sliders(ui, &mut c.view);
+            view_sliders(ui, &mut c.view, true);
         }
         reveal(
             &ui.checkbox(&mut c.automate, crate::studio::controls_index::CAMERA_AUTO)
@@ -531,12 +709,7 @@ impl Studio {
             );
         }
         let has = !c.path.is_empty();
-        let direct = self
-            .scene
-            .animation
-            .tracks
-            .iter()
-            .any(|tr| (20..=22).contains(&tr.channel));
+        let direct = self.keyed_camera();
         let v = crate::animate::evaluate(&self.scene, phase)
             .camera
             .uniform(phase);
@@ -553,17 +726,7 @@ impl Studio {
             ))
             .color(MINT),
         );
-        let ready = !direct
-            && self.rate_error.is_none()
-            && self.scene.validate().is_ok()
-            && self.scene.count() >= 4
-            && self.preview_error.is_none()
-            && self.texture.is_some()
-            && self.presented.as_ref().is_some_and(|shown| {
-                let mut expected = self.preview_scene();
-                expected.preview_repository = shown.preview_repository;
-                shown == &expected
-            });
+        let ready = self.camera_ready();
         if self.rate_error.is_some() {
             ui.colored_label(AMBER, "Correct the frame rate in Output before recording.");
         } else if !ready
@@ -581,18 +744,18 @@ impl Studio {
         ui.add_enabled_ui(ready, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button("Rehearse")
+                    .add(Icon::Play.action("Rehearse"))
                     .on_hover_text("Practise moving the camera without committing a path.")
                     .clicked()
                 {
                     self.begin_take(true);
                 }
                 if ui
-                    .button(if has {
+                    .add(Icon::Record.action(if has {
                         "Record new take"
                     } else {
                         "Record camera"
-                    })
+                    }))
                     .on_hover_text("Capture camera changes over the loop for review.")
                     .clicked()
                 {
@@ -617,10 +780,10 @@ impl Studio {
     }
     pub(super) fn motion(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.motion_tab, 0, "Geometry")
+            ui.choice(&mut self.motion_tab, 0, "Geometry")
                 .on_hover_text("Adjust how the weave turns through four dimensions.");
             reveal(
-                &ui.selectable_value(
+                &ui.choice(
                     &mut self.motion_tab,
                     1,
                     crate::studio::controls_index::CAMERA,
@@ -633,134 +796,162 @@ impl Studio {
             self.camera_panel(ui);
             return;
         }
-        title(ui, "LOOP");
-        speed(ui, &mut self.scene);
-        ui.separator();
-        title(ui, "MOVEMENT PRESETS");
-        ui.small("Changes plane motion, drift, spin and automation. Camera, source and timing stay unchanged.");
+        if section(
+            ui,
+            "Playback settings",
+            true,
+            find_group(ui, "Motion").is_some(),
+        ) {
+            speed(ui, &mut self.scene);
+        }
         let s = &mut self.scene;
-        ui.horizontal_wrapped(|ui| {
-            for (name, angles, drift, spin, orbits, strength, cycles) in [
-                ("Original", [18., 15., 26.], 1., 1, [0; 3], 0., 1),
-                ("Gentle", [9., 6., 11.], 0.6, 1, [0; 3], 0.45, 1),
-                ("Orbit", [26., 14., 20.], 1.2, -2, [1, 0, 0], 0.7, 1),
-                ("Fold", [70., -42., 68.], 2., 3, [0, 0, -1], 1.25, 2),
-                ("Extreme", [145., 110., -165.], 4., -6, [1, -2, 1], 2.6, 3),
-            ] {
-                let active = s.rotation == angles
-                    && s.motion == drift
-                    && s.spin == spin
-                    && s.orbits == orbits
-                    && s.auto_motion == strength
-                    && s.auto_cycles == cycles
-                    && !s.mute_motion
-                    && s.swings == [1, 1, 2];
-                if ui
-                    .selectable_label(active, name)
-                    .on_hover_text("Apply this preset to the rotation and swing controls.")
-                    .clicked()
-                {
-                    s.rotation = angles;
-                    s.motion = drift;
-                    s.spin = spin;
-                    s.orbits = orbits;
-                    s.swings = [1, 1, 2];
-                    s.auto_motion = strength;
-                    s.mute_motion = false;
-                    s.auto_cycles = cycles;
+        if section(ui, "4D motion", true, find_group(ui, "Motion").is_some()) {
+            ui.small("Movement presets").on_hover_text("Changes plane motion, drift, spin and automation. Camera, source and timing stay unchanged.");
+            ui.horizontal_wrapped(|ui| {
+                for (name, angles, drift, spin, orbits, strength, cycles) in [
+                    ("Original", [18., 15., 26.], 1., 1, [0; 3], 0., 1),
+                    ("Gentle", [9., 6., 11.], 0.6, 1, [0; 3], 0.45, 1),
+                    ("Orbit", [26., 14., 20.], 1.2, -2, [1, 0, 0], 0.7, 1),
+                    ("Fold", [70., -42., 68.], 2., 3, [0, 0, -1], 1.25, 2),
+                    ("Extreme", [145., 110., -165.], 4., -6, [1, -2, 1], 2.6, 3),
+                ] {
+                    let active = s.rotation == angles
+                        && s.motion == drift
+                        && s.spin == spin
+                        && s.orbits == orbits
+                        && s.auto_motion == strength
+                        && s.auto_cycles == cycles
+                        && !s.mute_motion
+                        && s.swings == [1, 1, 2];
+                    let option = ui.selectable_label(active, name);
+                    if mark_selected(ui, option, active)
+                        .on_hover_text("Apply this preset to the rotation and swing controls.")
+                        .clicked()
+                    {
+                        s.rotation = angles;
+                        s.motion = drift;
+                        s.spin = spin;
+                        s.orbits = orbits;
+                        s.swings = [1, 1, 2];
+                        s.auto_motion = strength;
+                        s.mute_motion = false;
+                        s.auto_cycles = cycles;
+                    }
+                }
+            });
+            title(ui, "ROTATION");
+            for (i, name) in ["XW degrees", "YZ degrees", "ZW degrees"]
+                .iter()
+                .enumerate()
+            {
+                self.prefs.locks.slider(
+                    ui,
+                    Field::Rotation(i),
+                    name,
+                    &mut s.rotation[i],
+                    -720.0..=720.,
+                    ORIGINAL.rotation[i],
+                );
+            }
+            title(ui, "MOVEMENT");
+            self.prefs.locks.slider(
+                ui,
+                Field::Drift,
+                crate::studio::controls_index::DRIFT,
+                &mut s.motion,
+                0.0..=8.,
+                ORIGINAL.motion,
+            );
+            self.prefs.locks.slider(
+                ui,
+                Field::Spin,
+                crate::studio::controls_index::SPIN,
+                &mut s.spin,
+                -128..=128,
+                ORIGINAL.spin,
+            );
+        }
+        let camera_controls = |ui: &mut Ui, s: &mut Scene| {
+            if section(ui, "Camera", true, false) {
+                if s.camera.replay {
+                    ui.small("Recorded path active. Open Camera view to edit the recording.");
+                } else {
+                    view_sliders(ui, &mut s.camera.view, true);
                 }
             }
-        });
-        ui.separator();
-        let mut active = !s.mute_motion && s.auto_motion > 0.;
-        if ui
-            .horizontal(|ui| {
-                self.prefs
-                    .locks
-                    .icon(ui, Field::Automate, "Automate motion");
-                ui.checkbox(&mut active, "Automate motion")
-                    .on_hover_text("Vary the movement automatically as the loop plays.")
-                    .changed()
-            })
-            .inner
-        {
-            s.mute_motion = !active;
-            if active && s.auto_motion == 0. {
-                s.auto_motion = 1.;
+        };
+        // Keep automation next to motion on shorter displays.
+        let tall = ui.ctx().content_rect().height() >= 870.;
+        if tall {
+            camera_controls(ui, s);
+        }
+        if section(ui, "Automation", true, false) {
+            let mut active = !s.mute_motion && s.auto_motion > 0.;
+            let previous = active;
+            self.prefs
+                .locks
+                .property(ui, Field::Automate, "Automate motion", |ui| {
+                    ui.checkbox(&mut active, "Automate motion")
+                        .on_hover_text("Vary the movement automatically as the loop plays.");
+                });
+            if previous != active {
+                s.mute_motion = !active;
+                if active && s.auto_motion == 0. {
+                    s.auto_motion = 1.;
+                }
             }
-        }
-        if active {
-            self.prefs.locks.slider(
-                ui,
-                Field::Strength,
-                "Strength",
-                &mut s.auto_motion,
-                0.05..=4.,
-                1.,
-            );
-            self.prefs.locks.slider(
-                ui,
-                Field::Cycles,
-                "Geometry cycles",
-                &mut s.auto_cycles,
-                1..=16,
-                ORIGINAL.auto_cycles,
-            );
-            ui.small("The seed sets the rhythm of angles, drift and spin.");
-        }
-        title(ui, "4D MOTION");
-        for (i, name) in ["XW degrees", "YZ degrees", "ZW degrees"]
-            .iter()
-            .enumerate()
-        {
-            self.prefs.locks.slider(
-                ui,
-                Field::Rotation(i),
-                name,
-                &mut s.rotation[i],
-                -720.0..=720.,
-                ORIGINAL.rotation[i],
-            );
-        }
-        self.prefs.locks.slider(
-            ui,
-            Field::Drift,
-            crate::studio::controls_index::DRIFT,
-            &mut s.motion,
-            0.0..=8.,
-            ORIGINAL.motion,
-        );
-        self.prefs.locks.slider(
-            ui,
-            Field::Spin,
-            crate::studio::controls_index::SPIN,
-            &mut s.spin,
-            -128..=128,
-            ORIGINAL.spin,
-        );
-        ui.collapsing("Plane turns and swings", |ui| {
-            ui.small(
-                "Whole turns and oscillations per loop. Negative values reverse the direction.",
-            );
-            for (i, plane) in ["XW", "YZ", "ZW"].iter().enumerate() {
+            if active {
                 self.prefs.locks.slider(
                     ui,
-                    Field::Orbit(i),
-                    &format!("{plane} turns"),
-                    &mut s.orbits[i],
-                    -128..=128,
-                    ORIGINAL.orbits[i],
+                    Field::Strength,
+                    "Strength",
+                    &mut s.auto_motion,
+                    0.05..=4.,
+                    1.,
                 );
                 self.prefs.locks.slider(
                     ui,
-                    Field::Swing(i),
-                    &format!("{plane} swings"),
-                    &mut s.swings[i],
-                    -128..=128,
-                    ORIGINAL.swings[i],
+                    Field::Cycles,
+                    "Geometry cycles",
+                    &mut s.auto_cycles,
+                    1..=16,
+                    ORIGINAL.auto_cycles,
                 );
+                ui.small("The seed sets the rhythm of angles, drift and spin.");
             }
-        })
+        }
+        if !tall {
+            camera_controls(ui, s);
+        }
+        ui.collapsing(
+            (
+                crate::studio::icons::Icon::Motion.atom(),
+                "Plane turns and swings",
+            ),
+            |ui| {
+                ui.small(
+                    "Whole turns and oscillations per loop. Negative values reverse the direction.",
+                );
+                for (i, plane) in ["XW", "YZ", "ZW"].iter().enumerate() {
+                    self.prefs.locks.slider(
+                        ui,
+                        Field::Orbit(i),
+                        &format!("{plane} turns"),
+                        &mut s.orbits[i],
+                        -128..=128,
+                        ORIGINAL.orbits[i],
+                    );
+                    self.prefs.locks.slider(
+                        ui,
+                        Field::Swing(i),
+                        &format!("{plane} swings"),
+                        &mut s.swings[i],
+                        -128..=128,
+                        ORIGINAL.swings[i],
+                    );
+                }
+            },
+        )
         .header_response
         .on_hover_text("Set how far each plane rotates and how often it oscillates.");
     }
@@ -846,4 +1037,97 @@ fn duplicate_and_full_camera_path_preserve_undo() {
             assert!(h.state().error);
         }
     }
+}
+
+#[test]
+fn record_preview_drag_and_context_history() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let _adapter = crate::gpu::test_adapter();
+    let mut app = Studio::new().unwrap();
+    app.countdown = false;
+    app.playing = false;
+    let mut h = Harness::builder()
+        .with_size(vec2(1600., 900.))
+        .with_max_steps(36)
+        .with_context_setup(theme)
+        .with_accessibility_check(true)
+        .wgpu()
+        .build_ui_state(|ui, a: &mut Studio| a.paint(ui), app);
+    h.run();
+    let point = pos2(800., 380.);
+    let right = |pressed| Event::PointerButton {
+        pos: point,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.hover_at(point);
+    h.step();
+    h.event(right(true));
+    h.step();
+    let zoom = pos2(800., 322.);
+    h.hover_at(zoom);
+    h.step();
+    h.event(Event::PointerButton {
+        pos: zoom,
+        button: PointerButton::Secondary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    h.run();
+    assert!(h.state().scene.camera.view[2] > 1.);
+    assert!(h.query_by_label("Reset camera to default").is_none());
+    let previous = h.state().scene.camera.view;
+    h.hover_at(point);
+    h.step();
+    h.event(right(true));
+    h.step();
+    h.event(right(false));
+    h.run();
+    if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
+        image::save_buffer(
+            PathBuf::from(dir).join("preview-menu.png"),
+            &h.render().unwrap(),
+            1600,
+            900,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
+    h.get_by_label("Reset camera to default").click();
+    h.run();
+    assert_eq!(h.state().scene.camera.view, [0., 0., 1.]);
+    assert_eq!(
+        h.state().camera_undo.as_ref().map(|c| c.view),
+        Some(previous)
+    );
+    h.get_by_label("Undo").click();
+    h.run();
+    assert_eq!(h.state().scene.camera.view, previous);
+    h.get_by_label("Record").click();
+    h.run_steps(2);
+    assert!(h.state().take.is_some());
+    h.state_mut().playing = false;
+    h.state_mut().time = 3.;
+    h.hover_at(point);
+    h.step();
+    h.drag_at(point);
+    h.step();
+    let moved = point + vec2(80., 40.);
+    h.hover_at(moved);
+    h.step();
+    h.drop_at(moved);
+    h.run();
+    let view = h.state().scene.camera.view;
+    assert!(view[0] > 0. && view[1] < 0.);
+    h.get_by_label("Stop and review").click();
+    h.run_steps(2);
+    h.state_mut().playing = false;
+    h.run();
+    h.get_by_label("Keep take").click();
+    h.run();
+    let scene = &h.state().scene;
+    assert!(scene.camera.replay);
+    assert_eq!(scene.camera.recorded(scene.phase(scene.frame_at(3.))), view);
+    scene.validate().unwrap();
 }

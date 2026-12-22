@@ -77,7 +77,9 @@ pub(crate) fn save_with(
             &mut buf,
             &Document {
                 format: "CodeThread",
-                version: if s.finish.fx.foundation.iter().any(|v| *v > 0.) {
+                version: if s.finish.fx.bypassed.iter().any(|v| *v > 0.) {
+                    5
+                } else if s.finish.fx.foundation.iter().any(|v| *v > 0.) {
                     4
                 } else if s.finish.fx.weights.iter().any(|w| *w > 0.)
                     || s.finish.fx.overrides != 0
@@ -97,6 +99,19 @@ pub(crate) fn save_with(
         buf.flush().map_err(|e| e.to_string())
     })
 }
+#[test]
+fn bypassed_stack_requires_new_scene_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bypass.json");
+    let mut scene = Scene::default();
+    scene.finish.fx.set_weight(5, 0.6);
+    scene.finish.fx.toggle_bypass(5);
+    save(&path, &scene).unwrap();
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(file["version"], 5);
+    assert_eq!(load(&path).unwrap().finish.fx.bypassed[5], 0.6);
+}
+
 pub fn load(path: &Path) -> Result<Scene, String> {
     load_reader(File::open(path).map_err(|e| e.to_string())?)
 }
@@ -146,7 +161,7 @@ pub(crate) fn load_reader(input: impl Read + Seek) -> Result<Scene, String> {
             }
             if !matches!(
                 (format.as_deref(), version),
-                (None, None) | (Some("CodeThread"), Some(1..=4))
+                (None, None) | (Some("CodeThread"), Some(1..=5))
             ) {
                 return Err(A::Error::custom("Unrecognised scene format or version."));
             }

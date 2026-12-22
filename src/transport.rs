@@ -1,4 +1,63 @@
 use super::*;
+
+// Only phase, ramp, frame count and direction determine a timeline marker.
+// Retain one bounded list per visible row, even for very dense imported tracks.
+#[derive(Clone, Default)]
+struct MarkerFrames {
+    timing: (f32, u32, bool),
+    entries: Vec<(f64, u32)>,
+}
+
+impl MarkerFrames {
+    fn update(
+        &mut self,
+        a: &crate::animate::Animation,
+        n: u32,
+        reverse: bool,
+        keys: &[[f64; 2]],
+        stride: usize,
+    ) {
+        let timing = (a.ramp, n, reverse);
+        if timing != self.timing {
+            self.entries.clear();
+            self.timing = timing;
+        }
+        self.entries
+            .resize(keys.len().div_ceil(stride), (f64::NAN, 0));
+        for (slot, key) in self.entries.iter_mut().zip(keys.iter().step_by(stride)) {
+            if slot.0 != key[0] {
+                *slot = (key[0], a.key_frames(key[0], n, reverse).1);
+            }
+        }
+    }
+}
+
+#[test]
+fn marker_frame_invalidation() {
+    let mut cache = MarkerFrames::default();
+    let mut animation = crate::animate::Animation::default();
+    let mut keys: Vec<_> = (0..1024).map(|i| [i as f64 / 1024., 0.]).collect();
+    for (n, ramp, reverse, stride) in [
+        (90, 0., false, 2),
+        (90, 0.5, false, 2),
+        (90, 0.5, true, 2),
+        (240, 0.5, true, 2),
+        (240, 0.5, true, 3),
+        (240, 0.5, true, 3),
+    ] {
+        animation.ramp = ramp;
+        keys[3][0] += 0.0001;
+        cache.update(&animation, n, reverse, &keys, stride);
+        assert_eq!(
+            cache.entries,
+            keys.iter()
+                .step_by(stride)
+                .map(|k| (k[0], animation.key_frames(k[0], n, reverse).1))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Transport {
     Restart,
@@ -28,28 +87,12 @@ impl Transport {
         response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
         let style = ui.style().interact(&response);
         let primary = matches!(self, Self::Play | Self::Pause);
-        let bg = if primary {
-            if response.hovered() {
-                Color32::from_rgb(129, 250, 221)
-            } else {
-                MINT
-            }
-        } else if response.hovered() {
-            style.weak_bg_fill
-        } else {
-            Color32::TRANSPARENT
+        let fg = match (primary, response.hovered()) {
+            (true, true) => Color32::WHITE,
+            (true, false) | (false, true) => MINT,
+            _ => style.fg_stroke.color,
         };
-        let fg = if primary { INK } else { style.fg_stroke.color };
         let p = ui.painter();
-        p.rect_filled(response.rect, 20., bg);
-        if response.has_focus() {
-            p.rect_stroke(
-                response.rect.expand(2.),
-                22.,
-                Stroke::new(1., MINT),
-                StrokeKind::Outside,
-            );
-        }
         let center = response.rect.center();
         let bar = |x: f32, w: f32, h: f32| {
             p.rect_filled(
@@ -144,54 +187,261 @@ impl Studio {
             ("Preview", self.preview_error.clone()),
         ]
     }
+    // Plot the same source phases used by the renderer. A project without keys
+    // shows its procedural rotations instead of synthetic keyframe markers.
+    pub(super) fn curves(&mut self, ui: &mut Ui) {
+        let s = self.desk.with_draft(self.render_scene());
+        let tracks = &s.animation.tracks;
+        let n = s.count();
+        let channel = self.desk.current_channel();
+        let start = tracks
+            .iter()
+            .position(|t| t.channel == channel)
+            .unwrap_or(0)
+            / 3
+            * 3;
+        let rows = if tracks.is_empty() {
+            3
+        } else {
+            (tracks.len() - start).min(3)
+        };
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 108.), Sense::hover());
+        let x = r.left() + (r.width() * 0.24).min(164.);
+        let bounds = Rect::from_min_max(pos2(x, r.top()), r.max);
+        let seek = ui.interact(
+            bounds,
+            ui.scope_id().with("curve-seek"),
+            Sense::click_and_drag(),
+        );
+        seek.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Seek on curves"));
+        if (seek.clicked() || seek.dragged())
+            && let Some(p) = seek.interact_pointer_pos()
+        {
+            self.seek_frame((((p.x - x) / bounds.width()).clamp(0., 1.) * n as f32).round() as u32);
+        } else if seek.has_focus()
+            && ui.input(|i| i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowLeft))
+        {
+            self.seek_frame(self.frame().saturating_add_signed(
+                if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                    1
+                } else {
+                    -1
+                },
+            ));
+        }
+        seek.on_hover_cursor(CursorIcon::ResizeHorizontal)
+            .on_hover_text("Scrub the animation. Use the arrow keys for individual frames.");
+        let p = ui.painter_at(r);
+        p.rect_filled(bounds, 0., Color32::from_gray(26));
+        let tick = Color32::from_gray(56);
+        let font = TextStyle::Small.resolve(ui.style());
+        let label = |v: f64| {
+            if s.period() < 1. {
+                format!("{v:.3}s")
+            } else if v.fract().abs() < 0.001 {
+                format!("{v:.0}s")
+            } else {
+                format!("{v:.1}s")
+            }
+        };
+        let spacing = (p
+            .layout_no_wrap(label(s.period()), font.clone(), MUTED)
+            .size()
+            .x
+            + 32.)
+            .max(76.);
+        let ticks = (bounds.width() / spacing).floor().clamp(2., 6.) as usize;
+        for j in 0..=ticks {
+            let x = x + bounds.width() * j as f32 / ticks as f32;
+            p.vline(x, r.y_range(), Stroke::new(1., tick));
+            let (align, offset) = if j == ticks {
+                (Align2::RIGHT_CENTER, -4.)
+            } else if j == 0 {
+                (Align2::LEFT_CENTER, 4.)
+            } else {
+                (Align2::CENTER_CENTER, 0.)
+            };
+            p.text(
+                pos2(x + offset, r.top() + 10.),
+                align,
+                label(s.period() * j as f64 / ticks as f64),
+                font.clone(),
+                MUTED,
+            );
+        }
+        let key_area = Rect::from_min_max(r.min, pos2(x - 3., r.top() + 22.));
+        if ui
+            .put(
+                key_area,
+                Button::new((
+                    Icon::Keyframe.atom(),
+                    if tracks.is_empty() {
+                        "Rotation"
+                    } else {
+                        "Keyframes"
+                    },
+                ))
+                .frame(false),
+            )
+            .on_hover_text("Open Animate to add or edit tracks")
+            .clicked()
+        {
+            self.navigate(Page::Animate);
+        }
+        let step = (r.height() - 22.) / rows as f32;
+        let samples = (bounds.width() / 3.).clamp(96., 512.) as usize;
+        let phases: Vec<_> = (0..=samples)
+            .map(|j| s.phase_fraction(n as f64 * j as f64 / samples as f64))
+            .collect();
+        let planes: Vec<_> = if tracks.is_empty() {
+            phases.iter().map(|&phase| s.movement(phase).0).collect()
+        } else {
+            Vec::new()
+        };
+        for i in 0..rows {
+            let color = [
+                MINT,
+                Color32::from_rgb(134, 182, 238),
+                Color32::from_rgb(191, 167, 246),
+            ][i];
+            let tr = tracks.get(start + i);
+            let ch = tr.map_or(26 + i, |t| t.channel);
+            let name = if tr.is_none() {
+                ["XW plane", "YZ plane", "ZW plane"][i].to_owned()
+            } else {
+                crate::animate::param(&s, ch).0
+            };
+            let top = r.top() + 22. + i as f32 * step;
+            p.hline(r.x_range(), top, Stroke::new(1., tick));
+            let row = Rect::from_min_max(pos2(r.left(), top), pos2(x - 2., top + step));
+            let action = ui.put(
+                row,
+                Button::new(RichText::new(&name).color(color).small())
+                    .truncate()
+                    .frame(false),
+            );
+            if action
+                .on_hover_text(format!("Edit {name} in Animate"))
+                .clicked()
+            {
+                self.open_curve(ch);
+            }
+            let values: Vec<_> = phases
+                .iter()
+                .enumerate()
+                .map(|(j, &phase)| {
+                    if let Some(t) = tr {
+                        t.sample(phase)
+                    } else {
+                        planes[j][i] as f64
+                    }
+                })
+                .collect();
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for &v in values
+                .iter()
+                .chain(tr.into_iter().flat_map(|t| t.keys.iter().map(|k| &k[1])))
+            {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            let point = |u: f32, v: f64| {
+                pos2(
+                    x + u * bounds.width(),
+                    top + step / 2.
+                        - if hi > lo {
+                            ((v - lo) / (hi - lo) - 0.5) as f32 * (step - 10.)
+                        } else {
+                            0.
+                        },
+                )
+            };
+            let points = values
+                .iter()
+                .enumerate()
+                .map(|(j, &v)| point(j as f32 / samples as f32, v))
+                .collect();
+            p.add(Shape::line(points, Stroke::new(1.3, color)));
+            if let Some(t) = tr {
+                let stride = t.keys.len().div_ceil(samples).max(1);
+                let id = ui.scope_id().with(("curve-markers", i));
+                let mut frames = ui
+                    .data_mut(|d| d.remove_temp::<MarkerFrames>(id))
+                    .unwrap_or_default();
+                frames.update(&s.animation, n, s.reverse, &t.keys, stride);
+                for (&[_, v], &(_, f)) in t.keys.iter().step_by(stride).zip(&frames.entries) {
+                    let c = point(f as f32 / n as f32, v);
+                    let d = vec2(4., 0.);
+                    let h = vec2(0., 4.);
+                    p.add(Shape::convex_polygon(
+                        vec![c - d, c - h, c + d, c + h],
+                        color,
+                        Stroke::NONE,
+                    ));
+                }
+                ui.data_mut(|d| d.insert_temp(id, frames));
+            }
+        }
+        let head = x + bounds.width() * self.frame() as f32 / n as f32;
+        p.vline(head, r.y_range(), Stroke::new(1.5, AMBER));
+    }
     pub(super) fn transport(&mut self, ui: &mut Ui) {
         if self.take.is_some() {
             self.take_transport(ui);
             return;
         }
+        self.transport_rows(ui, !self.prefs.hidden.timeline, !self.prefs.hidden.playback);
+    }
+    pub(super) fn transport_rows(&mut self, ui: &mut Ui, timeline: bool, playback: bool) {
         ui.spacing_mut().item_spacing = vec2(6., 4.);
         ui.spacing_mut().button_padding = vec2(6., 4.);
+        if timeline {
+            ui.horizontal(|ui| {
+                let mut t = self.frame() as f64 / self.scene.rate();
+                let time = ui.number(
+                    DragValue::new(&mut t)
+                        .range(0.0..=self.scene.period())
+                        .speed(1. / self.scene.rate())
+                        .fixed_decimals(3)
+                        .custom_formatter(|v, _| timecode(v))
+                        .custom_parser(parse_time),
+                );
+                time.widget_info(|| WidgetInfo::labeled(Role::SpinButton, true, "Time"));
+                if time
+                    .on_hover_text("Go to time · enter seconds or minutes:seconds")
+                    .changed()
+                {
+                    self.seek_frame((t * self.scene.rate()).round() as u32);
+                }
+                let mut f = self.frame();
+                let duration = timecode(self.scene.period());
+                let end = ui.painter().layout_no_wrap(
+                    duration,
+                    TextStyle::Monospace.resolve(ui.style()),
+                    MUTED,
+                );
+                ui.spacing_mut().slider_width = ui.available_width() - end.size().x - 8.;
+                ui.visuals_mut().selection.bg_fill = MINT;
+                let timeline = ui.add(
+                    Slider::new(&mut f, 0..=self.scene.count() - 1)
+                        .show_value(false)
+                        .trailing_fill(true),
+                );
+                timeline.widget_info(|| WidgetInfo::labeled(Role::Slider, true, "Timeline"));
+                if timeline.on_hover_text("Timeline · drag to seek").changed() {
+                    self.seek_frame(f);
+                }
+                let (rect, _) = ui.allocate_exact_size(end.size(), Sense::hover());
+                ui.painter().galley(rect.min, end, MUTED);
+            });
+        }
+        if !playback {
+            return;
+        }
         ui.horizontal(|ui| {
-            let mut t = self.frame() as f64 / self.scene.rate();
-            let time = ui.add(
-                DragValue::new(&mut t)
-                    .range(0.0..=self.scene.period())
-                    .speed(1. / self.scene.rate())
-                    .fixed_decimals(3)
-                    .custom_formatter(|v, _| timecode(v))
-                    .custom_parser(parse_time),
-            );
-            time.widget_info(|| WidgetInfo::labeled(Role::SpinButton, true, "Time"));
-            if time
-                .on_hover_text("Go to time · enter seconds or minutes:seconds")
-                .changed()
-            {
-                self.seek_frame((t * self.scene.rate()).round() as u32);
-            }
-            let mut f = self.frame();
-            let duration = timecode(self.scene.period());
-            let end = ui.painter().layout_no_wrap(
-                duration,
-                TextStyle::Monospace.resolve(ui.style()),
-                MUTED,
-            );
-            ui.spacing_mut().slider_width = ui.available_width() - end.size().x - 8.;
-            ui.visuals_mut().selection.bg_fill = MINT;
-            let timeline = ui.add(
-                Slider::new(&mut f, 0..=self.scene.count() - 1)
-                    .show_value(false)
-                    .trailing_fill(true),
-            );
-            timeline.widget_info(|| WidgetInfo::labeled(Role::Slider, true, "Timeline"));
-            if timeline.on_hover_text("Timeline · drag to seek").changed() {
-                self.seek_frame(f);
-            }
-            let (rect, _) = ui.allocate_exact_size(end.size(), Sense::hover());
-            ui.painter().galley(rect.min, end, MUTED);
-        });
-        ui.horizontal(|ui| {
-            let wing = ((ui.available_width() - (4. * 36. + 40. + 6. * 6.)) / 2.)
-                .min((ui.available_width() - 420.).max(94.));
+            // The speed readout shortens before the playback controls move off centre.
+            let wing = (ui.available_width() - (4. * 36. + 40. + 6. * ui.spacing().item_spacing.x)) / 2.;
             ui.allocate_ui_with_layout(
                 vec2(wing, 40.),
                 Layout::left_to_right(Align::Center),
@@ -200,7 +450,7 @@ impl Studio {
                     let mut frame = self.frame();
                     let cap = ui.label("Frame");
                     if ui
-                        .add(DragValue::new(&mut frame).range(0..=self.scene.count() - 1))
+                        .number(DragValue::new(&mut frame).range(0..=self.scene.count() - 1))
                         .labelled_by(cap.id)
                         .on_hover_text(format!("{} frames · starts at zero", self.scene.count()))
                         .changed()
@@ -249,20 +499,24 @@ impl Studio {
                     109.
                 };
                 ui.add_space((space - speed_width - 1.).max(0.));
-                ComboBox::from_id_salt("preview_rate")
+                let speed=ComboBox::from_id_salt("preview_rate")
                     .width(speed_width.min(space).max(72.))
-                    .selected_text(format!("Preview {}×", self.preview_rate))
+                    .selected_text(if space < speed_width {format!("{}×",self.preview_rate)} else {format!("Preview {}×", self.preview_rate)})
                     .show_ui(ui, |ui| {
-                        ui.label("Preview speed");
+                        ui.strong("Preview only"); ui.small("Recording and export use the Output frame rate.");
                         for speed in [0.25, 0.5, 1., 1.5, 2.] {
-                            ui.selectable_value(&mut self.preview_rate, speed, format!("{speed}×")).on_hover_text("Set the preview playback rate without changing the exported movie.");
+                            ui.choice(&mut self.preview_rate, speed, format!("{speed}×")).on_hover_text("Set the preview playback rate without changing the exported movie.");
                         }
                     })
                     .response
                     .on_hover_text("Preview speed · recording and export stay at normal speed");
+                ui.ctx().accesskit_node_builder(speed.id,|node|node.set_description("Preview only. Export timing is unchanged."));
                 ui.checkbox(&mut self.looping, "Loop").on_hover_text("Restart playback at the beginning when the preview reaches the end.");
             });
         });
+    }
+    pub(super) fn status_bar(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().button_padding = vec2(5., 3.);
         if let Some(j) = &self.job {
             ui.horizontal(|ui| {
                 let stopping = j.cancel.load(Ordering::Relaxed);
@@ -289,11 +543,11 @@ impl Studio {
             });
         } else {
             ui.horizontal(|ui| {
-                if ui.button("Status").on_hover_text("Read the full status message, preview and output warnings, and last saved location.").clicked() {
+                if ui.add(Icon::Info.action("Status")).on_hover_text("Read the full status message, preview and output warnings, and last saved location.").clicked() {
                     self.details_open = true;
                 }
                 if let Some(p) = &self.saved
-                    && ui.button("Open folder").on_hover_text("Show the most recently saved file’s folder in Windows Explorer.").clicked()
+                    && ui.add(Icon::Folder.action("Open folder")).on_hover_text("Show the most recently saved file’s folder in Windows Explorer.").clicked()
                 {
                     let dir = if p.is_dir() {
                         Some(p.as_path())
@@ -310,9 +564,22 @@ impl Studio {
                 } else {
                     MUTED
                 };
-                let msg = issue.as_ref().unwrap_or(&self.note);
-                ui.add(Label::new(RichText::new(msg).color(col)).truncate())
-                    .on_hover_text(msg);
+                let msg = if self.error{&self.note}else{issue.as_ref().unwrap_or(&self.note)};
+                let short=if ui.available_width()<330. && msg.chars().count()>38{
+                if self.error && msg.starts_with("Export failed"){"Export failed · Open Status"}else if self.error && msg.starts_with("Save failed"){"Save failed · Open Status"}else if self.error{"Error · Open Status for details"}else if self.rate_error.is_some(){"Fix frame rate in Output"}else if self.stale_import(){"Review import in Activity"}else if issue.is_some(){"Open Status for details"}else if self.saved.is_some() && msg.starts_with("Saved ") && msg.contains(['\\','/']){"Saved · See Status for path"}else{msg.as_str()}
+                }else{msg.as_str()};
+                let s=&self.scene;
+                let info=format!("{} × {}    ·    {} fps    ·    {:.2} s",s.width,s.height,s.rate_name(),s.period()*f64::from(s.repeats));
+                let galley=ui.painter().layout_no_wrap(info,TextStyle::Small.resolve(ui.style()),MUTED);
+                let w=galley.size().x;
+                let space=ui.available_width();
+                let details=space>w+240.;
+                let label_width=if details{space-w-ui.spacing().item_spacing.x-2.}else{space};
+                ui.allocate_ui_with_layout(vec2(label_width,24.),Layout::left_to_right(Align::Center),|ui|{
+                    ui.set_width(label_width);
+                    ui.add(Label::new(RichText::new(short).color(col)).truncate()).on_hover_text(msg);
+                });
+                if details{ui.label(galley).on_hover_text("Output size, applied frame rate and total movie duration.");}
             });
         }
     }
