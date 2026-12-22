@@ -605,8 +605,8 @@ impl Batch {
             ui.checkbox(&mut self.settings.repair,"Rebuild damaged checkpoints")
                 .on_hover_text("Preserve unverified frames and checksums in a separate folder, then render those frames again. Applies to the next queue run.");
             ui.small("Applies to all queued jobs on start. Transparent movies always use ProRes 4444 MOV.");
-            ui.number(egui::Slider::new(&mut self.settings.duty,10..=100).suffix("%").text("Render duty")).on_hover_text("Adds idle time between frames. Approximate, not a driver-level GPU cap.");
-            ui.number(egui::Slider::new(&mut self.settings.threads,1..=16).text("FFmpeg threads")).on_hover_text("Limit how many CPU threads FFmpeg can use when encoding.");
+            ui.slide(&mut self.settings.duty,10..=100,|slider|slider.suffix("%").text("Render duty")).on_hover_text("Adds idle time between frames. Approximate, not a driver-level GPU cap.");
+            ui.slide(&mut self.settings.threads,1..=16,|slider|slider.text("FFmpeg threads")).on_hover_text("Limit how many CPU threads FFmpeg can use when encoding.");
             ui.label("Opaque movies · H.264 MP4");
             ui.horizontal_wrapped(|ui|{
                 for (id,label) in [("libx264","CPU"),("h264_nvenc","NVIDIA"),("h264_amf","AMD"),("h264_qsv","Intel")]{
@@ -614,7 +614,7 @@ impl Batch {
                 }
             });
             if self.settings.codec!="libx264"{
-                ui.number(egui::Slider::new(&mut self.settings.mbps,1..=500).text("Mbps")).on_hover_text("Set the target video bitrate. Higher values usually produce larger files.");
+                ui.slide(&mut self.settings.mbps,1..=500,|slider|slider.text("Mbps")).on_hover_text("Set the target video bitrate. Higher values usually produce larger files.");
                 ui.small(format!("Target {:.1} MiB for current movie. Needs compatible FFmpeg and drivers. If encoding fails, choose CPU and restart the queue.",self.settings.mbps as f64*1e6*s.total() as f64/s.rate()/8./1048576.));
             }else{ui.small("CPU encoding uses each scene’s CRF.");}
         }).header_response.on_hover_text("Adjust the encoder and processing limits for future jobs.");

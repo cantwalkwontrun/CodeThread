@@ -452,19 +452,8 @@ fn lock_icon(ui: &mut Ui, label: &str, closed: bool, state: Option<bool>) -> boo
     } else {
         Color32::from_gray(171)
     };
-    let stroke = Stroke::new(1.5, colour);
-    let body = Rect::from_center_size(c + vec2(0., 3.), vec2(12., 9.));
-    p.rect_stroke(body, 2., stroke, StrokeKind::Inside);
-    let mut arch = vec![c + vec2(-3.5, -1.)];
-    for i in 0..=12 {
-        let a = std::f32::consts::PI * i as f32 / 12.;
-        arch.push(c + vec2(-3.5 * a.cos(), -4. - 3.5 * a.sin()));
-    }
-    if closed {
-        arch.push(c + vec2(3.5, -1.));
-    }
-    p.add(Shape::line(arch, stroke));
-    p.circle_filled(body.center(), 1.25, colour);
+    let body = Rect::from_center_size(c + vec2(0., 3.), vec2(11., 8.));
+    crate::studio::icons::padlock(p, body, closed, Stroke::new(1.5, colour));
     r.on_hover_text(format!("{label} for section rolls and Randomise all"))
         .clicked()
 }

@@ -267,18 +267,12 @@ pub fn family_panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
                 ui.horizontal(|ui| {
                     locks.icon(ui, field, &format!("{axis} {label}"));
                     let drag = match field {
-                        Field::Amplitude(_) => {
-                            egui::DragValue::new(&mut v.amplitude[i]).range(-720.0..=720.)
-                        }
-                        Field::Frequency(_) => {
-                            egui::DragValue::new(&mut v.frequency[i]).range(-24..=24)
-                        }
-                        Field::Phase(_) => {
-                            egui::DragValue::new(&mut v.offset[i]).range(-720.0..=720.)
-                        }
-                        _ => egui::DragValue::new(&mut v.harmonic[i]).range(-720.0..=720.),
+                        Field::Amplitude(_) => ui.dial(&mut v.amplitude[i], -720.0..=720., 1.),
+                        Field::Frequency(_) => ui.dial(&mut v.frequency[i], -24..=24, 1.),
+                        Field::Phase(_) => ui.dial(&mut v.offset[i], -720.0..=720., 1.),
+                        _ => ui.dial(&mut v.harmonic[i], -720.0..=720., 1.),
                     };
-                    named(ui.number(drag), axis, label);
+                    named(drag, axis, label);
                     ui.label(format!("{axis} · {label}"));
                 });
             }

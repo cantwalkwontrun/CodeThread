@@ -94,10 +94,43 @@ fn control_contrast(s: &mut Style, strong: bool) {
 // Sliders combine a rail, a DragValue and sometimes a caption. Only the
 // editable number requests egui's horizontal resize cursor. Use an I-beam
 // there until the user drags, leaving rail, caption and disabled states alone.
+#[path = "wheel.rs"]
+mod wheel;
 pub(crate) trait NumericUi {
+    fn dial<T: emath::Numeric>(
+        &mut self,
+        v: &mut T,
+        range: std::ops::RangeInclusive<T>,
+        step: f64,
+    ) -> Response;
+    fn slide<T: emath::Numeric>(
+        &mut self,
+        v: &mut T,
+        range: std::ops::RangeInclusive<T>,
+        configure: impl for<'a> FnOnce(Slider<'a>) -> Slider<'a>,
+    ) -> Response;
     fn number(&mut self, widget: impl Widget) -> Response;
 }
 impl NumericUi for Ui {
+    fn dial<T: emath::Numeric>(
+        &mut self,
+        v: &mut T,
+        range: std::ops::RangeInclusive<T>,
+        step: f64,
+    ) -> Response {
+        let r = self.number(DragValue::new(v).range(range.clone()).speed(step));
+        wheel::adjust(self, r, v, range, step)
+    }
+    fn slide<T: emath::Numeric>(
+        &mut self,
+        v: &mut T,
+        range: std::ops::RangeInclusive<T>,
+        configure: impl for<'a> FnOnce(Slider<'a>) -> Slider<'a>,
+    ) -> Response {
+        let step = wheel::step(&range);
+        let r = self.number(configure(Slider::new(v, range.clone())));
+        wheel::adjust(self, r, v, range, step)
+    }
     fn number(&mut self, widget: impl Widget) -> Response {
         let response = self.add(widget);
         if response.enabled() && response.hovered() && !response.dragged() {
@@ -405,7 +438,37 @@ fn inspector_scroll(ui: &mut Ui, page: Page, content: impl FnOnce(&mut Ui)) {
         .rect_filled(handle, 2., Color32::from_gray(gray));
 }
 
+// egui shares popup rounding between tooltips and menus. Restrict the
+// override to the tooltip layer, including its shadow.
+fn square_tooltip(shape: &mut Shape) {
+    match shape {
+        Shape::Rect(rect) => rect.corner_radius = CornerRadius::ZERO,
+        Shape::Vec(parts) => parts.iter_mut().for_each(square_tooltip),
+        _ => {}
+    }
+}
 fn theme(ctx: &Context) {
+    ctx.on_end_pass(
+        "tooltip corners",
+        std::sync::Arc::new(|ui| {
+            let layers = ui.memory(|m| {
+                m.layer_ids()
+                    .filter(|l| l.order == Order::Tooltip)
+                    .collect::<Vec<_>>()
+            });
+            for layer in layers {
+                ui.ctx().graphics_mut(|g| {
+                    if let Some(list) = g.get_mut(layer) {
+                        for i in 0..list.next_idx().0 {
+                            list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                                square_tooltip(&mut s.shape)
+                            });
+                        }
+                    }
+                });
+            }
+        }),
+    );
     ctx.add_widget_theme::<egui::widget_style::ButtonStyle>(TextActions);
     ctx.set_visuals(Visuals::dark());
     ctx.global_style_mut(|s| {
@@ -1101,11 +1164,12 @@ fn slider_value<T: egui::emath::Numeric>(
         idle.weak_bg_fill = Color32::from_gray(24);
         idle.corner_radius = CornerRadius::same(3);
         let r = ui
-            .number(Slider::new(v, range).clamping(SliderClamping::Edits))
+            .slide(v, range, |slider| slider.clamping(SliderClamping::Edits))
             .labelled_by(caption.id)
             .on_hover_ui(|ui| {
                 ui.strong(name);
                 ui.label(help::setting(name));
+                ui.small("Wheel to adjust · Shift for fine decimal steps");
                 ui.small(if channel.is_some() {
                     "Right-click to set a keyframe or reset. Alt+Backspace resets."
                 } else {
@@ -1942,7 +2006,7 @@ impl Studio {
                 .property(ui, Field::Seed, controls_index::SEED, |ui| {
                     let caption = property_label(ui, controls_index::SEED);
                     reveal(
-                        &ui.number(DragValue::new(&mut s.seed).range(0..=u32::MAX))
+                        &ui.dial(&mut s.seed, 0..=u32::MAX, 1.)
                             .on_hover_text(
                                 "Enter a whole number to reproduce this procedural variation.",
                             )
@@ -2567,7 +2631,7 @@ impl Studio {
                         };
                         let range = if i == 7 { 0.2..=8. } else { 0.1..=4. };
                         let r = ui
-                            .number(DragValue::new(&mut v).range(range).speed(0.01))
+                            .dial(&mut v, range, 0.01)
                             .on_hover_text("Set the relative time assigned to this stage.");
                         let text = if i == 7 {
                             format!("{name} + {other}")
@@ -3166,6 +3230,7 @@ impl Studio {
         }
     }
     fn paint(&mut self, ui: &mut Ui) {
+        wheel::begin(ui.ctx());
         let mut before = self.scene.clone();
         let take = self.take.is_some();
         #[cfg(not(test))]
@@ -3175,7 +3240,7 @@ impl Studio {
         if let Some(redo) = ui.data_mut(|d| d.remove_temp::<bool>(Id::unique("slider-travel"))) {
             self.history(redo);
         }
-        if !self.cinema {
+        if !self.cinema && self.confirm.is_none() {
             keyboard_focus(ui.ctx());
         }
         if self.scene.finish.labels != before.finish.labels {
@@ -3540,6 +3605,9 @@ fn picture_file(p: &std::path::Path) -> bool {
         )
 }
 impl eframe::App for Studio {
+    fn raw_input_hook(&mut self, ctx: &Context, raw: &mut RawInput) {
+        wheel::clear_tail(ctx, raw);
+    }
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         let inactive = minimized || self.hidden || !ctx.input(|i| i.focused);

@@ -335,6 +335,13 @@ impl Studio {
                 ui.close();
             }
             ui.separator();
+            ui.menu_button(
+                format!("Interface zoom  {:.0}%", ui.ctx().zoom_factor() * 100.),
+                |ui| {
+                    ui.label("Ctrl+wheel to zoom the editor");
+                    egui::gui_zoom::zoom_menu_buttons(ui);
+                },
+            );
             self.panel_menu(ui);
             ui.separator();
             if ui

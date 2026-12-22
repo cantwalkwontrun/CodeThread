@@ -989,7 +989,7 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             let mut k = d.key + 1;
             let l = ui.label("Key");
-            ui.number(DragValue::new(&mut k).range(1..=tr.keys.len()))
+            ui.dial(&mut k, 1..=tr.keys.len(), 1.)
                 .on_hover_text("Choose a keyframe by its position in the track.")
                 .labelled_by(l.id);
             d.key = k - 1;
@@ -1031,19 +1031,19 @@ impl Studio {
             };
             let hi = tr.keys.get(d.key + 1).map_or(0.99999999, |k| k[0] - 1e-8);
             if lo < hi {
-                ui.number(
-                    Slider::new(&mut tr.keys[d.key][0], lo..=hi)
-                        .text("Key time")
-                        .max_decimals(8),
-                )
+                ui.slide(&mut tr.keys[d.key][0], lo..=hi, |slider| {
+                    slider.text("Key time").max_decimals(8)
+                })
                 .on_hover_text("Move the selected key in time without crossing neighbouring keys.");
             }
             let (source, output) = s
                 .animation
                 .key_frames(tr.keys[d.key][0], s.count(), s.reverse);
             ui.small(format!("Source frame {source} · Output frame {output}"));
-            ui.number(Slider::new(&mut tr.keys[d.key][1], min..=max).text("Key value"))
-                .on_hover_text("Set the value of this channel at the selected key.");
+            ui.slide(&mut tr.keys[d.key][1], min..=max, |slider| {
+                slider.text("Key value")
+            })
+            .on_hover_text("Set the value of this channel at the selected key.");
         }
         if active != Some(&edited) {
             let tracks = Arc::make_mut(&mut s.animation.tracks);
@@ -1330,7 +1330,7 @@ impl Studio {
         });
         ui.horizontal(|ui| {
             let l = ui.label("Seed");
-            ui.number(DragValue::new(&mut d.seed))
+            ui.dial(&mut d.seed, 0..=u32::MAX, 1.)
                 .on_hover_text("Set the seed used to reproduce this set of variations.")
                 .labelled_by(l.id);
             if ui
@@ -1941,7 +1941,7 @@ impl RecoveryCleanup {
             }else{
                 ui.horizontal_wrapped(|ui|{
                     let label=ui.label("Keep newest");
-                    ui.number(DragValue::new(&mut self.keep).range(1..=files.len())).labelled_by(label.id).on_hover_text("Always keep this many recent copies, in addition to protected files.");
+                    ui.dial(&mut self.keep,1..=files.len(),1.).labelled_by(label.id).on_hover_text("Always keep this many recent copies, in addition to protected files.");
                     if ui.button("Review cleanup").on_hover_text("List removable recovery copies without deleting them.").clicked(){
                         let rows=files.iter().skip(self.keep).filter(|r|r.removable(current)).cloned().collect::<Vec<_>>();
                         self.result.clear();

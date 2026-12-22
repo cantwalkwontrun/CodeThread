@@ -12,7 +12,7 @@ CodeThread turns source code, prose, Git history and execution traces into anima
 
 Download the MSI or portable ZIP from [GitHub releases](https://github.com/cantwalkwontrun/CodeThread/releases).
 
-- **Windows x64 MSI** installs CodeThread for your account in `%LOCALAPPDATA%\Programs\CodeThread` and creates a **CodeThread** shortcut in Start and on the desktop. Close CodeThread before upgrading. The v1.1.0 MSI upgrades v0.5.x through v1.0.0 in place. If you have a manually extracted copy in the destination folder, move it elsewhere first. Settings, palettes and recovery files stay in `%LOCALAPPDATA%\CodeThread`. Uninstall through Windows Settings → Apps → Installed apps.
+- **Windows x64 MSI** installs CodeThread for your account in `%LOCALAPPDATA%\Programs\CodeThread` and creates a **CodeThread** shortcut in Start and on the desktop. Close CodeThread before upgrading. The v1.2.0 MSI upgrades v0.5.x through v1.1.0 in place. If you have a manually extracted copy in the destination folder, move it elsewhere first. Settings, palettes and recovery files stay in `%LOCALAPPDATA%\CodeThread`. Uninstall through Windows Settings → Apps → Installed apps.
 - **Portable ZIP** works without registration. Extract the whole archive into a writable folder. Keep `portable.flag` beside **CodeThread.exe**. Preferences, palettes, editor profiles and optional recovery copies use the adjacent `Data` directory. For an update, extract the next version into a fresh folder and copy your Data directory. Back up scenes and exports before removing the folder. External programs such as Git and FFmpeg still use their own settings.
 - **Check for updates** in **Edit → Preferences** or the Windows tray menu checks the latest stable GitHub release. For matching version numbers, CodeThread compares the installed package identifier with the build information in the release checksums. Both the MSI and portable ZIP support replacement builds. Keep `CodeThread-build.txt` beside the executable.
 - **Check daily** in the tray menu and **Edit → Preferences → Check for updates daily** control the same preference. It starts off. When enabled, CodeThread checks when due while running, at most once every 24 hours across windows using the same preferences. Missed checks run on the next launch. Updates appear in the editor without restoring a hidden window. The Windows packages are unsigned. The optional VS Code extension and Neovim plug-in are bundled and installed separately.
@@ -74,6 +74,10 @@ Drag a sidebar divider past its minimum width to snap the sidebar closed. Double
 
 Use the three panel icons in the preview header or open **View** to collapse and restore Design, Timeline and playback, or Animation independently. In the combined inspector, the side controls toggle their respective tab groups. Hiding the bottom panel keeps your individual playback and timeline choices.
 
+**Mouse wheel** — Hover over a slider or editable number and scroll up to increase it or down to decrease it. Hold **Shift** for finer decimal adjustments. Scroll over the timeline to pause and step by frame, or over empty panel space to scroll the panel. Finish typing before using the wheel to edit a value.
+
+**Ctrl+wheel** scales the entire editor in 10 percentage point steps. Use **Ctrl+0** to restore 100% or open **View → Interface zoom**. Interface scaling leaves the camera and exported scene unchanged.
+
 Drag the preview to orbit the camera. Right-drag vertically, Shift-drag, or scroll to zoom. Right-click for history, preview and camera commands. **Reset camera to default** returns to the manual view and retains the recorded path. **Fit preview** only changes the editor magnification.
 
 Use **Record** above the preview to capture camera movement. **Stop and review** plays the result. **Keep take** applies the recording for replay and export. Discarding restores your previous camera. To edit by dragging again, choose **Motion → Camera view → Manual view**. Camera tracks in Animate take priority over manual gestures.
@@ -85,6 +89,8 @@ Use **Playback** to show or hide the timeline, animation curves, playback contro
 In **Animate**, apply or cancel an edited key before moving the playhead. An unfinished key belongs to its original time. During import review, **Undo** discards the preview. If you change the source, import it again or discard the old preview before exporting. The close dialogue lets you choose which scene to save.
 
 Open **Edit → Keyboard shortcuts** or press **F1**. Activate a binding, then press the desired key combination. Escape cancels. Clear an existing binding to reuse its combination or restore the defaults. Tab and Shift+Tab navigate controls. Enter activates a focused button. Keyboard commands yield to text editing. High contrast controls and text, larger interface text, reduced motion and start paused are available in **Edit → Preferences**.
+
+In the unsaved changes dialog, **Cancel** starts focused. Press **Esc** to return to editing, **Tab** or **Shift+Tab** to cycle through enabled actions, or the arrow keys to move. **Enter** and **Space** activate the focused action. **Alt+S** saves the scene or import preview, **Alt+U** saves the current scene when a preview is pending, and **Alt+D** discards unsaved edits immediately. When updating, **Alt+K** keeps a temporary copy for restart instead of offering Discard. Change these bindings under **Edit → Keyboard shortcuts → Unsaved changes dialog**.
 
 | Default | Action |
 |---|---|
@@ -256,7 +262,7 @@ In **Activity → IDEs**, choose the editor or use **Add IDE**. Keep the extract
 - `:CodeThreadSelection` sends the last visual selection. You can also supply a range such as `:10,30CodeThreadSelection`.
 - `:CodeThreadProject` finds a project marker near the current file and falls back to the working directory. Supply a local directory to override it.
 
-**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-1.1.0.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
+**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-1.2.0.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
 
 **Visual Studio and JetBrains** — Choose the preset, then use **Copy program** and **Copy arguments** to configure an external tool in your IDE. They pass the saved solution or project folder.
 

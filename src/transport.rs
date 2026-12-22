@@ -407,6 +407,10 @@ impl Studio {
                         .custom_formatter(|v, _| timecode(v))
                         .custom_parser(parse_time),
                 );
+                let ticks = wheel::steps(ui, &time, false);
+                if ticks != 0. {
+                    self.seek_frame((self.frame() as f64 + ticks).max(0.) as u32);
+                }
                 time.widget_info(|| WidgetInfo::labeled(Role::SpinButton, true, "Time"));
                 if time
                     .on_hover_text("Go to time · enter seconds or minutes:seconds")
@@ -423,13 +427,14 @@ impl Studio {
                 );
                 ui.spacing_mut().slider_width = ui.available_width() - end.size().x - 8.;
                 ui.visuals_mut().selection.bg_fill = MINT;
-                let timeline = ui.add(
-                    Slider::new(&mut f, 0..=self.scene.count() - 1)
-                        .show_value(false)
-                        .trailing_fill(true),
-                );
+                let timeline = ui.slide(&mut f, 0..=self.scene.count() - 1, |slider| {
+                    slider.show_value(false).trailing_fill(true)
+                });
                 timeline.widget_info(|| WidgetInfo::labeled(Role::Slider, true, "Timeline"));
-                if timeline.on_hover_text("Timeline · drag to seek").changed() {
+                if timeline
+                    .on_hover_text("Timeline · drag to seek or scroll by frame")
+                    .changed()
+                {
                     self.seek_frame(f);
                 }
                 let (rect, _) = ui.allocate_exact_size(end.size(), Sense::hover());
@@ -450,7 +455,7 @@ impl Studio {
                     let mut frame = self.frame();
                     let cap = ui.label("Frame");
                     if ui
-                        .number(DragValue::new(&mut frame).range(0..=self.scene.count() - 1))
+                        .dial(&mut frame,0..=self.scene.count()-1,1.)
                         .labelled_by(cap.id)
                         .on_hover_text(format!("{} frames · starts at zero", self.scene.count()))
                         .changed()

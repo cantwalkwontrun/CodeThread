@@ -59,12 +59,9 @@ pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
         let label = property_label(ui, controls_index::SPEED);
         slider_columns(ui);
         let speed = ui
-            .number(
-                Slider::new(&mut s.speed, 0.125..=32.)
-                    .logarithmic(true)
-                    .suffix("×")
-                    .max_decimals(3),
-            )
+            .slide(&mut s.speed, 0.125..=32., |slider| {
+                slider.logarithmic(true).suffix("×").max_decimals(3)
+            })
             .on_hover_text("Change animation speed in the rendered scene, including exports.")
             .labelled_by(label.id);
         reveal(&speed, crate::studio::controls_index::SPEED);
@@ -254,7 +251,7 @@ impl Studio {
             CursorIcon::Grab
         };
         response.on_hover_cursor(cursor).on_hover_text(
-            "Drag to orbit · Right-drag, Shift-drag or scroll to zoom · Double-click for Cinema",
+            "Drag to orbit · Right-drag, Shift-drag or scroll to zoom · Ctrl+wheel scales the editor · Double-click for Cinema",
         );
         if (primary || secondary) && delta != Vec2::ZERO || wheel != 0. {
             if stage.is_none() {
@@ -557,7 +554,7 @@ impl Studio {
         ui.horizontal(|ui| {
             let label = ui.label("Key");
             if ui
-                .number(DragValue::new(&mut number).range(1..=len))
+                .dial(&mut number, 1..=len, 1.)
                 .on_hover_text("Choose a camera key by its position on the path.")
                 .labelled_by(label.id)
                 .changed()
@@ -578,7 +575,7 @@ impl Studio {
         ui.horizontal(|ui| {
             let l = ui.label("Source frame");
             if ui
-                .number(DragValue::new(&mut at).range(0..=n - 1))
+                .dial(&mut at, 0..=n - 1, 1.)
                 .on_hover_text("Move the selected camera position to a different frame.")
                 .labelled_by(l.id)
                 .changed()

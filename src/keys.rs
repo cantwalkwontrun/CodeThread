@@ -1,5 +1,12 @@
 use super::*;
-const ACTIONS: [(&str, &str); 17] = [
+fn dialog_action(i: usize) -> bool {
+    matches!(i, SAVE | SAVE_CURRENT | KEEP | DISCARD)
+}
+pub(super) const SAVE: usize = 17;
+pub(super) const DISCARD: usize = 18;
+pub(super) const SAVE_CURRENT: usize = 19;
+pub(super) const KEEP: usize = 20;
+const ACTIONS: [(&str, &str); 21] = [
     ("Play or pause", "Space"),
     ("Stop", "Home"),
     ("Previous frame", "Left"),
@@ -17,6 +24,10 @@ const ACTIONS: [(&str, &str); 17] = [
     ("Queue", "Ctrl+Q"),
     ("Shortcuts", "F1"),
     ("Toggle effects", "Ctrl+E"),
+    ("Save scene or preview", "Alt+S"),
+    ("Discard changes", "Alt+D"),
+    ("Save current scene", "Alt+U"),
+    ("Keep for restart", "Alt+K"),
 ];
 // IDs are persisted independently of labels and command order.
 const IDS: [&str; ACTIONS.len()] = [
@@ -37,6 +48,10 @@ const IDS: [&str; ACTIONS.len()] = [
     "queue",
     "shortcuts",
     "effects",
+    "confirm_save",
+    "confirm_discard",
+    "confirm_current",
+    "confirm_keep",
 ];
 #[derive(Clone)]
 pub(super) struct Keys([String; ACTIONS.len()]);
@@ -131,7 +146,7 @@ impl Keys {
         self.0[id] = ch;
         Ok(())
     }
-    fn action(&self, key: Key, m: Modifiers) -> Option<usize> {
+    pub(super) fn action(&self, key: Key, m: Modifiers) -> Option<usize> {
         let ch = chord(key, m);
         self.0.iter().position(|c| *c == ch)
     }
@@ -188,6 +203,11 @@ impl Studio {
             self.save_keys();
         }
         for (i, (name, _)) in ACTIONS.iter().enumerate() {
+            if i == SAVE {
+                ui.separator();
+                ui.strong("Unsaved changes dialog");
+                ui.label("Esc cancels. Use Tab or arrow keys to move, then Enter or Space to choose. Use Alt or Ctrl for dialog shortcuts.");
+            }
             ui.push_id(i, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let command = ui.label(*name);
@@ -257,6 +277,15 @@ impl Studio {
                     self.note(Ok("Shortcut unchanged".into()));
                     return;
                 }
+                if dialog_action(i)
+                    && (!(m.alt || m.ctrl || m.command) || local_key(k, m) || (m.alt && m.ctrl))
+                {
+                    self.note(Err(
+                        "For a dialog shortcut, use Alt or Ctrl with a letter or function key."
+                            .into(),
+                    ));
+                    return;
+                }
                 if matches!(k, Key::Tab | Key::Enter)
                     || m.alt && matches!(k, Key::F4 | Key::Backspace)
                     || m.mac_cmd
@@ -291,7 +320,7 @@ impl Studio {
                     self.prefs
                         .keys
                         .action(*key, *modifiers)
-                        .filter(|a| !repeat || matches!(a, 2 | 3))
+                        .filter(|a| !dialog_action(*a) && (!repeat || matches!(a, 2 | 3)))
                 } else {
                     None
                 }

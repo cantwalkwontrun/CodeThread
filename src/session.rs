@@ -1,4 +1,6 @@
 use super::*;
+// Escape is always available, even when all configurable bindings are cleared.
+const CANCEL: usize = usize::MAX;
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
@@ -477,11 +479,7 @@ impl Studio {
             self.navigate(Page::Output);
             return;
         }
-        let title = if Self::saved_names(&self.scene)
-            + Self::saved_names(&self.scene)
-            + self.scene.finish.labels.retained()
-            > 0
-        {
+        let title = if Self::saved_names(&self.scene) + self.scene.finish.labels.retained() > 0 {
             "Save scene · Includes source labels and custom names. Review before sharing."
         } else {
             "Save editable scene"
@@ -548,12 +546,203 @@ impl Studio {
             }
         }
     }
+    fn confirm_buttons(&self, ui: &mut Ui, pending: bool, installing: bool) -> Option<usize> {
+        let mut buttons = Vec::with_capacity(4);
+        let mut add = |id: usize, label: &str, hint: &str, enabled: bool| {
+            let shortcut = if id == CANCEL {
+                "Esc"
+            } else {
+                self.prefs.keys.name(id)
+            };
+            let primary = id == keys::SAVE;
+            let destructive = id == keys::DISCARD;
+            let ink = if primary {
+                Color32::from_gray(24)
+            } else {
+                Color32::WHITE
+            };
+            let text = RichText::new(label).strong().color(ink);
+            let key = RichText::new(shortcut).small().color(ink);
+            if destructive && ui.available_width() > 230. {
+                ui.add_space(20.);
+            }
+            let button = if destructive {
+                Button::new((Icon::Trash.atom(), text, key))
+                    .fill(Color32::from_rgb(151, 46, 48))
+                    .stroke(if self.prefs.contrast {
+                        Stroke::new(2., Color32::WHITE)
+                    } else {
+                        Stroke::new(1., Color32::from_rgb(240, 137, 132))
+                    })
+            } else {
+                Button::new((text, key)).fill(Color32::from_gray(if primary { 232 } else { 66 }))
+            };
+            let r = ui
+                .add_enabled(
+                    enabled,
+                    button.corner_radius(6).gap(8.).min_size(vec2(80., 36.)),
+                )
+                .on_hover_text(hint)
+                .on_disabled_hover_text(hint);
+            ui.ctx().accesskit_node_builder(r.id, |node| {
+                node.set_label(label.to_owned());
+                node.set_description(hint.to_owned());
+                if !shortcut.is_empty() {
+                    node.set_keyboard_shortcut(shortcut.to_owned());
+                }
+            });
+            if enabled {
+                buttons.push((id, r));
+            }
+        };
+        if self.take.is_none() {
+            add(
+                keys::SAVE,
+                if pending {
+                    "Save preview…"
+                } else {
+                    "Save as…"
+                },
+                "Save to a scene file before continuing.",
+                self.rate_error.is_none() && !self.stale_import(),
+            );
+            if pending {
+                add(
+                    keys::SAVE_CURRENT,
+                    "Save current…",
+                    "Save the current scene without the import preview.",
+                    self.rate_error.is_none(),
+                );
+            }
+        }
+        add(
+            CANCEL,
+            "Cancel",
+            "Return to editing and keep your work.",
+            true,
+        );
+        if installing {
+            add(
+                keys::KEEP,
+                "Keep for restart",
+                "Restore unsaved edits after updating without overwriting your original file.",
+                true,
+            );
+        } else {
+            add(
+                keys::DISCARD,
+                "Discard changes",
+                if pending {
+                    "Discard both your edits and the import preview. This cannot be undone."
+                } else {
+                    "Discard unsaved edits. This cannot be undone."
+                },
+                true,
+            );
+        }
+        // Right-aligned footer creates the buttons in reverse reading order.
+        buttons.reverse();
+        ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+            let mut children = node.children().to_vec();
+            children.reverse();
+            node.set_children(children);
+        });
+        let prior = ui.memory(|m| {
+            buttons
+                .iter()
+                .position(|(_, r)| m.had_focus_last_frame(r.id))
+        });
+        let cancel = buttons.iter().position(|(id, _)| *id == CANCEL).unwrap();
+        let mut target = buttons
+            .iter()
+            .position(|(_, r)| ui.memory(|m| m.has_focus(r.id)))
+            .unwrap_or(cancel);
+        let mut choice = buttons.iter().find(|(_, r)| r.clicked()).map(|(id, _)| *id);
+        // egui synthesizes clicks against the old focus. Resolve activation
+        // in event order so a fast Tab + Enter cannot hit the previous action.
+        if ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)) {
+            choice = None;
+        }
+        let mut current = prior.unwrap_or(cancel);
+        if prior.is_some() && ui.input(|i| i.focused) && !Popup::is_any_open(ui.ctx()) {
+            ui.input(|i| {
+                for e in &i.events {
+                    let Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } = e
+                    else {
+                        continue;
+                    };
+                    let reverse = match key {
+                        Key::Enter | Key::Space if modifiers.is_none() => {
+                            choice = Some(buttons[current].0);
+                            break;
+                        }
+                        Key::Tab => modifiers.shift,
+                        Key::ArrowLeft | Key::ArrowUp => true,
+                        Key::ArrowRight | Key::ArrowDown => false,
+                        _ => {
+                            if (modifiers.alt || modifiers.command || modifiers.ctrl)
+                                && !(modifiers.ctrl && modifiers.alt)
+                                && let Some(id) = self.prefs.keys.action(*key, *modifiers)
+                                && buttons.iter().any(|(b, _)| *b == id)
+                            {
+                                choice = Some(id);
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
+                    target =
+                        (current + if reverse { buttons.len() - 1 } else { 1 }) % buttons.len();
+                    current = target;
+                }
+            });
+        }
+        let focus = &buttons[target].1;
+        if !ui.memory(|m| m.has_focus(focus.id)) {
+            focus.request_focus();
+            ui.ctx().request_repaint();
+            focus.scroll_to_me(None);
+        }
+        for (_, r) in &buttons {
+            if r.id == focus.id || r.hovered() {
+                let selected = r.id == focus.id;
+                ui.painter().rect_stroke(
+                    r.rect.expand(2.),
+                    8.,
+                    Stroke::new(
+                        if selected { 2. } else { 1. },
+                        Color32::from_gray(if selected { 248 } else { 175 }),
+                    ),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+        choice
+    }
+
     pub(super) fn dialogs(&mut self, ctx: &Context) {
         if self.confirm.is_some() {
+            // The right-to-left footer is drawn in reverse tab order. Handle
+            // navigation once, before egui can queue its own Shift+Tab target.
+            ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+            let return_to = Id::unique("confirm-return-focus");
+            let previous = ctx.memory(|m| m.focused());
+            ctx.data_mut(|d| {
+                d.get_temp_mut_or_insert_with::<Option<Id>>(return_to, || previous);
+            });
+            let mut choice = None;
+            let mut heading = String::new();
             let m = dialogue(
                 ctx,
                 Id::unique("unsaved"),
-                if self.pending.is_some() { 540. } else { 410. },
+                if self.pending.is_some() { 705. } else { 515. },
                 |ui| {
                     let name = self
                         .current_path
@@ -563,12 +752,16 @@ impl Studio {
                         .unwrap_or("Untitled");
                     let installing = matches!(self.confirm, Some(Action::Install(_)));
                     let pending = self.pending.is_some();
-                    let title = if pending {
+                    heading = if pending {
                         "Which scene do you want to save?".to_owned()
                     } else {
                         format!("Save changes to “{name}”?")
                     };
-                    ui.add(Label::new(RichText::new(title).heading().strong()).wrap());
+                    let title =
+                        ui.add(Label::new(RichText::new(&heading).heading().strong()).wrap());
+                    // The alert already announces this title when focus enters it.
+                    ui.ctx()
+                        .accesskit_node_builder(title.id, |node| node.set_hidden());
                     if !pending {
                         ui.label(match &self.confirm {
                         Some(Action::Open(_)) => "Opening another scene without saving will discard your edits.",
@@ -605,70 +798,54 @@ impl Studio {
                         );
                     }
                     dialog_footer(ui, |ui| {
-                        if self.take.is_none() {
-                            let save = if pending {
-                                "Save preview…"
-                            } else {
-                                "Save as…"
-                            };
-                            if ui
-                                .add_enabled(
-                                    self.rate_error.is_none() && !self.stale_import(),
-                                    dialog_primary(save),
-                                )
-                                .on_hover_text("Save to a scene file before continuing.")
-                                .clicked()
-                            {
-                                let a = self.confirm.take();
-                                self.save_scene(ctx, a);
-                            }
-                            if pending
-                                && ui
-                                    .add_enabled(
-                                        self.rate_error.is_none(),
-                                        dialog_secondary("Save current…"),
-                                    )
-                                    .on_hover_text(
-                                        "Save the current scene without the import preview.",
-                                    )
-                                    .clicked()
-                            {
-                                let a = self.confirm.take();
-                                self.save_choice(ctx, a, false);
-                            }
-                        }
-                        if ui
-                            .add(dialog_secondary("Cancel"))
-                            .on_hover_text("Return to editing without discarding your work.")
-                            .clicked()
-                        {
-                            self.confirm = None;
-                        }
-                        let (button, hint) = if installing {
-                            (
-                                dialog_secondary("Keep for restart"),
-                                "Restore these unsaved edits without overwriting your original file.",
-                            )
-                        } else {
-                            (
-                                Button::new(
-                                    RichText::new("Discard changes")
-                                        .color(Color32::from_rgb(245, 176, 167)),
-                                )
-                                .corner_radius(6),
-                                "Continue without saving the edits in this window.",
-                            )
-                        };
-                        if ui.add(button).on_hover_text(hint).clicked()
-                            && let Some(a) = self.confirm.take()
-                        {
-                            self.proceed(ctx, a);
-                        }
+                        choice = self.confirm_buttons(ui, pending, installing);
                     });
                 },
             );
-            if m.should_close() {
+            // The area owns the buttons. Its move response is a separate sibling.
+            ctx.accesskit_node_builder(Id::unique("unsaved"), |node| {
+                node.set_role(Role::AlertDialog);
+                node.set_modal();
+                node.set_label(heading);
+            });
+            let cancel = m.should_close() || choice == Some(CANCEL);
+            let saving = matches!(choice, Some(keys::SAVE | keys::SAVE_CURRENT));
+            if cancel || choice.is_some() {
+                let previous = ctx
+                    .data_mut(|d| {
+                        if saving && !cancel {
+                            None
+                        } else {
+                            d.remove_temp::<Option<Id>>(return_to)
+                        }
+                    })
+                    .flatten();
+                ctx.memory_mut(|memory| {
+                    if let Some(id) = memory.focused() {
+                        memory.surrender_focus(id);
+                    }
+                    if cancel && let Some(id) = previous {
+                        memory.request_focus(id);
+                    }
+                });
+            }
+            if cancel {
                 self.confirm = None;
+            } else if let Some(id) = choice {
+                let action = self.confirm.take();
+                match id {
+                    keys::SAVE => self.save_scene(ctx, action),
+                    keys::SAVE_CURRENT => self.save_choice(ctx, action, false),
+                    keys::DISCARD | keys::KEEP => {
+                        if let Some(a) = action {
+                            self.proceed(ctx, a);
+                        }
+                    }
+                    _ => self.confirm = action,
+                }
+                if saving && self.confirm.is_none() {
+                    ctx.data_mut(|d| d.remove::<Option<Id>>(return_to));
+                }
             }
             self.last = None;
         }
@@ -1176,6 +1353,7 @@ fn close_dialogue_spacing_and_status() {
             studio,
         );
     h.run();
+    assert!(h.get_by_label("Cancel").is_focused());
     let discard = h.get_by_label("Discard changes").rect();
     let cancel = h.get_by_label("Cancel").rect();
     assert!(cancel.right() <= 640. && cancel.bottom() <= 360.);
@@ -1263,4 +1441,159 @@ fn failed_preview_save_preserves_both_scenes() {
         export::load(&dest).unwrap().workflow.profile,
         preview.workflow.profile
     );
+}
+
+#[test]
+fn confirm_shortcuts() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let app = Studio::new().unwrap();
+    let mut h = Harness::builder()
+        .with_context_setup(theme)
+        .with_size(vec2(640., 360.))
+        .with_accessibility_check(true)
+        .build_ui_state(|ui, a: &mut Studio| a.dialogs(ui.ctx()), app);
+    for (k, m) in [
+        (Key::Enter, Modifiers::NONE),
+        (Key::Space, Modifiers::NONE),
+        (Key::Escape, Modifiers::NONE),
+    ] {
+        h.state_mut().confirm = Some(Action::Exit);
+        h.run();
+        assert!(h.get_by_label("Cancel").is_focused());
+        let dialog = h.get_by_role(Role::AlertDialog);
+        assert!(dialog.accesskit_node().is_modal());
+        assert!(dialog.get_by_label("Cancel").is_focused());
+        assert!(
+            h.get_by_label("Discard changes")
+                .accesskit_node()
+                .description()
+                .unwrap()
+                .contains("cannot be undone")
+        );
+        h.key_press_modifiers(m, k);
+        h.run();
+        assert!(h.state().confirm.is_none() && !h.state().committed_exit);
+    }
+    h.state_mut().confirm = Some(Action::Exit);
+    // Harness key_press sends modifier changes in a separate frame.
+    let key_event = |key, modifiers, pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    h.input_mut().events.extend([
+        key_event(Key::D, Modifiers::ALT, true),
+        key_event(Key::D, Modifiers::ALT, false),
+    ]);
+    h.run();
+    assert!(h.state().confirm.is_some() && !h.state().committed_exit);
+    for _ in 0..2 {
+        h.input_mut().events.extend([
+            key_event(Key::Tab, Modifiers::NONE, true),
+            key_event(Key::Tab, Modifiers::NONE, false),
+        ]);
+    }
+    h.run();
+    assert!(h.get_by_label("Discard changes").is_focused());
+    for key in [Key::Tab, Key::Enter] {
+        h.input_mut().events.extend([
+            key_event(key, Modifiers::NONE, true),
+            key_event(key, Modifiers::NONE, false),
+        ]);
+    }
+    h.run();
+    assert!(h.state().confirm.is_none() && !h.state().committed_exit);
+    h.state_mut().confirm = Some(Action::Exit);
+    h.run();
+    for (key, m, label) in [
+        (Key::Tab, Modifiers::NONE, "Save as…"),
+        (Key::Tab, Modifiers::NONE, "Discard changes"),
+        (Key::Tab, Modifiers::SHIFT, "Save as…"),
+        (Key::ArrowLeft, Modifiers::NONE, "Cancel"),
+        (Key::ArrowRight, Modifiers::NONE, "Save as…"),
+    ] {
+        h.key_press_modifiers(m, key);
+        h.run();
+        assert!(
+            h.get_by_label(label).is_focused(),
+            "expected {label} for {key:?} {m:?}"
+        );
+    }
+    h.state_mut().prefs.keys = serde_json::from_str(r#"{"confirm_discard":"Alt+X"}"#).unwrap();
+    h.key_press_modifiers(Modifiers::ALT, Key::D);
+    h.run();
+    assert!(h.state().confirm.is_some());
+    h.key_press_modifiers(Modifiers::ALT, Key::X);
+    h.run();
+    assert!(h.state().committed_exit && h.state().confirm.is_none());
+}
+
+#[test]
+fn confirm_shortcuts_skip_unavailable_actions() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let mut app = Studio::new().unwrap();
+    app.confirm = Some(Action::Exit);
+    app.rate_error = Some("Invalid rate".into());
+    app.pending = Some(activity::from_text("fn preview(){}").unwrap());
+    let mut h = Harness::builder()
+        .with_context_setup(theme)
+        .with_size(vec2(490., 430.))
+        .build_ui_state(|ui, a: &mut Studio| a.dialogs(ui.ctx()), app);
+    h.run();
+    for key in [Key::S, Key::U, Key::K] {
+        h.key_press_modifiers(Modifiers::ALT, key);
+        h.run();
+        assert!(h.state().confirm.is_some());
+    }
+    h.key_press(Key::Tab);
+    h.run();
+    assert!(h.get_by_label("Discard changes").is_focused());
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(
+        h.state().confirm.is_none() && h.state().pending.is_some() && !h.state().committed_exit
+    );
+}
+
+#[test]
+fn confirm_shortcuts_update_is_non_destructive() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let mut app = Studio::new().unwrap();
+    app.prefs.large = true;
+    app.prefs.contrast = true;
+    let mut h = Harness::builder()
+        .with_size(vec2(560., 300.))
+        .with_context_setup(|ctx| {
+            theme(ctx);
+            Preferences {
+                large: true,
+                contrast: true,
+                ..Default::default()
+            }
+            .apply(ctx);
+        })
+        .build_ui_state(
+            |ui, state: &mut (Studio, Option<usize>)| {
+                dialog_footer(ui, |ui| {
+                    if let Some(action) = state.0.confirm_buttons(ui, false, true) {
+                        state.1 = Some(action);
+                    }
+                });
+            },
+            (app, None),
+        );
+    h.run();
+    assert!(h.query_by_label("Discard changes").is_none());
+    assert!(h.get_by_label("Cancel").is_focused());
+    h.key_press_modifiers(Modifiers::ALT, Key::D);
+    h.run();
+    assert!(h.state().1.is_none());
+    h.key_press_modifiers(Modifiers::ALT, Key::K);
+    h.run();
+    assert_eq!(h.state().1, Some(keys::KEEP));
 }

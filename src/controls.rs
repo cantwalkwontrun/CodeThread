@@ -591,7 +591,7 @@ impl Studio {
             ui.horizontal_wrapped(|ui|{
                 if ui.add(Icon::Back.action("Previous event")).on_hover_text("Select the preceding recorded event.").clicked(){self.selected_event=self.selected_event.saturating_sub(1);seek=true;}
                 let mut index=self.selected_event+1;
-                if ui.number(DragValue::new(&mut index).range(1..=last+1)).on_hover_text("Enter the event number to pause and jump to its recorded time.").changed(){self.selected_event=index-1;seek=true;}
+                if ui.dial(&mut index,1..=last+1,1.).on_hover_text("Enter the event number to pause and jump to its recorded time.").changed(){self.selected_event=index-1;seek=true;}
                 ui.label(format!("/ {}",last+1));
                 if ui.add(Icon::Next.action("Next event")).on_hover_text("Select the next recorded event.").clicked(){self.selected_event=(self.selected_event+1).min(last);seek=true;}
                 if ui.button("Locate").on_hover_text("Jump to the selected event on the timeline.").clicked(){seek=true;}
@@ -662,14 +662,14 @@ impl Studio {
             ui.horizontal_wrapped(|ui| {
                 let l = ui.label(crate::studio::controls_index::WIDTH);
                 reveal(
-                    &ui.number(DragValue::new(&mut s.width).range(64..=32768).speed(2.))
+                    &ui.dial(&mut s.width, 64..=32768, 2.)
                         .on_hover_text("Set the exported image width in pixels.")
                         .labelled_by(l.id),
                     crate::studio::controls_index::WIDTH,
                 );
                 let l = ui.label(crate::studio::controls_index::HEIGHT);
                 reveal(
-                    &ui.number(DragValue::new(&mut s.height).range(64..=32768).speed(2.))
+                    &ui.dial(&mut s.height, 64..=32768, 2.)
                         .on_hover_text("Set the exported image height in pixels.")
                         .labelled_by(l.id),
                     crate::studio::controls_index::HEIGHT,
@@ -711,6 +711,19 @@ impl Studio {
                     .labelled_by(l.id)
                     .on_hover_text("Enter a rate or fraction such as 30000/1001");
                 reveal(&edit, crate::studio::controls_index::FPS);
+                if self.rate_error.is_none() && !edit.changed() {
+                    let ticks = wheel::steps(ui, &edit, false);
+                    if ticks != 0. {
+                        let fps = if ticks > 0. {
+                            s.rate().floor()
+                        } else {
+                            s.rate().ceil()
+                        };
+                        self.rate = (fps + ticks).clamp(1., 1000.).to_string();
+                        self.rate_error = s.set_rate(&self.rate).err();
+                        ui.ctx().request_repaint();
+                    }
+                }
                 ComboBox::from_id_salt("rates")
                     .width(38.)
                     .selected_text("")
@@ -782,14 +795,14 @@ impl Studio {
             ui.horizontal_wrapped(|ui| {
                 let l = ui.label(crate::studio::controls_index::SECONDS);
                 reveal(
-                    &ui.number(DragValue::new(&mut s.seconds).range(1..=3600))
+                    &ui.dial(&mut s.seconds, 1..=3600, 1.)
                         .on_hover_text("Set the duration of one animation cycle in seconds.")
                         .labelled_by(l.id),
                     crate::studio::controls_index::SECONDS,
                 );
                 let l = ui.label(crate::studio::controls_index::LOOPS);
                 reveal(
-                    &ui.number(DragValue::new(&mut s.repeats).range(1..=100))
+                    &ui.dial(&mut s.repeats, 1..=100, 1.)
                         .on_hover_text(
                             "Repeat the same cycle this many times in the exported movie.",
                         )

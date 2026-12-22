@@ -1,4 +1,4 @@
-//! Original 16-unit line icons. Atoms inherit the adjacent text's state and DPI.
+//! Original line icons. Atoms inherit the adjacent text's state and DPI.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -56,6 +56,33 @@ pub(crate) enum Icon {
     Play,
 }
 
+// Keep the shackle rigid. The fixed leg rises from the left socket and
+// the free leg swings through half a turn around it.
+fn shackle(body: Rect, closed: bool) -> Vec<Pos2> {
+    let radius = body.width() * 0.30;
+    let hinge = body.center().x - radius;
+    let direction = if closed { 1. } else { -1. };
+    let lift = if closed { 0. } else { radius * 0.48 };
+    let top = body.top() - radius - lift;
+    let mut path = Vec::with_capacity(15);
+    path.push(pos2(hinge, body.top()));
+    for i in 0..=12 {
+        let angle = std::f32::consts::PI * i as f32 / 12.;
+        path.push(pos2(
+            hinge + direction * radius * (1. - angle.cos()),
+            top - radius * angle.sin(),
+        ));
+    }
+    path.push(pos2(hinge + direction * radius * 2., body.top() - lift));
+    path
+}
+
+pub(crate) fn padlock(p: &Painter, body: Rect, closed: bool, stroke: Stroke) {
+    p.add(egui::Shape::line(shackle(body, closed), stroke));
+    p.rect_stroke(body, 1.5, stroke, StrokeKind::Middle);
+    p.circle_filled(body.center(), body.width() * 0.11, stroke.color);
+}
+
 impl Icon {
     pub(super) fn tab(page: Page) -> Self {
         match page {
@@ -74,7 +101,11 @@ impl Icon {
         }
     }
     pub(crate) fn atom(self) -> Atom<'static> {
-        Atom::paint(Vec2::splat(16.), move |ui, args| {
+        let size = match self {
+            Self::ShapeLock(_) | Self::MotionLock(_) => vec2(20., 18.),
+            _ => Vec2::splat(16.),
+        };
+        Atom::paint(size, move |ui, args| {
             self.draw(ui.painter(), args.rect, args.fallback_text_color)
         })
     }
@@ -144,23 +175,35 @@ impl Icon {
         };
         use self::Icon::*;
         match self {
-            ShapeLock(lock) | MotionLock(lock) => {
+            ShapeLock(closed) | MotionLock(closed) => {
+                // Leave clear space around the foreground lock on every theme.
+                let origin = r.center() - vec2(9., 8.);
+                let at = |x, y| origin + vec2(x, y);
                 if matches!(self, ShapeLock(_)) {
-                    line(&[(8, 9), (1, 9), (1, 3), (4, 1), (8, 3), (8, 5)]);
-                    line(&[(1, 3), (4, 5), (8, 3)]);
-                    line(&[(4, 5), (4, 9)]);
+                    let bottom = if closed { 7.5 } else { 4. };
+                    p.add(egui::Shape::line(
+                        vec![
+                            at(bottom, 9.),
+                            at(0., 9.),
+                            at(0., 0.),
+                            at(9., 0.),
+                            at(9., if closed { 4. } else { 2. }),
+                        ],
+                        stroke,
+                    ));
                 } else {
-                    line(&[(1, 2), (4, 2)]);
-                    line(&[(1, 8), (4, 8)]);
-                    line(&[(1, 5), (9, 5), (6, 2)]);
-                    line(&[(9, 5), (6, 8)]);
+                    p.line_segment([at(0., 2.5), at(7., 2.5)], stroke);
+                    p.add(egui::Shape::line(
+                        vec![at(4., -0.5), at(7., 2.5), at(4., 5.5)],
+                        stroke,
+                    ));
                 }
-                rect(8, 10, 15, 15);
-                if lock {
-                    line(&[(10, 10), (10, 8), (11, 7), (13, 7), (14, 8), (14, 10)]);
-                } else {
-                    line(&[(14, 10), (14, 7), (13, 6), (11, 6), (10, 7)]);
-                }
+                padlock(
+                    p,
+                    Rect::from_center_size(at(14., 13.), vec2(8., 6.)),
+                    closed,
+                    stroke,
+                );
             }
             Form => {
                 rect(1, 1, 10, 10);
@@ -409,5 +452,60 @@ impl Icon {
             }
             Play => line(&[(4, 2), (14, 8), (4, 14), (4, 2)]),
         }
+    }
+}
+
+#[test]
+fn lock_glyphs() {
+    for width in [8., 11.] {
+        let body = Rect::from_center_size(pos2(12., 12.), vec2(width, 8.));
+        let closed = shackle(body, true);
+        let open = shackle(body, false);
+        assert_eq!(closed[0], open[0]);
+        assert!(open.last().unwrap().x < body.left() && open.last().unwrap().y < body.top());
+        for (i, point) in closed.iter().enumerate() {
+            let opposite = closed[closed.len() - 1 - i];
+            assert!((point.x + opposite.x - 2. * body.center().x).abs() < 0.001);
+            assert!((point.y - opposite.y).abs() < 0.001);
+            assert!((open[i].x + point.x - 2. * closed[0].x).abs() < 0.001);
+        }
+    }
+    if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(224., 48.))
+            .with_context_setup(theme)
+            .wgpu()
+            .build_ui(|ui| {
+                for (i, closed) in [true, false].into_iter().enumerate() {
+                    let x = 32. + 112. * i as f32;
+                    padlock(
+                        ui.painter(),
+                        Rect::from_center_size(pos2(x, 27.), vec2(11., 8.)),
+                        closed,
+                        Stroke::new(1.5, Color32::WHITE),
+                    );
+                    for (dx, icon) in [
+                        (32., Icon::ShapeLock(closed)),
+                        (64., Icon::MotionLock(closed)),
+                    ] {
+                        icon.draw(
+                            ui.painter(),
+                            Rect::from_center_size(pos2(x + dx, 24.), vec2(20., 18.)),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+            });
+        h.run();
+        let mut png = png::Encoder::new(
+            std::fs::File::create(PathBuf::from(dir).join("locks.png")).unwrap(),
+            224,
+            48,
+        );
+        png.set_color(png::ColorType::Rgba);
+        png.write_header()
+            .unwrap()
+            .write_image_data(&h.render().unwrap())
+            .unwrap();
     }
 }
