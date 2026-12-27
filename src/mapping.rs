@@ -498,6 +498,43 @@ pub fn visual_duration(p: &Pulse, s: &Scene) -> f32 {
         .max(2. * (1. + s.animation.ramp.abs()) / s.count() as f32)
         .min(1.)
 }
+/// Continuous playback interval in seconds. Unwrap across the loop seam
+/// before reversing, so a full-loop event still has a nonzero duration.
+pub fn playback_interval(s: &Scene, start: f32, duration: f32) -> (f64, f64) {
+    let unwarp = |t: f64| t.floor() + s.animation.inverse(t.rem_euclid(1.));
+    let a = unwarp(f64::from(start));
+    let b = unwarp(f64::from(start) + f64::from(duration));
+    let first = if s.reverse { -b } else { a };
+    (first.rem_euclid(1.) * s.period(), (b - a) * s.period())
+}
+
+#[test]
+fn playback_intervals_follow_ramp_reverse_and_wrap() {
+    let mut s = Scene::default();
+    for ramp in [0., 0.65, -0.7] {
+        s.animation.ramp = ramp;
+        for reverse in [true, false] {
+            s.reverse = reverse;
+            for (start, length) in [(0.25, 0.125), (0.875, 0.25), (0.25, 1.)] {
+                let (t, d) = playback_interval(&s, start, length);
+                assert!(d > 0. && d <= s.period() + 1e-8);
+                let (first, last) = if reverse {
+                    (start + length, start)
+                } else {
+                    (start, start + length)
+                };
+                for (time, expected) in [(t, first), (t + d, last)] {
+                    let phase = s.phase_fraction(time * s.rate());
+                    let error = (phase - f64::from(expected)).abs();
+                    assert!((error - error.round()).abs() < 1e-8);
+                }
+                if length == 1. {
+                    assert!((d - s.period()).abs() < 1e-8);
+                }
+            }
+        }
+    }
+}
 pub fn locate(p: &Pulse, s: &Scene) -> u32 {
     let n = s.count();
     let middle = p.start as f64 + visual_duration(p, s) as f64 * 0.5;

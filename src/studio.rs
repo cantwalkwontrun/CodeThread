@@ -128,7 +128,18 @@ impl NumericUi for Ui {
         configure: impl for<'a> FnOnce(Slider<'a>) -> Slider<'a>,
     ) -> Response {
         let step = wheel::step(&range);
+        // Inset slider visuals without shrinking the drag area or changing rail travel.
+        // egui extends the fill past the thumb centre by the corner radius.
+        let rail_radius =
+            CornerRadius::same((self.spacing().slider_rail_height * 0.5).round() as u8);
+        let w = &mut self.visuals_mut().widgets;
+        let original = w.clone();
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            state.corner_radius = rail_radius;
+            state.expansion -= 2.;
+        }
         let r = self.number(configure(Slider::new(v, range.clone())));
+        self.visuals_mut().widgets = original;
         wheel::adjust(self, r, v, range, step)
     }
     fn number(&mut self, widget: impl Widget) -> Response {
@@ -144,6 +155,45 @@ impl NumericUi for Ui {
             });
         }
         response
+    }
+}
+
+#[test]
+fn slider_fill_ends_inside_thumb() {
+    let ctx = Context::default();
+    theme(&ctx);
+    for strong in [false, true] {
+        for mut value in [0, 35, 50, 80, 100] {
+            let mut accent = Color32::TRANSPARENT;
+            let out = ctx.run_ui(Default::default(), |ui| {
+                control_contrast(ui.style_mut(), strong);
+                accent = ui.visuals().selection.bg_fill;
+                ui.spacing_mut().slider_width = 71.;
+                ui.slide(&mut value, 0..=100, |s| s.show_value(false));
+            });
+            let fill = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == accent => Some(r.rect),
+                    _ => None,
+                })
+                .expect("slider fill");
+            let thumb = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Circle(c) => Some(c),
+                    _ => None,
+                })
+                .expect("slider thumb");
+            let overhang = fill.right() - thumb.center.x;
+            assert!(
+                overhang >= 0. && overhang.hypot(fill.height() / 2.) <= thumb.radius,
+                "at {value}% fill extends {overhang}pt past centre, radius {}pt",
+                thumb.radius
+            );
+        }
     }
 }
 
@@ -803,6 +853,7 @@ impl PreviewWorker {
     }
 }
 struct Studio {
+    rotation_plot: transport::RotationPlot,
     desk: desk::Desk,
     capture: Option<usize>,
     batch: crate::batch::Batch,
@@ -859,6 +910,7 @@ struct Studio {
     preview_size: Vec2,
     preview_pixels: Vec2,
     drag_preview: bool,
+    zoom_motion: Option<motion::ZoomMotion>,
     playing: bool,
     preview_rate: f64,
     cinema: bool,
@@ -1126,9 +1178,11 @@ impl Locks {
             .height()
             .max(ui.spacing().interact_size.y);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        // Stacked properties keep their actions beside the bottom control.
+        let action_height = height.min(ui.spacing().interact_size.y);
         let action_rect = Rect::from_min_size(
-            pos2(area.right() + gap, row.top()),
-            vec2(Self::ACTION_WIDTH, height),
+            pos2(area.right() + gap, row.bottom() - action_height),
+            vec2(Self::ACTION_WIDTH, action_height),
         );
         ui.new_child(
             UiBuilder::new()
@@ -1216,6 +1270,10 @@ fn slider_columns(ui: &mut Ui) {
     ui.spacing_mut().interact_size.x = number_width;
     ui.spacing_mut().button_padding.x = 3.;
 }
+fn compact_slider(ui: &Ui) -> bool {
+    ui.available_width() < 230.
+        || (ui.text_style_height(&TextStyle::Body) > 16. && ui.available_width() < 380.)
+}
 fn slider_value<T: egui::emath::Numeric>(
     ui: &mut Ui,
     name: &str,
@@ -1225,8 +1283,7 @@ fn slider_value<T: egui::emath::Numeric>(
     channel: Option<usize>,
 ) -> bool {
     let old = *v;
-    let compact = ui.available_width() < 230.
-        || (ui.text_style_height(&TextStyle::Body) > 16. && ui.available_width() < 380.);
+    let compact = compact_slider(ui);
     let row = |ui: &mut Ui| {
         let label_width = if compact {
             ui.available_width()
@@ -1344,6 +1401,7 @@ fn save_named(suffix: &str, filename: &str, title: &str) -> Option<PathBuf> {
 impl Studio {
     fn new() -> Result<Self, String> {
         Ok(Self {
+            rotation_plot: Default::default(),
             #[cfg(windows)]
             tray: None,
             desk: desk::Desk::new(),
@@ -1400,6 +1458,7 @@ impl Studio {
             preview_size: Vec2::ZERO,
             preview_pixels: vec2(1280., 720.),
             drag_preview: false,
+            zoom_motion: None,
             playing: false,
             preview_rate: 1.,
             cinema: false,
@@ -1819,7 +1878,7 @@ impl Studio {
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.cinema));
         ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!self.cinema));
     }
-    fn top(&mut self, ui: &mut Ui) {
+    fn top(&mut self, ui: &mut Ui, workspace_width: f32) {
         if let Some(take) = &self.take {
             ui.heading(take.label());
             return;
@@ -1876,7 +1935,7 @@ impl Studio {
               }).response.on_hover_text("Open, import or save a scene.");
               self.edit_menu(ui);
               self.view_menu(ui);
-              self.window_menu(ui);
+              self.window_menu(ui,workspace_width);
             });
             divider(ui);
             self.workspace_menus(ui);
@@ -1913,7 +1972,9 @@ impl Studio {
                 + 2.;
             let key = self.prefs.keys.name(4);
             let full = format!("Cinema   {key}");
-            let label = if !key.is_empty() && (key.len() <= 12 || ui.max_rect().width() >= 1400.) && actions + button_width(&full) <= ui.available_width()
+            let room = ui.available_width() - actions;
+            let reserve_layout = if room >= button_width("Cinema") + 112. {112.} else {0.};
+            let label = if !key.is_empty() && (key.len() <= 12 || ui.max_rect().width() >= 1400.) && button_width(&full) + reserve_layout <= room
             {
                 full.as_str()
             } else {
@@ -1927,7 +1988,7 @@ impl Studio {
             let spare=ui.available_width()-actions-button_width(label);
             let switch=spare>=112.;
             ui.add_space((spare-if switch{102.}else{0.}).max(0.));
-            if switch { self.layout_switch(ui,ui.max_rect().width()); }
+            if switch { self.layout_switch(ui,workspace_width); }
             if ui
                 .add(Icon::Expand.action(label))
                 .on_hover_text(tip)
@@ -2816,13 +2877,23 @@ impl Studio {
         scene.height = (target.y.round() as u32).max(1);
         scene
     }
+    fn intermediate_zoom(&self, issued: &Scene, target: &Scene) -> bool {
+        if self.zoom_motion.is_none() {
+            return false;
+        }
+        // A slower GPU may finish several UI ticks behind the wheel. Allow only
+        // zoom to differ and keep the exact presented scene for export checks.
+        let mut at_target = issued.clone();
+        at_target.camera.view[2] = target.camera.view[2];
+        at_target == *target
+    }
     fn poll_visible(&mut self, target: &Scene, frame: u32) -> Option<FrameResult> {
         let (reply, elapsed) = self.preview_worker.poll()?;
         let (issued, index) = self.cache.as_ref()?;
         // A playing preview may trail the transport. A paused seek or a
         // source change must never present the previous request as current.
         if !Arc::ptr_eq(&issued.workflow.profile, &target.workflow.profile)
-            || (issued != target && !self.drag_preview)
+            || (issued != target && !self.drag_preview && !self.intermediate_zoom(issued, target))
             || (!self.playing && *index != frame)
         {
             self.cache = None;
@@ -3060,7 +3131,8 @@ impl Studio {
                 before,
                 &self.scene,
                 ui.ctx()
-                    .input(|i| i.pointer.primary_down() || i.pointer.secondary_down()),
+                    .input(|i| i.pointer.primary_down() || i.pointer.secondary_down())
+                    || self.zoom_motion.is_some(),
             );
         }
     }
@@ -3282,14 +3354,14 @@ impl Studio {
             }
             if !self.desk.focus {
                 let margin = Margin::symmetric(10, 2);
+                let width = ui.available_width();
                 Panel::top("header")
                     .exact_size(34.)
                     .frame(Frame::new().fill(CHROME).inner_margin(margin))
                     .show(ui, |ui| {
                         shade(ui, margin);
-                        self.top(ui);
+                        self.top(ui, width);
                     });
-                let width = ui.available_width();
                 let split = width >= 1280. && !self.prefs.single_inspector && self.take.is_none();
                 let hidden = self.prefs.hidden;
                 if hidden.inspector(self.page.left()) && !hidden.inspector(!self.page.left()) {
@@ -3493,6 +3565,15 @@ mod tests {
         assert!(a.presented.is_none());
         push(&mut a, 0);
         assert!(a.poll_visible(&scene, 1).is_none());
+        let mut zoomed = scene.clone();
+        zoomed.camera.view[2] =
+            motion::ZoomMotion::step(&mut a.zoom_motion, scene.camera.view[2], 0.2, 0., false);
+        push(&mut a, 1);
+        assert!(a.poll_visible(&zoomed, 1).unwrap().is_ok());
+        zoomed.exposure += 0.1;
+        push(&mut a, 1);
+        assert!(a.poll_visible(&zoomed, 1).is_none());
+        a.zoom_motion = None;
         push(&mut a, 1);
         assert!(a.poll_visible(&scene, 1).unwrap().is_ok());
         assert_eq!(a.presented, Some(scene.clone()));

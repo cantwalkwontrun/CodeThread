@@ -286,7 +286,9 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
         locks.icon(ui, Field::Fit, "Fit projected strands");
         let fit = ui
             .checkbox(&mut v.auto_frame, crate::studio::controls_index::FIT)
-            .on_hover_text("Reduces magnification only where necessary. Can vary during playback.");
+            .on_hover_text(crate::studio::help::setting(
+                crate::studio::controls_index::FIT,
+            ));
         if fit.changed() {
             v.framing_edited = true;
         }

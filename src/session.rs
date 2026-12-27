@@ -295,6 +295,25 @@ pub(super) enum Action {
 }
 #[derive(PartialEq)]
 pub(super) struct Stamp(usize, project::Options, String, bool, usize, u64);
+fn confirm_caption(label: &str, shortcut: &str) -> String {
+    if shortcut.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label} ({shortcut})")
+    }
+}
+
+#[test]
+fn confirmation_captions_follow_bindings() {
+    assert_eq!(confirm_caption("Discard", "Alt+D"), "Discard (Alt+D)");
+    assert_eq!(confirm_caption("Cancel", "Esc"), "Cancel (Esc)");
+    assert_eq!(
+        confirm_caption("Save as…", "Ctrl+Shift+S"),
+        "Save as… (Ctrl+Shift+S)"
+    );
+    assert_eq!(confirm_caption("Discard", ""), "Discard");
+}
+
 impl Studio {
     pub(super) fn import_options(&self) -> project::Options {
         match self.source_tab {
@@ -562,13 +581,34 @@ impl Studio {
             } else {
                 Color32::WHITE
             };
-            let text = RichText::new(label).strong().color(ink);
-            let key = RichText::new(shortcut).small().color(ink);
-            if destructive && ui.available_width() > 230. {
-                ui.add_space(20.);
+            // A single run keeps both parts on the same baseline at every DPI.
+            let text = RichText::new(confirm_caption(label, shortcut))
+                .strong()
+                .color(ink);
+            let mut width = 80_f32;
+            if destructive {
+                // Reserve the remaining space between Discard and the right-hand actions.
+                let measure = |t: RichText| {
+                    WidgetText::from(t)
+                        .into_galley(
+                            ui,
+                            Some(TextWrapMode::Extend),
+                            f32::INFINITY,
+                            TextStyle::Button,
+                        )
+                        .size()
+                        .x
+                };
+                width =
+                    (measure(text.clone()) + 16. + 8. + 2. * ui.spacing().button_padding.x + 2.)
+                        .ceil();
+                if ui.available_size_before_wrap().x < width {
+                    ui.end_row();
+                }
+                ui.add_space((ui.available_size_before_wrap().x - width).max(0.));
             }
             let button = if destructive {
-                Button::new((Icon::Trash.atom(), text, key))
+                Button::new((Icon::Trash.atom(), text))
                     .fill(Color32::from_rgb(151, 46, 48))
                     .stroke(if self.prefs.contrast {
                         Stroke::new(2., Color32::WHITE)
@@ -576,12 +616,12 @@ impl Studio {
                         Stroke::new(1., Color32::from_rgb(240, 137, 132))
                     })
             } else {
-                Button::new((text, key)).fill(Color32::from_gray(if primary { 232 } else { 66 }))
+                Button::new(text).fill(Color32::from_gray(if primary { 232 } else { 66 }))
             };
             let r = ui
                 .add_enabled(
                     enabled,
-                    button.corner_radius(6).gap(8.).min_size(vec2(80., 36.)),
+                    button.corner_radius(6).gap(8.).min_size(vec2(width, 36.)),
                 )
                 .on_hover_text(hint)
                 .on_disabled_hover_text(hint);
@@ -632,7 +672,7 @@ impl Studio {
         } else {
             add(
                 keys::DISCARD,
-                "Discard changes",
+                "Discard",
                 if pending {
                     "Discard both your edits and the import preview. This cannot be undone."
                 } else {
@@ -1149,7 +1189,7 @@ fn recovery_preserves_opt_out_across_repeated_damage() {
 fn accessible_layout_matrix() {
     use egui_kittest::{Harness, kittest::Queryable};
     let _adapter = crate::gpu::test_adapter();
-    for scale in [1., 1.5, 2.] {
+    for scale in [1., 1.25, 1.5, 2.] {
         let mut app = Studio::new().unwrap();
         app.prefs.large = true;
         app.prefs.contrast = true;
@@ -1169,10 +1209,50 @@ fn accessible_layout_matrix() {
                 .apply(ctx);
             })
             .with_accessibility_check(true)
+            .wgpu()
             .build_ui_state(|ui, app: &mut Studio| app.paint(ui), app);
-        for (width, height) in [(920., 595.), (1320., 810.), (1920., 1080.)] {
-            h.set_size(vec2(width, height));
+        // Harness::build_ui_state adds an 8 point outer margin on each side.
+        for (width, height) in [
+            (920., 595.),
+            (1279., 810.),
+            (1280., 810.),
+            (1320., 810.),
+            (1920., 1080.),
+        ] {
+            h.set_size(vec2(width + 16., height + 16.));
             h.run();
+            // At large text sizes the label stacks above the rail. The lock
+            // and dice must align with the painted rail, not the entire row.
+            let lock_y = h.get_by_label("Lock Filaments").rect().center().y;
+            let img = h.render().unwrap();
+            let accent = Color32::from_rgb(18, 99, 90).to_array();
+            let x = (24. * scale) as u32;
+            let middle = (lock_y * scale).round() as u32;
+            let rows: Vec<_> = (middle - 32..=middle + 32)
+                .filter(|&y| {
+                    img.get_pixel(x, y)
+                        .0
+                        .iter()
+                        .zip(accent)
+                        .all(|(&a, b)| a.abs_diff(b) <= 2)
+                })
+                .collect();
+            assert!(!rows.is_empty(), "No rail at {width} {scale}");
+            let y = (rows[0] + rows[rows.len() - 1] + 1) as f32 / 2.;
+            assert!(
+                (y - lock_y * scale).abs() <= 2.,
+                "lock at {lock_y}, rail at {y}px, {width} {scale}"
+            );
+            if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
+                image::save_buffer(
+                    PathBuf::from(dir).join(format!("matrix-{width}-{scale}.png")),
+                    &img,
+                    img.width(),
+                    img.height(),
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
             let rect = |name: &str| h.get_by_label(name).rect();
             // Long custom chords stay in View and the tooltip on narrower windows.
             let cinema = if width < 1400. {
@@ -1360,11 +1440,15 @@ fn close_dialogue_spacing_and_status() {
         );
     h.run();
     assert!(h.get_by_label("Cancel").is_focused());
-    let discard = h.get_by_label("Discard changes").rect();
+    let discard = h.get_by_label("Discard").rect();
     let cancel = h.get_by_label("Cancel").rect();
     assert!(cancel.right() <= 640. && cancel.bottom() <= 360.);
     let save = h.get_by_label("Save as…").rect();
-    assert!(cancel.left() - discard.right() >= 9.);
+    assert!(cancel.left() - discard.right() >= 40.);
+    assert!(
+        (discard.left() - (640. - save.right())).abs() <= 2.,
+        "{discard:?} {save:?}"
+    );
     assert!(save.left() - cancel.right() >= 9.);
     for button in [cancel, discard] {
         assert_eq!(save.top(), button.top());
@@ -1481,7 +1565,7 @@ fn confirm_shortcuts() {
         assert!(dialog.accesskit_node().is_modal());
         assert!(dialog.get_by_label("Cancel").is_focused());
         assert!(
-            h.get_by_label("Discard changes")
+            h.get_by_label("Discard")
                 .accesskit_node()
                 .description()
                 .unwrap()
@@ -1513,7 +1597,7 @@ fn confirm_shortcuts() {
         ]);
     }
     h.run();
-    assert!(h.get_by_label("Discard changes").is_focused());
+    assert!(h.get_by_label("Discard").is_focused());
     for key in [Key::Tab, Key::Enter] {
         h.input_mut().events.extend([
             key_event(key, Modifiers::NONE, true),
@@ -1526,7 +1610,7 @@ fn confirm_shortcuts() {
     h.run();
     for (key, m, label) in [
         (Key::Tab, Modifiers::NONE, "Save as…"),
-        (Key::Tab, Modifiers::NONE, "Discard changes"),
+        (Key::Tab, Modifiers::NONE, "Discard"),
         (Key::Tab, Modifiers::SHIFT, "Save as…"),
         (Key::ArrowLeft, Modifiers::NONE, "Cancel"),
         (Key::ArrowRight, Modifiers::NONE, "Save as…"),
@@ -1566,7 +1650,7 @@ fn confirm_shortcuts_skip_unavailable_actions() {
     }
     h.key_press(Key::Tab);
     h.run();
-    assert!(h.get_by_label("Discard changes").is_focused());
+    assert!(h.get_by_label("Discard").is_focused());
     h.key_press(Key::Escape);
     h.run();
     assert!(
@@ -1602,7 +1686,7 @@ fn confirm_shortcuts_update_is_non_destructive() {
             (app, None),
         );
     h.run();
-    assert!(h.query_by_label("Discard changes").is_none());
+    assert!(h.query_by_label("Discard").is_none());
     assert!(h.get_by_label("Cancel").is_focused());
     h.key_press_modifiers(Modifiers::ALT, Key::D);
     h.run();

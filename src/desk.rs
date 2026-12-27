@@ -534,6 +534,7 @@ fn smooth(path: &mut Arc<Vec<crate::camera::Key>>) {
 }
 impl Studio {
     pub(super) fn install_edit(&mut self, s: Scene) {
+        self.zoom_motion = None;
         self.desk.edit = None;
         self.desk.compare = false;
         self.desk.worker = None;
@@ -2125,6 +2126,22 @@ mod tests {
         card.completed();
         assert_eq!(card.shown_frame, Some(92));
         assert_eq!(card.requested_frame, None);
+    }
+    #[test]
+    fn camera_readout_includes_draft_and_only_locks_its_axis() {
+        let mut app = Studio::new().unwrap();
+        app.scene.camera = Default::default();
+        app.desk.channel = 22;
+        app.desk.edit = Some((22, 2.75, 0.));
+        let (evaluated, phase) = app.camera_snapshot();
+        let keyed = super::super::motion::keyed_axes(&evaluated);
+        let view = evaluated.camera.uniform(phase);
+        assert_eq!(keyed, [None, None, Some(2.75)]);
+        assert_eq!(view[2], 2.75);
+        assert_eq!(app.scene.camera.view[2], 1.);
+        app.desk.edit = None;
+        let (base, phase) = app.camera_snapshot();
+        assert_eq!(base.camera.uniform(phase), [0., 0., 1., 0.]);
     }
     #[test]
     fn draft_preview_is_transient_and_scene_replacement_clears_it() {

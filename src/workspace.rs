@@ -356,10 +356,9 @@ impl Studio {
         .on_hover_text("Focus the preview, enter Cinema or inspect status.");
     }
 
-    pub(super) fn window_menu(&mut self, ui: &mut Ui) {
+    pub(super) fn window_menu(&mut self, ui: &mut Ui, width: f32) {
         ui.menu_button("Window", |ui| {
             ui.set_min_width(214.);
-            let width = ui.ctx().content_rect().width();
             ui.horizontal(|ui| {
                 ui.add_space(ui.spacing().button_padding.x + 22.);
                 ui.label("Layout");
@@ -692,7 +691,7 @@ fn top_menus_control_the_workspace() {
 fn torus_columns_and_live_dividers() {
     use egui_kittest::{Harness, kittest::Queryable};
     let _adapter = crate::gpu::test_adapter();
-    for scale in [1., 1.5, 2.] {
+    for scale in [1., 1.25, 1.5, 2.] {
         let mut app = Studio::new().unwrap();
         app.scene.visual.family = crate::visual::Family::Torus;
         app.scene.straight = 0.93269;

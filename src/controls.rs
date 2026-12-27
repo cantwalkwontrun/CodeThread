@@ -576,13 +576,12 @@ impl Studio {
         let mut close = false;
         Window::new("Event inspector").frame(dialog_frame(ctx)).open(&mut open).default_pos(pos2((ctx.content_rect().right()-510.).max(8.),84.)).default_height(560.).default_width(440.).min_height(180.).show(ctx,|ui|{dialogue_spacing(ui);
         ScrollArea::vertical().id_salt("inspector-content").max_height((ui.available_height()-72.).max(64.)).auto_shrink([false,false]).show(ui, |ui| {
-        let s=&self.render_scene();
+        let s=&self.desk.with_draft(self.render_scene());
         let p=&s.workflow.profile;
 
         let period=s.period();
         let (pulses,names)=if s.mode==Mode::Evolution{(&p.commits,&p.local.commits)}else{(&p.trace,&p.local.trace)};
         ui.horizontal_wrapped(|ui|{
-            ui.label(format!("{}   ·   Loop position {:.3} s",s.mode.label(),self.time));
             ui.label(match s.mode{Mode::Obsidian=>"Simulated", Mode::Architectural=>"Inferred",Mode::Execution=>"Recorded sample",Mode::Evolution=>"Git history"});
         });
         if matches!(s.mode,Mode::Execution|Mode::Evolution)&& !pulses.is_empty(){
@@ -591,7 +590,7 @@ impl Studio {
             ui.horizontal_wrapped(|ui|{
                 if ui.add(Icon::Back.action("Previous event")).on_hover_text("Select the preceding recorded event.").clicked(){self.selected_event=self.selected_event.saturating_sub(1);seek=true;}
                 let mut index=self.selected_event+1;
-                if ui.dial(&mut index,1..=last+1,1.).on_hover_text("Enter the event number to pause and jump to its recorded time.").changed(){self.selected_event=index-1;seek=true;}
+                if ui.dial(&mut index,1..=last+1,1.).on_hover_text("Enter an event number to pause inside its playback interval.").changed(){self.selected_event=index-1;seek=true;}
                 ui.label(format!("/ {}",last+1));
                 if ui.add(Icon::Next.action("Next event")).on_hover_text("Select the next recorded event.").clicked(){self.selected_event=(self.selected_event+1).min(last);seek=true;}
                 if ui.button("Locate").on_hover_text("Jump to the selected event on the timeline.").clicked(){seek=true;}
@@ -604,11 +603,15 @@ impl Studio {
                     ui.collapsing((crate::studio::icons::Icon::Timing.atom(),"Recorded timing and identifiers"),|ui|{ui.label(format!("PID:TID {meta}"));}).header_response.on_hover_text("Show the original timestamps and execution identifiers.");
                 } else {ui.label(name);}
             }
-            ui.label(format!("Lane {} · Mapped start {:.3} s · mapped duration {:.3} s",x.lane+1,x.start as f64*period,x.duration as f64*period));
-            ui.small(format!("Visual duration {:.3} s. Short pulses span at least two frames. Up to 40 active pulses are shown, prioritising distinct threads.",crate::mapping::visual_duration(x,s) as f64*period));
+            let (start, duration) = crate::mapping::playback_interval(s,x.start,crate::mapping::visual_duration(x,s));
+            ui.label(format!("Lane {} · Playback start {start:.3} s · duration {duration:.3} s",x.lane+1));
+            ui.small(format!("Source start {:.3} s · duration {:.3} s. Locate jumps inside the pulse. Up to 40 active pulses are shown, prioritising distinct threads.",x.start as f64*period,x.duration as f64*period));
         }
         ui.separator();
-        let events=s.traffic(s.phase(s.frame_at(self.time)) as f32);
+        ui.label(format!("{} · Loop position {:.3} s",s.mode.label(),s.frame_at(self.time) as f64/s.rate()));
+        let phase=s.phase(s.frame_at(self.time));
+        let (evaluated,reactive)=crate::animate::evaluate_with_events(s,phase);
+        let events=reactive.unwrap_or_else(|| evaluated.traffic(phase as f32));
         if matches!(s.mode,Mode::Execution|Mode::Evolution) && events.len()>=40 && !events.iter().any(|e|e.source==self.selected_event){
             ui.colored_label(AMBER,"The selected event is outside the 40 displayed pulses at this frame.");
         }
@@ -622,7 +625,8 @@ impl Studio {
             let desc=desc.rsplit_once("   ·   PID:TID ").map_or(desc.as_str(),|(label,_)|label);
             if ui.selectable_label(false,desc).on_hover_text("Pause playback and select this event for inspection.").clicked(){self.playing=false;self.selected_event=e.source;}
             let lane=if (s.mode==Mode::Obsidian&&(7.0..=9.).contains(&e.position)) || (s.mode==Mode::Architectural && !p.source_lanes.is_empty()){s.workflow.stream(e.lane).to_owned()}else{format!("Lane {}",e.lane+1)};
-            ui.small(format!("{lane} · {} · mapped start {:.3} s · visible {:.3} s",if e.reverse!=s.reverse{"return"}else{"forward"},e.start as f64*period,e.duration as f64*period));
+            let (start,duration)=crate::mapping::playback_interval(s,e.start,e.duration);
+            ui.small(format!("{lane} · {} · playback start {start:.3} s · duration {duration:.3} s",if e.reverse!=s.reverse{"return"}else{"forward"}));
         }
         });
         dialog_footer(ui, |ui| {

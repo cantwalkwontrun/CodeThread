@@ -811,7 +811,7 @@ impl Browser {
                 matches.len()
             ));
             ui.small(format!(
-                "Select all · {total} {} · {groups} {} · {:.2} s per group",
+                "Select all · {total} {} · {groups} {} · {:.3} s per group on average",
                 if total == 1 { "point" } else { "points" },
                 if groups == 1 { "group" } else { "groups" },
                 period / groups as f64

@@ -36,6 +36,12 @@ fn delta(i: &InputState, zoom: bool) -> [f32; 2] {
     lines
 }
 
+// Camera zoom interpolates continuously, including fractional trackpad input.
+// Read the gesture once, without also applying egui's inertial scroll tail.
+pub(super) fn camera_delta(ui: &Ui) -> f32 {
+    ui.input(|i| delta(i, false).iter().sum::<f32>() * 0.08)
+}
+
 fn claim(ctx: &Context, id: Id, lines: [f32; 2]) -> [f64; 2] {
     let now = ctx.input(|i| i.time);
     let steps = ctx.data_mut(|d| {
@@ -293,5 +299,21 @@ mod tests {
         h.event(wheel(1., Modifiers::NONE));
         h.run_steps(6);
         assert_ne!(h.state().scene.camera.view[2], camera.view[2]);
+        let track = |channel| crate::animate::Track {
+            channel,
+            ease: crate::camera::Ease::Linear,
+            keys: vec![[0., 1.]],
+        };
+        h.state_mut().scene.animation.tracks = Arc::new(vec![track(20)]);
+        let before = h.state().scene.camera.view;
+        h.event(wheel(1., Modifiers::NONE));
+        h.run_steps(6);
+        let after = h.state().scene.camera.view;
+        assert_eq!(before[0], after[0]);
+        assert!(after[2] > before[2]);
+        h.state_mut().scene.animation.tracks = Arc::new(vec![track(22)]);
+        h.event(wheel(1., Modifiers::NONE));
+        h.run_steps(6);
+        assert_eq!(h.state().scene.camera.view, after);
     }
 }

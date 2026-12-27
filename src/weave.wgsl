@@ -125,7 +125,8 @@ fn weave(@builtin(global_invocation_id) gid:vec3u){
     // Orbit the 3D projection about its centre before the perspective divide.
     let yaw=rot(q.xz,-p.camera.x);q.x=yaw.x;q.z=yaw.y;
     let tilt=rot(q.yz,-p.camera.y);q.y=tilt.x;q.z=tilt.y;
-    let pos=q.xy*(2750./max(2750.-q.z,128.))*p.camera.z;
+    let base=q.xy*(2750./max(2750.-q.z,128.));
+    let pos=base*p.camera.z;
     let depth=clamp(0.53+q.z/490.,0.,1.);
     let shade=0.24+1.03*depth;
     let pc=p.palette;
@@ -144,16 +145,18 @@ fn weave(@builtin(global_invocation_id) gid:vec3u){
     color=mix(color,pc[5].rgb,node*0.94);
     let luminosity=(0.064+0.31*pow(d,4.)+0.065*wave)*(0.74+0.43*b);
     let tint=color*luminosity*shade+hot*(impulse*0.93+node*0.082);
-    var projected=pos*p.view.z*p.light.w;
+    var lensOffset=vec2f(0.);
     if p.optics.w>0. {
         let coc=p.optics.w*(q.z-p.jitter.w)*8./max(2750.-q.z,128.);
-        projected+=p.lens.xy*coc*p.view.z;
+        lensOffset=p.lens.xy*coc*p.view.z;
     }
     if p.lens.w>0. {
-        let occupancy=abs(projected)*2./max(p.view.xy*0.94-vec2f(p.size.w*p.view.z+3.),vec2f(1.));
+        // Fit the 1x projection so camera zoom survives normalisation.
+        let fittedBase=base*p.view.z*p.light.w+lensOffset;
+        let occupancy=abs(fittedBase)*2./max(p.view.xy*0.94-vec2f(p.size.w*p.view.z+3.),vec2f(1.));
         atomicMax(&bounds,bitcast<u32>(max(occupancy.x,occupancy.y)));
     }
-    points[gid.x].xy=projected;
+    points[gid.x].xy=pos*p.view.z*p.light.w+lensOffset;
     points[gid.x].pad=vec2f(1.-p.optics.x*(1.-0.93*clamp(env,0.,1.)),0.);
     points[gid.x].color=vec4f(tint*intensity,0.);
 }

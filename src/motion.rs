@@ -1,6 +1,82 @@
 use super::*;
 use crate::camera::{Camera, Key as CameraKey};
 
+/// Logarithmic interpolation makes a wheel notch feel the same at any scale.
+#[derive(Clone, Copy)]
+pub(super) struct ZoomMotion {
+    applied: f32,
+    target: f32,
+    time: f64,
+}
+
+impl ZoomMotion {
+    pub(super) fn step(
+        motion: &mut Option<Self>,
+        value: f32,
+        delta: f32,
+        time: f64,
+        reduced: bool,
+    ) -> f32 {
+        let previous = motion
+            .take()
+            .filter(|m| m.applied == value && time - m.time < 0.4);
+        if previous.is_none() && delta == 0. {
+            return value;
+        }
+        let dt = previous.map_or(1. / 60., |m| (time - m.time).max(0.) as f32);
+        let target = (previous.map_or(value, |m| m.target) * delta.exp()).clamp(0.1, 5.);
+        let remaining = (target / value).ln();
+        if reduced || remaining.abs() < 0.0005 {
+            return target;
+        }
+        let applied = value * (remaining * (1. - (-dt / 0.042).exp())).exp();
+        *motion = Some(Self {
+            applied,
+            target,
+            time,
+        });
+        applied
+    }
+}
+
+#[test]
+fn zoom_eases_both_ways_and_releases() {
+    let mut motion = None;
+    let mut value = 1.;
+    let mut time = 0.;
+    for delta in [0.25_f32, -0.25, 10., -10.] {
+        let target = (value * delta.exp()).clamp(0.1, 5.);
+        for frame in 0..60 {
+            time += 1. / 60.;
+            let next = ZoomMotion::step(
+                &mut motion,
+                value,
+                if frame == 0 { delta } else { 0. },
+                time,
+                false,
+            );
+            assert!((target - next).abs() <= (target - value).abs());
+            if frame == 0 {
+                assert!(next != value && next != target);
+            }
+            value = next;
+        }
+        assert_eq!(value, target);
+        assert!(motion.is_none());
+    }
+    assert_eq!(
+        ZoomMotion::step(&mut motion, 1., 0.2, time, true),
+        0.2_f32.exp()
+    );
+    assert!(motion.is_none());
+    ZoomMotion::step(&mut motion, 1., 0.2, time, false);
+    assert_eq!(
+        ZoomMotion::step(&mut motion, 2., 0., time + 0.01, false),
+        2.
+    );
+    assert!(motion.is_none());
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Stage {
     Rehearse,
@@ -33,7 +109,31 @@ impl Take {
 fn stationary(keys: &[CameraKey]) -> bool {
     keys.windows(2).all(|pair| pair[0].view == pair[1].view)
 }
-fn view_sliders(ui: &mut Ui, view: &mut [f32; 3], manual: bool) {
+pub(super) fn keyed_axes(s: &Scene) -> [Option<f32>; 3] {
+    std::array::from_fn(|i| {
+        s.animation
+            .tracks
+            .iter()
+            .find(|t| t.channel == 20 + i && !t.keys.is_empty())
+            .map(|_| s.camera.view[i])
+    })
+}
+
+fn driven_value(ui: &mut Ui, label: &str, value: f32, driver: &str) {
+    let row = |ui: &mut Ui| {
+        property_label(ui, label);
+        ui.label(format!("{value:.3} · {driver}")).on_hover_text(
+            "Edit the controlling track or Autopilot in Animate to change this value.",
+        );
+    };
+    if compact_slider(ui) {
+        ui.vertical(row);
+    } else {
+        ui.horizontal(row);
+    }
+}
+
+fn view_sliders(ui: &mut Ui, view: &mut [f32; 3], manual: bool, keyed: [Option<f32>; 3]) {
     for (i, (label, range)) in [
         ("View angle °", -360.0..=360.),
         ("Tilt °", -180.0..=180.),
@@ -43,6 +143,10 @@ fn view_sliders(ui: &mut Ui, view: &mut [f32; 3], manual: bool) {
     .enumerate()
     {
         Locks::property_cells(ui, |ui| {
+            if let Some(value) = keyed[i] {
+                driven_value(ui, label, value, "Keyed");
+                return;
+            }
             slider_value(
                 ui,
                 label,
@@ -56,15 +160,27 @@ fn view_sliders(ui: &mut Ui, view: &mut [f32; 3], manual: bool) {
 }
 pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
     let mut actions = Locks::property_cells(ui, |ui| {
-        let label = property_label(ui, controls_index::SPEED);
-        slider_columns(ui);
-        let speed = ui
-            .slide(&mut s.speed, 0.125..=32., |slider| {
-                slider.logarithmic(true).suffix("×").max_decimals(3)
-            })
-            .on_hover_text("Change animation speed in the rendered scene, including exports.")
-            .labelled_by(label.id);
-        reveal(&speed, crate::studio::controls_index::SPEED);
+        let compact = compact_slider(ui);
+        let row = |ui: &mut Ui| {
+            let label = if compact {
+                ui.label(controls_index::SPEED)
+            } else {
+                property_label(ui, controls_index::SPEED)
+            };
+            slider_columns(ui);
+            let speed = ui
+                .slide(&mut s.speed, 0.125..=32., |slider| {
+                    slider.logarithmic(true).suffix("×").max_decimals(3)
+                })
+                .on_hover_text("Change animation speed in the rendered scene, including exports.")
+                .labelled_by(label.id);
+            reveal(&speed, crate::studio::controls_index::SPEED);
+        };
+        if compact {
+            ui.vertical(row);
+        } else {
+            ui.horizontal(row);
+        }
     });
     if actions
         .button("1×")
@@ -102,6 +218,13 @@ pub(super) fn speed(ui: &mut Ui, s: &mut Scene) {
 }
 
 impl Studio {
+    pub(super) fn camera_snapshot(&self) -> (Scene, f64) {
+        let source = self.desk.with_draft(self.render_scene());
+        let phase = source.phase(source.frame_at(self.time));
+        let evaluated = crate::animate::evaluate(&source, phase);
+        (evaluated, phase)
+    }
+
     fn keyed_camera(&self) -> bool {
         self.scene
             .animation
@@ -202,14 +325,18 @@ impl Studio {
 
     pub(super) fn preview_gestures(&mut self, ui: &mut Ui, rect: Rect) {
         let stage = self.take.as_ref().map(|t| t.stage);
+        let [yaw, tilt, zoom] = keyed_axes(&self.scene).map(|v| v.is_none());
         let can_move = !self.cinema
             && self.job.is_none()
             && self.confirm.is_none()
             && !self.desk.has_draft()
             && !self.stale_import()
             && !self.scene.camera.replay
-            && !self.keyed_camera()
+            && (yaw || tilt || zoom)
             && matches!(stage, None | Some(Stage::Rehearse | Stage::Capture));
+        if !can_move || !zoom || self.desk.travel || ui.input(|i| i.pointer.any_pressed()) {
+            self.zoom_motion = None;
+        }
         // Leave the resize hit zones on both sides to the dock handles.
         let inset = ui.style().interaction.resize_grab_radius_side + 2.;
         let response = ui.interact(
@@ -237,39 +364,57 @@ impl Studio {
         let primary = response.dragged_by(PointerButton::Primary);
         let secondary = response.dragged_by(PointerButton::Secondary);
         let delta = response.drag_delta();
-        let wheel = if response.hovered() {
-            ui.input(|i| i.smooth_scroll_delta.y)
+        let wheel = if zoom && response.hovered() {
+            wheel::camera_delta(ui)
         } else {
             0.
         };
         let zoom_drag = secondary || (primary && ui.input(|i| i.modifiers.shift));
-        let cursor = if zoom_drag {
+        let orbit = primary && !zoom_drag && (yaw || tilt);
+        let cursor = if (zoom_drag && !zoom) || (primary && !zoom_drag && !orbit) {
+            CursorIcon::NotAllowed
+        } else if zoom_drag {
             CursorIcon::ResizeVertical
         } else if primary {
             CursorIcon::Grabbing
         } else {
             CursorIcon::Grab
         };
-        response.on_hover_cursor(cursor).on_hover_text(
-            "Drag to orbit · Right-drag, Shift-drag or scroll to zoom · Ctrl+wheel scales the editor · Double-click for Cinema",
-        );
-        if (primary || secondary) && delta != Vec2::ZERO || wheel != 0. {
+        response.on_hover_cursor(cursor).on_hover_text(if !zoom {
+            "Drag to orbit unkeyed axes. Zoom is controlled by Animate."
+        } else if !yaw && !tilt {
+            "Scroll to zoom. Orbit is controlled by Animate."
+        } else {
+            "Drag to orbit · Right-drag, Shift-drag or scroll to zoom · Ctrl+wheel scales the editor · Double-click for Cinema"
+        });
+        if (orbit || (zoom_drag && zoom)) && delta != Vec2::ZERO
+            || wheel != 0.
+            || self.zoom_motion.is_some()
+        {
             if stage.is_none() {
                 self.edit_import();
             }
             let view = &mut self.scene.camera.view;
             let height = rect.height().max(1.);
-            if primary && !zoom_drag {
+            if orbit && yaw {
                 view[0] = (view[0] + delta.x * 360. / rect.width().max(1.)).clamp(-360., 360.);
+            }
+            if orbit && tilt {
                 view[1] = (view[1] - delta.y * 180. / height).clamp(-180., 180.);
             }
-            let z = wheel * 0.0025
+            let z = wheel
                 - if zoom_drag {
                     delta.y * 2.5 / height
                 } else {
                     0.
                 };
-            view[2] = (view[2] * z.exp()).clamp(0.1, 5.);
+            view[2] = ZoomMotion::step(
+                &mut self.zoom_motion,
+                view[2],
+                z,
+                ui.input(|i| i.time),
+                self.prefs.reduced,
+            );
             ui.ctx().request_repaint();
         }
     }
@@ -419,7 +564,7 @@ impl Studio {
         }
         if stage == Stage::Review {
             ui.label(format!(
-                "{} keys  ·  {:.2} s loop",
+                "{} keys  ·  {:.3} s loop",
                 self.scene.camera.path.len(),
                 self.scene.period()
             ));
@@ -459,7 +604,7 @@ impl Studio {
                 ui.label("Drag the preview to orbit. Right-drag or scroll to zoom. The last 8% returns to your first view.");
             }
             ui.add_enabled_ui(stage != Stage::Counting, |ui| {
-                view_sliders(ui, &mut self.scene.camera.view, false)
+                view_sliders(ui, &mut self.scene.camera.view, false, [None; 3])
             });
             if stage == Stage::Capture
                 && ui
@@ -494,7 +639,7 @@ impl Studio {
     pub(super) fn take_transport(&mut self, ui: &mut Ui) {
         let Some(t) = &self.take else { return };
         ui.label(format!(
-            "{}   ·   {:.2} / {:.2} s",
+            "{}   ·   {:.3} / {:.3} s",
             t.label(),
             self.time,
             self.scene.period()
@@ -593,7 +738,7 @@ impl Studio {
                 }
             }
         });
-        view_sliders(ui, &mut k.view, false);
+        view_sliders(ui, &mut k.view, false, [None; 3]);
         if k != c.path[i] {
             self.camera_undo = Some(c.clone());
             let keys = Arc::make_mut(&mut c.path);
@@ -647,7 +792,8 @@ impl Studio {
         )
         .header_response
         .on_hover_text("Edit camera positions and how the path moves between them.");
-        let phase = self.scene.phase(self.frame());
+        let (evaluated, _) = self.camera_snapshot();
+        let keyed = keyed_axes(&evaluated);
         let c = &mut self.scene.camera;
         ui.horizontal(|ui| {
             ui.choice(&mut c.replay, false, "Manual view")
@@ -660,56 +806,92 @@ impl Studio {
             });
         });
         if !c.replay {
-            view_sliders(ui, &mut c.view, true);
+            view_sliders(ui, &mut c.view, true, keyed);
         }
         reveal(
             &ui.checkbox(&mut c.automate, crate::studio::controls_index::CAMERA_AUTO)
                 .on_hover_text("Add a repeating camera sweep to the current view."),
             crate::studio::controls_index::CAMERA_AUTO,
         );
+        let pilot = evaluated.animation.pilot > 0.;
+        let sweep_keyed = |ch| {
+            evaluated
+                .animation
+                .tracks
+                .iter()
+                .any(|t| t.channel == ch && !t.keys.is_empty())
+        };
+        if c.automate || evaluated.camera.automate {
+            if !c.automate {
+                ui.small("Animate controls the sweep. Enable camera automation to customise its cycles and turns.");
+            }
+            for (ch, label, value, range, default, current) in [
+                (
+                    23,
+                    "Sweep °",
+                    &mut c.sweep,
+                    -360.0..=360.,
+                    ORIGINAL.camera.sweep,
+                    evaluated.camera.sweep,
+                ),
+                (
+                    24,
+                    "Tilt range °",
+                    &mut c.lift,
+                    -180.0..=180.,
+                    ORIGINAL.camera.lift,
+                    evaluated.camera.lift,
+                ),
+                (
+                    25,
+                    "Zoom travel",
+                    &mut c.push,
+                    0.0..=0.8,
+                    ORIGINAL.camera.push,
+                    evaluated.camera.push,
+                ),
+            ] {
+                let driven = sweep_keyed(ch);
+                if c.automate || driven || pilot {
+                    Locks::property_cells(ui, |ui| {
+                        if driven || pilot {
+                            driven_value(
+                                ui,
+                                label,
+                                current,
+                                if driven { "Keyed" } else { "Autopilot" },
+                            );
+                        } else {
+                            value_reset(ui, label, value, range, default);
+                        }
+                    });
+                }
+            }
+        }
         if c.automate {
-            ui.small("The sweep adds to the selected view.");
-            value_reset(
-                ui,
-                "Sweep °",
-                &mut c.sweep,
-                -360.0..=360.,
-                ORIGINAL.camera.sweep,
-            );
-            value_reset(
-                ui,
-                "Tilt range °",
-                &mut c.lift,
-                -180.0..=180.,
-                ORIGINAL.camera.lift,
-            );
-            value_reset(
-                ui,
-                "Zoom travel",
-                &mut c.push,
-                0.0..=0.8,
-                ORIGINAL.camera.push,
-            );
-            value_reset(
-                ui,
-                "Sweep cycles",
-                &mut c.cycles,
-                1..=32,
-                ORIGINAL.camera.cycles,
-            );
-            value_reset(
-                ui,
-                "Full turns",
-                &mut c.turns,
-                -32..=32,
-                ORIGINAL.camera.turns,
-            );
+            Locks::property_cells(ui, |ui| {
+                value_reset(
+                    ui,
+                    "Sweep cycles",
+                    &mut c.cycles,
+                    1..=32,
+                    ORIGINAL.camera.cycles,
+                );
+            });
+            Locks::property_cells(ui, |ui| {
+                value_reset(
+                    ui,
+                    "Full turns",
+                    &mut c.turns,
+                    -32..=32,
+                    ORIGINAL.camera.turns,
+                );
+            });
         }
         let has = !c.path.is_empty();
         let direct = self.keyed_camera();
-        let v = crate::animate::evaluate(&self.scene, phase)
-            .camera
-            .uniform(phase);
+        let (evaluated, phase) = self.camera_snapshot();
+        let v = evaluated.camera.uniform(phase);
         if direct {
             ui.colored_label(AMBER,"Director tracks override keyed camera axes. Clear yaw, tilt and zoom tracks to record a new take.");
         }
@@ -801,6 +983,11 @@ impl Studio {
         ) {
             speed(ui, &mut self.scene);
         }
+        let keyed = if self.keyed_camera() || self.desk.has_draft() {
+            keyed_axes(&self.camera_snapshot().0)
+        } else {
+            [None; 3]
+        };
         let s = &mut self.scene;
         if section(ui, "4D motion", true, find_group(ui, "Motion").is_some()) {
             ui.small("Movement presets").on_hover_text("Changes plane motion, drift, spin and automation. Camera, source and timing stay unchanged.");
@@ -873,7 +1060,7 @@ impl Studio {
                 if s.camera.replay {
                     ui.small("Recorded path active. Open Camera view to edit the recording.");
                 } else {
-                    view_sliders(ui, &mut s.camera.view, true);
+                    view_sliders(ui, &mut s.camera.view, true, keyed);
                 }
             }
         };

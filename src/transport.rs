@@ -145,6 +145,90 @@ impl Transport {
     }
 }
 
+fn frame_at_fraction(u: f64, n: u32) -> u32 {
+    (u.clamp(0., 1.) * f64::from(n - 1)).round() as u32
+}
+fn frame_fraction(f: u32, n: u32) -> f32 {
+    (f64::from(f) / f64::from((n - 1).max(1))) as f32
+}
+
+#[derive(Default)]
+pub(super) struct RotationPlot {
+    source: Option<Scene>,
+    angles: Vec<[f32; 4]>,
+}
+// Camera, lighting and UI adjustments do not change the rotation plot.
+// Reactive curves additionally depend on the workflow and its timing.
+fn same_rotation(a: &Scene, b: &Scene) -> bool {
+    a.count() == b.count()
+        && a.reverse == b.reverse
+        && a.animation.ramp == b.animation.ramp
+        && a.animation.pilot == b.animation.pilot
+        && a.animation.react == b.animation.react
+        && a.rotation == b.rotation
+        && a.auto_motion == b.auto_motion
+        && a.auto_cycles == b.auto_cycles
+        && a.seed == b.seed
+        && a.mute_motion == b.mute_motion
+        && a.orbits == b.orbits
+        && a.swings == b.swings
+        && (a.animation.react == 0.
+            || (a.mode == b.mode
+                && a.cycles == b.cycles
+                && Arc::ptr_eq(&a.workflow.profile, &b.workflow.profile)
+                && a.workflow == b.workflow))
+}
+impl RotationPlot {
+    fn sample(&mut self, scene: &Scene, phases: &[f64]) -> &[[f32; 4]] {
+        // The sample grid is determined by scene timing and sample count.
+        // Avoid scanning the activity stream on every playback repaint.
+        if self.angles.len() != phases.len()
+            || self
+                .source
+                .as_ref()
+                .is_none_or(|old| !same_rotation(old, scene))
+        {
+            self.source = Some(scene.clone());
+            self.angles.clear();
+            self.angles.extend(phases.iter().map(|&phase| {
+                if scene.animation.react > 0. || scene.animation.pilot > 0. {
+                    crate::animate::evaluate(scene, phase).movement(phase).0
+                } else {
+                    scene.movement(phase).0
+                }
+            }));
+        }
+        &self.angles
+    }
+}
+
+#[test]
+fn frame_domain_and_plot_match_output() {
+    for n in [1, 2, 3, 30, 1080, 100_000] {
+        for f in [0, n / 2, n - 1] {
+            assert_eq!(frame_at_fraction(frame_fraction(f, n).into(), n), f);
+        }
+        assert_eq!(frame_at_fraction(1., n), n - 1);
+    }
+    let mut s = Scene::default();
+    s.set_rate("60000/1001").unwrap();
+    s.seconds = 3;
+    assert_eq!(timecode(s.period()), "00:03.003");
+    let mut changed = s.clone();
+    changed.camera.view[2] = 2.;
+    assert!(same_rotation(&s, &changed));
+    changed.seed = changed.seed.wrapping_add(1);
+    assert!(!same_rotation(&s, &changed));
+    let mut plot = RotationPlot::default();
+    let phases = [0., 0.1, 0.45, 0.66];
+    for (pilot, react) in [(0., 0.), (0.9, 0.), (0., 1.), (0.8, 0.8)] {
+        s.animation.pilot = pilot;
+        s.animation.react = react;
+        let expected = phases.map(|phase| crate::animate::evaluate(&s, phase).movement(phase).0);
+        assert_eq!(plot.sample(&s, &phases), expected);
+        assert_eq!(plot.sample(&s, &phases), expected);
+    }
+}
 fn timecode(t: f64) -> String {
     let ms = (t * 1000.).round() as u64;
     format!("{:02}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
@@ -217,7 +301,7 @@ impl Studio {
         if (seek.clicked() || seek.dragged())
             && let Some(p) = seek.interact_pointer_pos()
         {
-            self.seek_frame((((p.x - x) / bounds.width()).clamp(0., 1.) * n as f32).round() as u32);
+            self.seek_frame(frame_at_fraction(f64::from((p.x - x) / bounds.width()), n));
         } else if seek.has_focus()
             && ui.input(|i| i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowLeft))
         {
@@ -236,25 +320,28 @@ impl Studio {
         let tick = Color32::from_gray(56);
         let font = TextStyle::Small.resolve(ui.style());
         let label = |v: f64| {
-            if s.period() < 1. {
-                format!("{v:.3}s")
-            } else if v.fract().abs() < 0.001 {
-                format!("{v:.0}s")
-            } else {
-                format!("{v:.1}s")
-            }
+            let seconds = format!("{v:.3}");
+            format!("{}s", seconds.trim_end_matches('0').trim_end_matches('.'))
         };
+        let last_time = f64::from(n - 1) / s.rate();
         let spacing = (p
-            .layout_no_wrap(label(s.period()), font.clone(), MUTED)
+            .layout_no_wrap(label(last_time), font.clone(), MUTED)
             .size()
             .x
             + 32.)
             .max(76.);
-        let ticks = (bounds.width() / spacing).floor().clamp(2., 6.) as usize;
+        let ticks = ((bounds.width() / spacing).floor().clamp(1., 6.) as u32).min(n - 1);
         for j in 0..=ticks {
-            let x = x + bounds.width() * j as f32 / ticks as f32;
+            // Keep whole-second divisions for a standard loop. The final tick
+            // is the last selectable frame, never the wrapped first frame.
+            let f = if j == ticks {
+                n - 1
+            } else {
+                (j * n + ticks / 2) / ticks
+            };
+            let x = x + bounds.width() * frame_fraction(f, n);
             p.vline(x, r.y_range(), Stroke::new(1., tick));
-            let (align, offset) = if j == ticks {
+            let (align, offset) = if j == ticks && j != 0 {
                 (Align2::RIGHT_CENTER, -4.)
             } else if j == 0 {
                 (Align2::LEFT_CENTER, 4.)
@@ -264,7 +351,7 @@ impl Studio {
             p.text(
                 pos2(x + offset, r.top() + 10.),
                 align,
-                label(s.period() * j as f64 / ticks as f64),
+                label(f64::from(f) / s.rate()),
                 font.clone(),
                 MUTED,
             );
@@ -291,12 +378,13 @@ impl Studio {
         let step = (r.height() - 22.) / rows as f32;
         let samples = (bounds.width() / 3.).clamp(96., 512.) as usize;
         let phases: Vec<_> = (0..=samples)
-            .map(|j| s.phase_fraction(n as f64 * j as f64 / samples as f64))
+            .map(|j| s.phase_fraction(f64::from(n - 1) * j as f64 / samples as f64))
             .collect();
-        let planes: Vec<_> = if tracks.is_empty() {
-            phases.iter().map(|&phase| s.movement(phase).0).collect()
+        let mut open_channel = None;
+        let planes = if tracks.is_empty() {
+            self.rotation_plot.sample(&s, &phases)
         } else {
-            Vec::new()
+            &[]
         };
         for i in 0..rows {
             let color = [
@@ -324,7 +412,7 @@ impl Studio {
                 .on_hover_text(format!("Edit {name} in Animate"))
                 .clicked()
             {
-                self.open_curve(ch);
+                open_channel = Some(ch);
             }
             let values: Vec<_> = phases
                 .iter()
@@ -371,7 +459,7 @@ impl Studio {
                     .unwrap_or_default();
                 frames.update(&s.animation, n, s.reverse, &t.keys, stride);
                 for (&[_, v], &(_, f)) in t.keys.iter().step_by(stride).zip(&frames.entries) {
-                    let c = point(f as f32 / n as f32, v);
+                    let c = point(frame_fraction(f, n), v);
                     let d = vec2(4., 0.);
                     let h = vec2(0., 4.);
                     p.add(Shape::convex_polygon(
@@ -383,7 +471,10 @@ impl Studio {
                 ui.data_mut(|d| d.insert_temp(id, frames));
             }
         }
-        let head = x + bounds.width() * self.frame() as f32 / n as f32;
+        if let Some(ch) = open_channel {
+            self.open_curve(ch);
+        }
+        let head = x + bounds.width() * frame_fraction(self.frame(), n);
         p.vline(head, r.y_range(), Stroke::new(1.5, AMBER));
     }
     pub(super) fn transport(&mut self, ui: &mut Ui) {
@@ -573,8 +664,8 @@ impl Studio {
                 let short=if ui.available_width()<330. && msg.chars().count()>38{
                 if self.error && msg.starts_with("Export failed"){"Export failed · Open Status"}else if self.error && msg.starts_with("Save failed"){"Save failed · Open Status"}else if self.error{"Error · Open Status for details"}else if self.rate_error.is_some(){"Fix frame rate in Output"}else if self.stale_import(){"Review import in Activity"}else if issue.is_some(){"Open Status for details"}else if self.saved.is_some() && msg.starts_with("Saved ") && msg.contains(['\\','/']){"Saved · See Status for path"}else{msg.as_str()}
                 }else{msg.as_str()};
-                let s=&self.scene;
-                let info=format!("{} × {}    ·    {} fps    ·    {:.2} s",s.width,s.height,s.rate_name(),s.period()*f64::from(s.repeats));
+                let s=&self.render_scene();
+                let info=format!("{} × {}    ·    {} fps    ·    {:.3} s",s.width,s.height,s.rate_name(),s.period()*f64::from(s.repeats));
                 let galley=ui.painter().layout_no_wrap(info,TextStyle::Small.resolve(ui.style()),MUTED);
                 let w=galley.size().x;
                 let space=ui.available_width();

@@ -1393,6 +1393,66 @@ mod tests050 {
         assert_eq!(blurred, r.draw(&s, s.count()).unwrap());
     }
     #[test]
+    fn camera_preview_and_export_match_at_output_size() {
+        let _guard = test_adapter();
+        let mut r = Renderer::new().unwrap();
+        let mut scene = Scene {
+            width: 480,
+            height: 270,
+            reverse: true,
+            ..Default::default()
+        };
+        scene.visual.auto_frame = true;
+        scene.visual.family = Family::Hyperbolic;
+        scene.camera.view = [31.47, 43.66, 1.25];
+        scene.animation.pilot = 0.6;
+        scene.animation.react = 0.4;
+        scene.animation.ramp = 0.25;
+        for f in [0, scene.count() / 3, scene.count() - 1] {
+            let preview = r.draw_preview(&scene, f).unwrap();
+            let mut frame = Vec::new();
+            r.stream(&scene, f, &mut frame, &AtomicBool::new(false))
+                .unwrap();
+            assert!(preview == frame, "frame {f}");
+        }
+    }
+    #[test]
+    fn fitted_camera_zoom_changes_visible_extent() {
+        let _guard = test_adapter();
+        let mut renderer = Renderer::new().unwrap();
+        let mut scene = Scene {
+            width: 480,
+            height: 270,
+            background: crate::Background::Transparent,
+            bloom: 0.,
+            scale: 2.,
+            ..Scene::default()
+        };
+        scene.visual.family = Family::Hyperbolic;
+        scene.visual.auto_frame = true;
+        scene.camera.view = [31.47, 43.66, 1.];
+        // Measure coverage, since the colour ramp alone can change with zoom.
+        let mut extent = |zoom| {
+            scene.camera.view[2] = zoom;
+            let pixels = renderer.draw(&scene, 0).unwrap();
+            let mut radius = 0_f32;
+            for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                if pixel[3] > 10 {
+                    let x = (i % 480) as f32 - 239.5;
+                    let y = (i / 480) as f32 - 134.5;
+                    radius = radius.max((x / 240.).abs()).max((y / 135.).abs());
+                }
+            }
+            radius
+        };
+        let base = extent(1.);
+        let half = extent(0.5);
+        let close = extent(1.5);
+        assert!(base > 0.85 && base < 0.98, "{base}");
+        assert!((half / base - 0.5).abs() < 0.04, "{half} / {base}");
+        assert!(close > base + 0.02, "{close} vs {base}");
+    }
+    #[test]
     fn imported_strands_clear_all_edges() {
         let _guard = test_adapter();
         let mut renderer = Renderer::new().unwrap();

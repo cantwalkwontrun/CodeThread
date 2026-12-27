@@ -16,7 +16,7 @@ pub(super) fn page(name: &str) -> &'static str {
         _ => "Open this panel.",
     }
 }
-pub(super) fn setting(name: &str) -> &'static str {
+pub(crate) fn setting(name: &str) -> &'static str {
     let name = name.strip_prefix("Effects · ").unwrap_or(name);
     match name {
         "Local" => "Read a local file, folder, archive or editor workspace.",
@@ -63,7 +63,7 @@ pub(super) fn setting(name: &str) -> &'static str {
             "Set the graphics memory budget for each renderer. Smaller budgets can require more tiles."
         }
         "Fit projected strands inside frame" => {
-            "Reduce magnification where needed to keep the weave inside the image."
+            "Fit the weave at 1×. Camera zoom above 1× can crop the edges."
         }
         "Thread width" => "Adjust the thickness of individual strands.",
         "Exposure" => "Brighten or darken the rendered weave.",
