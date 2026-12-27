@@ -32,7 +32,7 @@ function activate(context) {
     return 'ct-doc-' + documents.get(doc) + '/' + name;
   }
   register('connect', async () => {
-    const code = await vscode.window.showInputBox({prompt:'Paste the code copied by Activity → IDEs → Enable IDE refresh', password:true});
+    const code = await vscode.window.showInputBox({prompt:'Paste the code copied by Activity → Connect an editor → Enable IDE refresh', password:true});
     if (!code) return;
     if (!/^\d{1,5}-[a-f0-9]{32}$/.test(code.trim())) throw Error('Invalid window code');
     documents = new WeakMap();

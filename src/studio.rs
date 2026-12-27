@@ -871,6 +871,7 @@ struct Studio {
     url: String,
     auth: bool,
     source_tab: usize,
+    import_view: ImportView,
     palettes: crate::palettes::PalettePanel,
     editors: crate::ides::Editors,
     note: String,
@@ -1411,6 +1412,7 @@ impl Studio {
             url: String::new(),
             auth: false,
             source_tab: 0,
+            import_view: ImportView::Overview,
             palettes: crate::palettes::PalettePanel::new(),
             editors: crate::ides::Editors::new(),
             opt: Default::default(),
@@ -1495,6 +1497,7 @@ impl Studio {
         self.pending.is_some() && self.stamp.as_ref() != Some(&self.stamp())
     }
     fn discard_import(&mut self) {
+        self.import_view = ImportView::Overview;
         self.pending = None;
         self.resolved.get_mut().take();
         self.selected_event = 0;
@@ -1523,6 +1526,7 @@ impl Studio {
         }
     }
     fn apply_workflow(&mut self, w: Workflow) {
+        self.import_view = ImportView::Overview;
         self.pending = None;
         self.resolved.get_mut().take();
         self.desk.source_changed();
@@ -1648,6 +1652,7 @@ impl Studio {
                     self.resolved.get_mut().take();
                     self.inspect = false;
                     self.selected_event = 0;
+                    self.import_view = ImportView::Overview;
                     self.pending = Some(w);
                     self.navigate(Page::Activity);
                     self.note(Ok(
@@ -1819,14 +1824,14 @@ impl Studio {
             ui.heading(take.label());
             return;
         }
-        ui.horizontal_centered(|ui| {
-            let compact=ui.available_width()<1140.;
-            ui.spacing_mut().button_padding=vec2(if compact{3.}else{7.},4.);
-            ui.spacing_mut().item_spacing.x=if compact{3.}else{6.};
-            // Use the spare width between command groups, keeping each menu compact.
-            let group_space = ((ui.available_width() - 1210.) * 0.16).clamp(6., 30.);
+        let row = Layout::left_to_right(Align::Center).with_main_align(Align::Min);
+        ui.with_layout(row, |ui| {
+            let compact = ui.available_width() < 1140.;
+            ui.spacing_mut().button_padding = vec2(if compact { 3. } else { 6. }, 4.);
+            ui.spacing_mut().item_spacing.x = if compact { 3. } else { 4. };
+            // Keep menu positions stable. Only the gap before the trailing actions grows.
             let divider = |ui: &mut Ui| {
-                ui.add(Separator::default().spacing(group_space));
+                ui.add(Separator::default().spacing(if compact { 6. } else { 10. }));
             };
             self.history_actions(ui,false);
             ui.spacing_mut().interact_size.x=0.;
@@ -1852,7 +1857,7 @@ impl Studio {
                     )
                     .clicked()
                 {
-                    self.navigate(Page::Activity);
+                    self.choose_import();
                     ui.close();
                 }
                 if ui
@@ -2289,206 +2294,15 @@ impl Studio {
         }
     }
     fn flow(&mut self, ui: &mut Ui) {
-        title(ui, "IMPORT");
-        ui.add(
-            Label::new(format!(
-                "Current   ·   {}   /   {}",
-                self.scene.workflow.title(),
-                if self.scene.mode == Mode::Obsidian {
-                    self.scene.visual.family.name()
-                } else {
-                    self.scene.mode.label()
-                }
-            ))
-            .truncate(),
-        );
-        ui.horizontal(|ui| {
-            ui.spacing_mut().button_padding.x = 4.;
-            ui.spacing_mut().item_spacing.x = 4.;
-            let icons = [
-                Icon::Folder,
-                Icon::Branch,
-                Icon::Text,
-                Icon::Activity,
-                Icon::Terminal,
-            ];
-            for (i, label) in controls_index::SOURCES.iter().enumerate() {
-                reveal(
-                    &ui.choice(&mut self.source_tab, i, (icons[i].atom(), *label))
-                        .on_hover_text(crate::studio::help::setting(label)),
-                    label,
-                );
-            }
-        });
-        match self.source_tab {
-            0 => {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(Icon::Folder.action("Folder"))
-                        .on_hover_text("Preview source code from a local directory.")
-                        .clicked()
-                        && let Some(p) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.scan_local(ui.ctx(), p);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.opt.branch.is_empty() && self.opt.range.is_empty(),
-                            Icon::File.action("File or ZIP"),
-                        )
-                        .on_hover_text("Preview a local source file or supported archive.")
-                        .on_disabled_hover_text("Preview a local source file or supported archive.")
-                        .on_disabled_hover_text("Clear Git comparison to import a file or ZIP.")
-                        .clicked()
-                        && let Some(p) = rfd::FileDialog::new().pick_file()
-                    {
-                        self.scan_local(ui.ctx(), p);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.opt.branch.is_empty() && self.opt.range.is_empty(),
-                            Button::new("IDE project"),
-                        )
-                        .on_hover_text("Read project folders from an editor workspace.")
-                        .on_disabled_hover_text("Read project folders from an editor workspace.")
-                        .on_disabled_hover_text("Choose a Git folder or clear comparison first.")
-                        .clicked()
-                        && let Some(p) = rfd::FileDialog::new()
-                            .add_filter(
-                                "IDE projects",
-                                &[
-                                    "code-workspace",
-                                    "sublime-project",
-                                    "sln",
-                                    "slnx",
-                                    "csproj",
-                                    "fsproj",
-                                    "vbproj",
-                                    "vcxproj",
-                                    "iml",
-                                    "uproject",
-                                    "project",
-                                    "cbp",
-                                    "pro",
-                                    "toml",
-                                    "xml",
-                                    "json",
-                                    "gradle",
-                                    "kts",
-                                    "mod",
-                                    "txt",
-                                ],
-                            )
-                            .pick_file()
-                    {
-                        self.scan_local(ui.ctx(), p);
-                    }
-                });
-                ui.small("Use a trusted workspace, solution or project folder. Workspace files may reference several folders.");
-            }
-            1 => self.github_panel(ui),
-            2 => {
-                ScrollArea::vertical()
-                    .id_salt("paste")
-                    .max_height(120.)
-                    .show(ui, |ui| {
-                        if ui
-                            .add(
-                                TextEdit::multiline(&mut self.text)
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(4)
-                                    .hint_text("Paste text, Markdown or code..."),
-                            )
-                            .on_hover_text("Text or source code")
-                            .changed()
-                        {
-                            self.text_stamp.take();
-                        }
-                    });
-                const LANGS: [(&str, &str); 13] = [
-                    ("Auto", ""),
-                    ("Text / Markdown", "txt"),
-                    ("Lua", "lua"),
-                    ("Rust", "rs"),
-                    ("C", "c"),
-                    ("C++", "cpp"),
-                    ("C#", "cs"),
-                    ("Go", "go"),
-                    ("Python", "py"),
-                    ("Java", "java"),
-                    ("JavaScript", "js"),
-                    ("TypeScript", "ts"),
-                    ("TSX", "tsx"),
-                ];
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("text-language")
-                        .selected_text(LANGS[self.text_language].0)
-                        .width(154.)
-                        .show_ui(ui, |ui| {
-                            for (i, (label, _)) in LANGS.iter().enumerate() {
-                                ui.choice(&mut self.text_language, i, *label)
-                                    .on_hover_text("Use this language or text mode for analysis.");
-                            }
-                        })
-                        .response
-                        .on_hover_text("Choose how the pasted text should be interpreted.");
-                    if ui
-                        .add(Icon::Search.action("Analyse text"))
-                        .on_hover_text("Generate an editable preview from the supplied text.")
-                        .clicked()
-                    {
-                        let text = self.text.clone();
-                        let ext = LANGS[self.text_language].1;
-                        self.import(ui.ctx(), move |_, _| {
-                            if ext.is_empty() {
-                                activity::from_text(&text)
-                            } else {
-                                activity::from_buffer(&text, &format!("selection.{ext}"))
-                            }
-                            .map(ResultKind::Preview)
-                        });
-                    }
-                });
-            }
-            4 => {
-                self.connect_ui(ui);
-                if let Some(path) = self.editors.panel(ui) {
-                    self.scan_local(ui.ctx(), path);
-                }
-            }
-            _ => {
-                if ui
-                    .add(Icon::Activity.action("Open execution trace"))
-                    .on_hover_text("Load a file of recorded events to drive the animation.")
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Chrome Trace Event", &["json"])
-                        .pick_file()
-                {
-                    self.import(ui.ctx(), move |_, c| {
-                        project::trace(&path, || c.load(Ordering::Relaxed)).map(ResultKind::Preview)
-                    });
-                }
-                ui.small("Chrome Trace Event JSON with complete, paired or instant events.");
-            }
-        }
-        if self.source_tab <= 1 {
-            let compare = !self.opt.branch.is_empty() || !self.opt.range.is_empty();
-            CollapsingHeader::new((
-                Icon::Branch.atom(),
-                if compare {
-                    "Import options · Git comparison active"
-                } else {
-                    "Import options and Git comparison"
-                },
-            ))
-            .id_salt("import-options")
-            .show(ui, |ui| self.git_controls(ui));
-        }
-        ui.separator();
-        self.import_panel(ui);
-        if self.pending.is_some() {
+        if !self.source_controls(ui) {
             return;
+        }
+        self.visualisation(ui);
+        if self.scene.mode != Mode::Obsidian {
+            ui.checkbox(&mut self.scene.fixed_weave, "Keep current geometry")
+                .on_hover_text(
+                    "Retain the existing shape while applying activity from the imported source.",
+                );
         }
         if ui
             .add(Icon::Activity.action("Event inspector"))
@@ -2497,115 +2311,6 @@ impl Studio {
         {
             self.inspect = true;
             self.playing = false;
-        }
-        let w = &self.scene.workflow;
-        ui.add(Label::new(RichText::new(w.title()).size(17.)).truncate());
-        let p = &w.profile;
-        if w.files > 0 {
-            if p.recorded > 0 {
-                ui.label(format!(
-                    "{} events across {} threads",
-                    p.recorded, p.threads
-                ));
-            } else {
-                ui.label(format!(
-                    "{} files   /   {} parsed   /   {} skipped",
-                    w.files, p.parsed, w.skipped
-                ));
-            }
-            ui.collapsing((crate::studio::icons::Icon::Search.atom(),"Analysis details"), |ui| {
-                if p.recorded>0 {
-                    ui.label(format!("{} distinct operations, {} sampled events",p.modules.len(),p.trace.len()));
-                    ui.small("Thread activity is grouped into four streams. Event times are scaled to one loop.");
-                    return;
-                }
-                let sum =
-                    |f: fn(&crate::structure::Module) -> u32| p.modules.iter().map(f).sum::<u32>();
-                ui.label(format!(
-                    "{} tokens, {} functions, {} classes or types",
-                    w.tokens,
-                    p.functions.len(),
-                    sum(|m| m.classes)
-                ));
-                ui.label(format!(
-                    "{} imports, {} call sites, {} resolved",
-                    sum(|m| m.imports),
-                    sum(|m| m.calls),
-                    sum(|m| m.incoming)
-                ));
-                ui.label(format!(
-                    "{} branches, {} entry points",
-                    sum(|m| m.branches),
-                    sum(|m| m.entries)
-                ));
-                ui.label(format!(
-                    "{} recursive functions, {} async markers",
-                    sum(|m| m.recursive),
-                    sum(|m| m.parallel)
-                ));
-                ui.label(format!(
-                    "{} commits, {} partial parses",
-                    p.commits.len(),
-                    p.partial
-                ));
-                if !p.history_note.is_empty() {
-                    ui.label(&p.history_note);
-                }
-                for (lang, count) in &p.languages {
-                    ui.label(format!("{lang}   {count}"));
-                }
-            }).header_response.on_hover_text("Inspect the imported source, analysis coverage and history.");
-        }
-        if w.files > 0 {
-            ui.collapsing(
-                (
-                    crate::studio::icons::Icon::Folder.atom(),
-                    "Files, links and coverage",
-                ),
-                |ui| {
-                    Self::details(ui, &self.scene, &mut self.filter);
-                },
-            )
-            .header_response
-            .on_hover_text("Review included files, excluded paths and inferred source links.");
-        }
-        title(ui, "VISUALISATION");
-        let mode = &mut self.scene.mode;
-        Grid::new("modes").num_columns(2).show(ui, |ui| {
-            for (i, m) in Mode::ALL.into_iter().enumerate() {
-                let reason = m.reason(p);
-                ui.add_enabled_ui(reason.is_none(), |ui| {
-                    ui.choice(mode, m, m.label()).on_hover_text(match m {
-                        Mode::Obsidian => "Use the Obsidian Weave with simulated activity.",
-                        Mode::Architectural => {
-                            "Shape the weave from project structure and inferred dependencies."
-                        }
-                        Mode::Execution => {
-                            "Time pulses using events from an imported execution trace."
-                        }
-                        Mode::Evolution => {
-                            "Animate the project using changes recorded in Git history."
-                        }
-                    });
-                })
-                .response
-                .on_disabled_hover_text(reason.unwrap_or(""));
-                if i % 2 == 1 {
-                    ui.end_row();
-                }
-            }
-        });
-        ui.small(match mode {
-            Mode::Obsidian => "Simulated activity on the current shape.",
-            Mode::Architectural => "Structure, connections and complexity shape the weave.",
-            Mode::Execution => "Recorded timing and duration drive each pulse.",
-            Mode::Evolution => "Commits play from oldest to newest. Deletions flow backwards.",
-        });
-        if self.scene.mode != Mode::Obsidian {
-            ui.checkbox(&mut self.scene.fixed_weave, "Keep current geometry")
-                .on_hover_text(
-                    "Retain the existing shape while applying activity from the imported source.",
-                );
         }
         if matches!(self.scene.mode, Mode::Execution | Mode::Evolution) {
             return;
@@ -3681,6 +3386,9 @@ impl Studio {
         }
     }
 }
+#[path = "import_ui.rs"]
+mod import_ui;
+use import_ui::ImportView;
 #[path = "controls.rs"]
 mod controls;
 fn picture_file(p: &std::path::Path) -> bool {
@@ -4467,6 +4175,7 @@ mod tests {
         studio.playing = false;
         studio.page = Page::Activity;
         studio.source_tab = 2;
+        studio.import_view = ImportView::Form;
         studio.text = "Long line of input\n".repeat(2500);
         let mut h = Harness::builder()
             .with_size(vec2(920., 595.))
@@ -4699,7 +4408,7 @@ mod tests {
         assert_eq!(h.state().scene.palette, Scene::default().palette);
         h.get_by_label("Activity").click();
         h.run();
-        h.get_by_label("IDEs").click();
+        h.get_by_label("Connect an editor").click();
         h.run();
         h.get_by_label("Copy Neovim setup");
         h.get_by_label("Add IDE").click();
@@ -4708,12 +4417,29 @@ mod tests {
         h.run();
         h.get_by_label("Cancel").click();
         h.run();
-        for pane in ["Git", "Text", "Trace", "Local"] {
+        for pane in ["Git repository or GitHub profile", "Paste text or code"] {
+            h.get_by_label("All sources").click();
+            h.run();
             h.get_by_label(pane).click();
             h.run();
         }
-        h.state_mut().scene.workflow = crate::activity::scan(std::path::Path::new("src")).unwrap();
-        h.step();
+        h.get_by_label("All sources").click();
+        h.run();
+        h.get_by_label("Execution trace");
+        h.state_mut()
+            .apply_workflow(crate::activity::scan(std::path::Path::new("src")).unwrap());
+        h.state_mut().scene.mode = Mode::Obsidian;
+        h.run();
+        let active_title = h.state().scene.workflow.title().to_owned();
+        h.get_by_label("Change…").click();
+        h.run();
+        h.get_by_label("Project folder");
+        h.get_by_label("Cancel").click();
+        h.run();
+        assert_eq!(h.state().scene.workflow.title(), active_title);
+        h.get_by_label("Choose what drives the visualisation")
+            .click();
+        h.run();
         h.get_by_label("Architectural").click();
         h.run();
         assert_eq!(h.state().scene.mode, Mode::Architectural);

@@ -1593,6 +1593,11 @@ impl Studio {
                 "Camera view" => "yaw tilt zoom lens camera recording record keyframes easing",
                 "Automate camera" => "sweep turns travel tilt range",
                 "Palette and background" => "colours colors picture transparent opacity",
+                "Local" => "project folder file zip archive workspace solution",
+                "Git" => "repository GitHub profile GitLab Bitbucket",
+                "Text" => "paste code markdown",
+                "Trace" => "execution Chrome JSON",
+                "IDEs" => "connect editor Neovim VS Code",
                 "Geometry family" => "knot",
                 "Grade" => "grading colour correction",
                 "CRT monitor and film looks" => "scan display prism anamorphic soft film preset",
@@ -1628,11 +1633,16 @@ impl Studio {
                 if page == Page::Motion {
                     self.motion_tab = usize::from(name.contains("camera") || name == "Camera view");
                 }
-                if page == Page::Activity {
+                if page == Page::Activity && self.pending.is_none() {
                     self.source_tab = controls_index::SOURCES
                         .iter()
                         .position(|n| *n == name)
                         .unwrap_or_default();
+                    self.import_view = if matches!(self.source_tab, 1 | 2 | 4) {
+                        ImportView::Form
+                    } else {
+                        ImportView::Choose
+                    };
                 }
                 if matches!(
                     name,

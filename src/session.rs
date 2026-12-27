@@ -414,6 +414,7 @@ impl Studio {
         self.filter.clear();
         self.saved = None;
         self.pending = None;
+        self.import_view = ImportView::Overview;
         self.resolved.get_mut().take();
         self.time = 0.;
         self.selected_event = 0;

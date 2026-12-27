@@ -1190,6 +1190,7 @@ mod tests {
         }
         let mut app = Studio::new().unwrap();
         app.source_tab = 1;
+        app.import_view = ImportView::Form;
         app.url = "https://github.com/demo".into();
         app.github_result(Discovery::List(
             "demo".into(),
@@ -1250,6 +1251,7 @@ mod tests {
         let mut app = Studio::new().unwrap();
         app.url = "https://github.com/demo".into();
         app.source_tab = 1;
+        app.import_view = ImportView::Form;
         app.github_result(Discovery::List(
             "demo".into(),
             vec![row("demo", "api"), row("demo", "ui")],
@@ -1299,6 +1301,7 @@ mod tests {
         use egui_kittest::{Harness, kittest::Queryable};
         let mut app = Studio::new().unwrap();
         app.source_tab = 1;
+        app.import_view = ImportView::Form;
         app.page = Page::Activity;
         app.url = "https://github.com/demo".into();
         app.github_result(Discovery::List(

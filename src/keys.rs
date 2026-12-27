@@ -355,7 +355,7 @@ impl Studio {
                 }
             }
             10 => self.save_scene(ctx, None),
-            11 => self.navigate(Page::Activity),
+            11 => self.choose_import(),
             12 => self.navigate(Page::Animate),
             13 => self.navigate(Page::Library),
             14 => self.navigate(Page::Queue),

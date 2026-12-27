@@ -541,6 +541,27 @@ fn top_menus_control_the_workspace() {
         .wgpu()
         .build_ui_state(|ui, app: &mut Studio| app.paint(ui), Studio::new().unwrap());
     h.run();
+    let menus = [
+        "File",
+        "Edit",
+        "View",
+        "Window",
+        "Design",
+        "Animation",
+        "Playback",
+    ];
+    let positions = menus.map(|label| h.get_by_label(label).rect().left());
+    for width in [1180., 1920., 1600.] {
+        h.set_size(vec2(width, 900.));
+        h.run();
+        for (label, x) in menus.into_iter().zip(positions) {
+            let actual = h.get_by_label(label).rect().left();
+            assert!(
+                (actual - x).abs() < 1.,
+                "{label} moved from {x} to {actual} at {width}"
+            );
+        }
+    }
     let original = h.state().scene.clone();
     for (n, label) in [(1, "One column"), (2, "Two columns"), (3, "Three columns")] {
         h.get_by_label(label).click();
