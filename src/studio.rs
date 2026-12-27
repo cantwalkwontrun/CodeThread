@@ -219,11 +219,85 @@ fn dialog_footer(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
     ui.add_space(6.);
     ui.separator();
     ui.add_space(2.);
+    dialog_actions(ui, actions);
+}
+
+fn dialog_actions(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 34.),
         Layout::right_to_left(Align::Center).with_main_wrap(true),
         actions,
     );
+}
+
+// Paint the caption in the frame's top margin so long save warnings scroll
+// independently. The accessible name comes from the decision in the body.
+fn save_title_bar(ui: &mut Ui) {
+    let bar = Rect::from_min_size(
+        ui.max_rect().min - vec2(22., 52.),
+        vec2(ui.max_rect().width() + 44., 34.),
+    );
+    let radius = CornerRadius {
+        nw: 8,
+        ne: 8,
+        ..CornerRadius::ZERO
+    };
+    let p = ui.painter();
+    p.rect_filled(bar, radius, Color32::from_gray(26));
+    let key = Id::unique("window icon");
+    let mark = ui
+        .ctx()
+        .data(|d| d.get_temp::<TextureHandle>(key))
+        .unwrap_or_else(|| {
+            let image = ::image::load_from_memory(include_bytes!("../assets/CodeThread.png"))
+                .expect("Bundled CodeThread icon")
+                .thumbnail(36, 36)
+                .into_rgba8();
+            let texture = ui.ctx().load_texture(
+                "Window icon",
+                ColorImage::from_rgba_unmultiplied(
+                    [image.width() as usize, image.height() as usize],
+                    image.as_raw(),
+                ),
+                TextureOptions::LINEAR,
+            );
+            ui.ctx().data_mut(|d| d.insert_temp(key, texture.clone()));
+            texture
+        });
+    p.image(
+        mark.id(),
+        Rect::from_center_size(bar.left_center() + vec2(20., 0.), Vec2::splat(18.)),
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        Color32::WHITE,
+    );
+    p.text(
+        bar.left_center() + vec2(37., 0.),
+        Align2::LEFT_CENTER,
+        "CodeThread",
+        TextStyle::Body.resolve(ui.style()),
+        ui.visuals().text_color(),
+    );
+    let close = Rect::from_center_size(bar.right_center() - vec2(22., 0.), vec2(44., bar.height()));
+    let r = ui.interact(
+        close,
+        ui.scope_id().with("close save prompt"),
+        Sense::click(),
+    );
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close dialog"));
+    if r.hovered() {
+        p.rect_filled(
+            close,
+            CornerRadius {
+                ne: 8,
+                ..CornerRadius::ZERO
+            },
+            Color32::from_gray(60),
+        );
+    }
+    Icon::Close.draw(p, close, ui.visuals().text_color());
+    if r.on_hover_text("Return to editing (Esc)").clicked() {
+        ui.close();
+    }
 }
 
 fn dialogue(
@@ -233,13 +307,25 @@ fn dialogue(
     content: impl FnOnce(&mut Ui),
 ) -> egui::containers::ModalResponse<()> {
     let viewport = ctx.content_rect().size();
-    Modal::new(id).frame(dialog_frame(ctx)).show(ctx, |ui| {
+    let save = id == Id::unique("unsaved");
+    let mut frame = dialog_frame(ctx);
+    if save {
+        frame = frame.corner_radius(8).inner_margin(Margin {
+            top: 52,
+            ..Margin::same(22)
+        });
+    }
+    Modal::new(id).frame(frame).show(ctx, |ui| {
         ui.set_width(width.min((viewport.x - 72.).max(160.)));
-        ui.set_max_height((viewport.y - 76.).max(96.));
+        let height = (viewport.y - 76. - if save { 30. } else { 0. }).max(66.);
+        ui.set_max_height(height);
         dialogue_spacing(ui);
+        if save {
+            save_title_bar(ui);
+        }
         ScrollArea::vertical()
             .auto_shrink([false, true])
-            .max_height((viewport.y - 76.).max(96.))
+            .max_height(height)
             .show(ui, content);
     })
 }

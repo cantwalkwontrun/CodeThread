@@ -710,17 +710,21 @@ impl Studio {
             ui.ctx().request_repaint();
             focus.scroll_to_me(None);
         }
-        for (_, r) in &buttons {
+        for (id, r) in &buttons {
             if r.id == focus.id || r.hovered() {
                 let selected = r.id == focus.id;
+                // Keep all three silhouettes identical when the focus moves.
+                let ink = match (*id == keys::SAVE, selected) {
+                    (true, true) => 28,
+                    (true, false) => 90,
+                    (false, true) => 248,
+                    (false, false) => 175,
+                };
                 ui.painter().rect_stroke(
-                    r.rect.expand(2.),
-                    8.,
-                    Stroke::new(
-                        if selected { 2. } else { 1. },
-                        Color32::from_gray(if selected { 248 } else { 175 }),
-                    ),
-                    StrokeKind::Outside,
+                    r.rect.shrink(1.),
+                    5.,
+                    Stroke::new(if selected { 2. } else { 1. }, Color32::from_gray(ink)),
+                    StrokeKind::Inside,
                 );
             }
         }
@@ -797,7 +801,8 @@ impl Studio {
                             "Cancel and correct the frame rate in Output before saving.",
                         );
                     }
-                    dialog_footer(ui, |ui| {
+                    ui.add_space(14.);
+                    dialog_actions(ui, |ui| {
                         choice = self.confirm_buttons(ui, pending, installing);
                     });
                 },
@@ -1360,7 +1365,10 @@ fn close_dialogue_spacing_and_status() {
     let save = h.get_by_label("Save as…").rect();
     assert!(cancel.left() - discard.right() >= 9.);
     assert!(save.left() - cancel.right() >= 9.);
-    assert!((save.center().y - discard.center().y).abs() <= 1.);
+    for button in [cancel, discard] {
+        assert_eq!(save.top(), button.top());
+        assert_eq!(save.bottom(), button.bottom());
+    }
     if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
         let mut png = png::Encoder::new(
             std::fs::File::create(PathBuf::from(dir).join("close-dialogue.png")).unwrap(),
@@ -1373,6 +1381,11 @@ fn close_dialogue_spacing_and_status() {
             .write_image_data(&h.render().unwrap())
             .unwrap();
     }
+    h.get_by_label("Close dialog").click();
+    h.run();
+    assert!(h.state().confirm.is_none() && !h.state().committed_exit);
+    h.state_mut().confirm = Some(Action::Exit);
+    h.run();
     h.get_by_label("Cancel").click();
     h.run();
     assert!(h.state().confirm.is_none());
