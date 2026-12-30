@@ -134,26 +134,28 @@ pub mod tray {
                 self.daily.set_checked(enabled);
             }
         }
-        pub fn dispatch(&self, ctx: &Context) -> Option<Action> {
+        pub fn dispatch(&self, ctx: &Context) -> Vec<Action> {
             dispatch_actions(ctx, self.rx.try_iter())
         }
     }
 
-    fn dispatch_actions(ctx: &Context, actions: impl Iterator<Item = Action>) -> Option<Action> {
-        let mut restore = None;
-        for action in actions {
+    fn dispatch_actions(ctx: &Context, actions: impl Iterator<Item = Action>) -> Vec<Action> {
+        let actions: Vec<_> = actions.collect();
+        let mut restored = false;
+        for &action in &actions {
             match action {
-                Action::Daily => restore = Some(action),
+                Action::Daily => {}
                 Action::Exit => ctx.send_viewport_cmd(ViewportCommand::Close),
-                _ => {
-                    restore = Some(action);
+                _ if !restored => {
+                    restored = true;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
+                _ => {}
             }
         }
-        restore
+        actions
     }
 
     #[cfg(test)]
@@ -165,7 +167,7 @@ pub mod tray {
             let output = ctx.run_logic(&Default::default(), |ctx| {
                 assert_eq!(
                     dispatch_actions(ctx, [Action::Show].into_iter()),
-                    Some(Action::Show)
+                    [Action::Show]
                 );
             });
             assert!(matches!(
@@ -177,7 +179,10 @@ pub mod tray {
                 ]
             ));
             let output = ctx.run_logic(&Default::default(), |ctx| {
-                assert_eq!(dispatch_actions(ctx, [Action::Exit].into_iter()), None);
+                assert_eq!(
+                    dispatch_actions(ctx, [Action::Exit].into_iter()),
+                    [Action::Exit]
+                );
             });
             assert!(matches!(
                 output.viewport_commands[&eframe::egui::ViewportId::ROOT].as_slice(),
@@ -185,7 +190,30 @@ pub mod tray {
             ));
         }
         #[test]
-        #[ignore = "Displays the native CodeThread tray menu for one second"]
+        fn queued_actions_keep_order_and_restore_once() {
+            let ctx = Context::default();
+            let output = ctx.run_logic(&Default::default(), |ctx| {
+                let queued = [
+                    Action::Show,
+                    Action::Queue,
+                    Action::Daily,
+                    Action::Daily,
+                    Action::Exit,
+                ];
+                assert_eq!(dispatch_actions(ctx, queued.into_iter()), queued);
+            });
+            assert!(matches!(
+                output.viewport_commands[&eframe::egui::ViewportId::ROOT].as_slice(),
+                [
+                    ViewportCommand::Visible(true),
+                    ViewportCommand::Minimized(false),
+                    ViewportCommand::Focus,
+                    ViewportCommand::Close
+                ]
+            ));
+        }
+        #[test]
+        #[ignore = "Displays the tray menu in normal and high contrast modes"]
         fn dark_popup() {
             use crate::brand::tray_skin::PAINTED;
             use std::sync::atomic::Ordering;
@@ -200,20 +228,29 @@ pub mod tray {
                 }
             }
             let tray = Tray::new(&Context::default()).unwrap();
-            assert!(tray._skin.is_some(), "Requires normal Windows contrast");
-            PAINTED.store(0, Ordering::Relaxed);
+            let system = crate::brand::tray_skin::high_contrast();
             let hwnd = tray._icon.window_handle();
-            let timer = unsafe { SetTimer(hwnd, 0x4354, 1000, Some(dismiss)) };
-            assert_ne!(timer, 0);
-            tray._skin.as_ref().unwrap().test_popup();
-            unsafe {
-                KillTimer(hwnd, timer);
+            let check = |native: bool, simulate: bool| {
+                PAINTED.store(0, Ordering::Relaxed);
+                let timer = unsafe { SetTimer(hwnd, 0x4354, 1000, Some(dismiss)) };
+                assert_ne!(timer, 0);
+                tray._skin.as_ref().unwrap().test_popup(native, simulate);
+                unsafe {
+                    KillTimer(hwnd, timer);
+                }
+                assert_eq!(
+                    PAINTED.load(Ordering::Relaxed),
+                    if native { 0 } else { (1 << ITEMS.len()) - 1 }
+                );
+            };
+            check(system, false);
+            if std::env::var("CODETHREAD_TEST_SYSTEM_CONTRAST").as_deref() == Ok("1") {
+                crate::brand::tray_skin::with_system_contrast(|| check(true, false));
+                eprintln!("Verified Windows high contrast and restored normal contrast");
+            } else {
+                check(true, true);
             }
-            assert_eq!(
-                PAINTED.load(Ordering::Relaxed),
-                (1 << ITEMS.len()) - 1,
-                "Every command row should paint its icon and dark background"
-            );
+            check(system, false);
         }
         #[test]
         fn windows_icon_resources() {

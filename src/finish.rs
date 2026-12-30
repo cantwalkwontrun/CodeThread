@@ -113,6 +113,20 @@ fn looks_stack_reversibly_and_keep_manual_edits() {
     assert!(!f.active());
 }
 #[test]
+fn bypassing_initial_crt_preserves_the_mix_on_next_edit() {
+    let mut fx = Effects::default();
+    fx.toggle_enabled();
+    assert!(fx.active());
+    fx.toggle_enabled();
+    assert!(!fx.active());
+    assert_eq!(fx.level(0), LOOKS[0].1[0]);
+    fx.set_level(9, 0.7);
+    let mut expected = LOOKS[0].1;
+    expected[9] = 0.7;
+    assert_eq!(fx.levels, expected);
+    assert_eq!(fx.weights[0], 1.);
+}
+#[test]
 fn bypass_restores_saved_strength_and_preserves_manual_edits() {
     let mut fx = Effects::default();
     fx.set_weight(5, 0.37);
@@ -231,6 +245,13 @@ impl Effects {
         self.enabled = true;
         self.levels[index] = level;
         self.overrides |= 1 << index;
+    }
+    pub fn toggle_enabled(&mut self) {
+        // Once disabled, the implicit CRT look would resemble an untouched scene.
+        if self.enabled {
+            self.weights = self.stack();
+        }
+        self.enabled = !self.enabled;
     }
     pub fn toggle_bypass(&mut self, index: usize) {
         self.capture_stack();
@@ -445,20 +466,36 @@ impl Labels {
                 .and_modify(|v| *v = None)
                 .or_insert(Some(i));
         }
-        let mut symbols = std::collections::HashMap::new();
-        for (i, (sym, f)) in b.local.symbols.iter().zip(&b.functions).enumerate() {
-            if let Some((name, _)) = sym.rsplit_once(" · ") {
-                symbols
-                    .entry((f.module, name))
-                    .and_modify(|v| *v = None)
-                    .or_insert(Some(i));
+        fn symbol_index(
+            profile: &crate::structure::Profile,
+        ) -> std::collections::HashMap<(usize, &str), Option<usize>> {
+            let mut symbols = std::collections::HashMap::new();
+            for (i, (sym, f)) in profile
+                .local
+                .symbols
+                .iter()
+                .zip(&profile.functions)
+                .enumerate()
+            {
+                if let Some((name, _)) = sym.rsplit_once(" · ") {
+                    symbols
+                        .entry((f.module, name))
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(i));
+                }
             }
+            symbols
         }
+        let previous_symbols = symbol_index(a);
+        let symbols = symbol_index(b);
         let remap = |pin: &mut Pin| -> Option<()> {
             let path = a.local.paths.get(pin.module)?;
             let module = paths.get(path).copied().flatten()?;
             let function = if let Some(id) = pin.function {
                 let (name, _) = a.local.symbols.get(id)?.rsplit_once(" · ")?;
+                if previous_symbols.get(&(pin.module, name)) != Some(&Some(id)) {
+                    return None;
+                }
                 Some(symbols.get(&(module, name)).copied().flatten()?)
             } else {
                 None
@@ -1196,6 +1233,28 @@ fn all_families_reflect_control_edits() {
         s.square = 0.7;
         assert!(a != r.draw(&s, 0).unwrap(), "{family:?} did not react");
     }
+}
+
+#[test]
+fn removing_one_of_two_same_named_methods_requires_relinking() {
+    let old = crate::activity::from_buffer(
+        "impl A { fn draw() {} }\nimpl B { fn draw() {} }",
+        "test.rs",
+    )
+    .unwrap();
+    let new = crate::activity::from_buffer("impl B { fn draw() {} }", "test.rs").unwrap();
+    let pins = vec![
+        Pin::generated(&old.profile, 0, Some(0)).unwrap(),
+        Pin::generated(&old.profile, 0, Some(1)).unwrap(),
+    ];
+    let mut labels = Labels {
+        source: old.fingerprint,
+        pins: pins.clone(),
+        ..Default::default()
+    };
+    labels.refresh(&old, &new);
+    assert!(labels.pins.is_empty());
+    assert_eq!(labels.unresolved, pins);
 }
 
 #[test]

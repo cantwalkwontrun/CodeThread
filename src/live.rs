@@ -604,10 +604,7 @@ impl Monitor {
                     let w = feed.preview.take().unwrap();
                     feed.original = w.profile.clone();
                     if history {
-                        s.workflow = w;
-                        s.mode = Mode::Evolution;
-                        s.fixed_weave = false;
-                        s.live.travel = true;
+                        apply_history(s, w);
                         self.status = "Historical geometry ready".into();
                         stop = true;
                     } else {
@@ -790,6 +787,13 @@ impl Monitor {
             });
     }
 }
+fn apply_history(s: &mut Scene, preview: Workflow) {
+    // Only the profile gained epochs. The user may have edited the workflow since then.
+    s.workflow.profile = preview.profile;
+    s.mode = Mode::Evolution;
+    s.fixed_weave = false;
+    s.live.travel = true;
+}
 // Retain edits made while following a source. Unedited parameters
 // still track the analyser's updated defaults after each save.
 fn preserve_overrides(feed: &mut Feed, current: &Workflow, next: &mut Workflow) {
@@ -807,11 +811,15 @@ pub(crate) fn refresh(s: &mut Scene, w: Workflow) {
     let focus = s.live.focus.and_then(|id| {
         let name = old.local.symbols.get(id)?;
         let path = old.local.paths.get(old.functions.get(id)?.module)?;
-        let mut matches = new.local.symbols.iter().enumerate().filter(|(i, n)| {
-            *n == name && new.local.paths.get(new.functions[*i].module) == Some(path)
-        });
-        let (index, _) = matches.next()?;
-        matches.next().is_none().then_some(index)
+        let unique_match = |p: &Profile| {
+            let mut matches = p.local.symbols.iter().enumerate().filter(|(i, n)| {
+                *n == name && p.local.paths.get(p.functions[*i].module) == Some(path)
+            });
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        };
+        unique_match(old)?;
+        unique_match(new)
     });
     let keep_mode = s.mode.reason(new).is_none().then_some(s.mode);
     map_workflow(s, w);
@@ -820,10 +828,10 @@ pub(crate) fn refresh(s: &mut Scene, w: Workflow) {
         s.mode = mode;
     }
 }
-pub(crate) fn import_source(scene: &mut Scene, w: crate::activity::Workflow, refresh: bool) {
+pub(crate) fn import_source(scene: &mut Scene, w: crate::activity::Workflow, is_refresh: bool) {
     use crate::mapping::Mode;
     let old = scene.mode;
-    let keep = refresh && old.reason(&w.profile).is_none();
+    let keep = is_refresh && old.reason(&w.profile).is_none();
     let prose = w.profile.recorded == 0
         && w.profile.parsed == 0
         && w.files <= 1
@@ -831,14 +839,17 @@ pub(crate) fn import_source(scene: &mut Scene, w: crate::activity::Workflow, ref
     if scene.mode == Mode::Obsidian && (scene.sections, scene.filaments) != (12, 164) {
         scene.auto_detail = false;
     }
-    if refresh {
-        crate::live::map_workflow(scene, w);
+    if is_refresh {
+        let previous = &scene.workflow.profile.local;
+        let next = &w.profile.local;
+        if previous.editor_document != next.editor_document || previous.folder != next.folder {
+            scene.live.focus = None;
+        }
+        refresh(scene, w);
     } else {
         crate::live::apply(scene, w);
     }
-    if keep {
-        scene.mode = old;
-    } else if prose {
+    if !keep && prose {
         scene.mode = Mode::Obsidian;
     }
 }
@@ -883,6 +894,53 @@ pub(crate) fn map_workflow(s: &mut Scene, mut w: Workflow) {
 mod tests {
     use super::*;
     use std::io::Write;
+    #[test]
+    fn history_keeps_edits_made_after_snapshot() {
+        let mut s = Scene::default();
+        let mut preview = s.workflow.clone();
+        let epoch = Epoch::new(&preview.profile, 0.);
+        Arc::make_mut(&mut preview.profile).epochs.push(epoch);
+        s.workflow.stage_labels[0] = "Review".into();
+        s.workflow.weights[0] = 2.;
+        s.workflow.edited_weights = 1;
+        apply_history(&mut s, preview);
+        assert_eq!(s.workflow.profile.epochs.len(), 1);
+        assert_eq!(s.workflow.stage_labels[0], "Review");
+        assert_eq!(s.workflow.weights[0], 2.);
+        assert_eq!(s.workflow.edited_weights, 1);
+    }
+    #[test]
+    fn refresh_clears_spotlight_when_original_symbol_was_ambiguous() {
+        let buffer = |text: &str| activity::from_buffer(text, "source.rs").unwrap();
+        let mut s = Scene {
+            workflow: buffer("impl A { fn run() {} } impl B { fn run() {} }"),
+            ..Default::default()
+        };
+        let symbols = &s.workflow.profile.local.symbols;
+        assert_eq!(symbols[0], symbols[1]);
+        s.live.focus = Some(0);
+        import_source(&mut s, buffer("impl B { fn run() {} }"), true);
+        assert_eq!(s.live.focus, None);
+    }
+    #[test]
+    fn editor_refresh_remaps_spotlight_only_in_same_document() {
+        let buffer = |text: &str, document: &str| {
+            let mut w = activity::from_buffer(text, "source.rs").unwrap();
+            Arc::make_mut(&mut w.profile).local.editor_document = Some(document.into());
+            w
+        };
+        let mut s = Scene {
+            workflow: buffer("fn target(){}", "first"),
+            mode: Mode::Architectural,
+            ..Default::default()
+        };
+        s.live.focus = Some(0);
+        let updated = "fn added(){} fn target(){}";
+        import_source(&mut s, buffer(updated, "first"), true);
+        assert_eq!(s.live.focus, Some(1));
+        import_source(&mut s, buffer(updated, "second"), true);
+        assert_eq!(s.live.focus, None);
+    }
     #[test]
     fn follow_updates_after_review_and_keeps_last_good_on_error() {
         let ctx = egui::Context::default();

@@ -48,6 +48,7 @@ def verified_notices(root, notices):
         "epaint_default_fonts": ["fonts/Hack-Regular.txt", "fonts/UFL.txt",
                                  "fonts/OFL.txt", "fonts/emoji-icon-font-mit-license.txt",
                                  "fonts/egui-icons.txt"],
+        "process-wrap": ["LICENSE-MIT"],
         "arrayref": ["LICENSE"],
         "strict-num": ["LICENSE"],
         "tinyvec": ["LICENSE-MIT.md"],

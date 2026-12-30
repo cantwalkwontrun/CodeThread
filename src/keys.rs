@@ -219,7 +219,10 @@ impl Studio {
                         self.prefs.keys.name(i)
                     };
                     if ui
-                        .button(label)
+                        .add_enabled(!self.updates.open, Button::new(label))
+                        .on_disabled_hover_text(
+                            "Close CodeThread updates before assigning a shortcut.",
+                        )
                         .labelled_by(command.id)
                         .on_hover_text(format!(
                             "Click and press a new shortcut for {name}. Esc cancels."
@@ -365,7 +368,7 @@ impl Studio {
                     return;
                 }
                 self.edit_import();
-                self.scene.finish.fx.enabled = !self.scene.finish.fx.enabled;
+                self.scene.finish.fx.toggle_enabled();
                 self.note(Ok(if self.scene.finish.fx.enabled {
                     "Effects enabled"
                 } else {

@@ -118,6 +118,9 @@ impl Preferences {
     // windows share one request, and a stale window respects a later opt-out.
     pub(super) fn claim_daily(&mut self, now: u64) -> std::io::Result<Option<u64>> {
         let path = Self::path().ok_or_else(|| std::io::Error::other("No preferences directory"))?;
+        self.claim_daily_at(&path, now)
+    }
+    fn claim_daily_at(&mut self, path: &std::path::Path, now: u64) -> std::io::Result<Option<u64>> {
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -125,9 +128,13 @@ impl Preferences {
             .truncate(false)
             .open(path.with_extension("lock"))?;
         lock.lock()?;
-        let mut saved: Self = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let mut saved: Self = serde_json::from_slice(&std::fs::read(path)?)?;
         if !saved.daily_updates {
             self.daily_updates = false;
+            // A later opt-in is an explicit edit relative to this observation.
+            if let Some(observed) = &mut self.observed {
+                observed["daily_updates"] = false.into();
+            }
             return Ok(None);
         }
         const DAY: u64 = 24 * 60 * 60;
@@ -137,7 +144,7 @@ impl Preferences {
             return Ok(Some(DAY - elapsed));
         }
         saved.last_daily = now;
-        saved.persist(&path)?;
+        saved.persist(path)?;
         Ok(Some(0))
     }
     fn save_at(&mut self, path: &std::path::Path) -> std::io::Result<()> {
@@ -312,6 +319,20 @@ fn confirmation_captions_follow_bindings() {
         "Save as… (Ctrl+Shift+S)"
     );
     assert_eq!(confirm_caption("Discard", ""), "Discard");
+}
+
+struct SaveSnapshot {
+    scene: Scene,
+    apply_preview: bool,
+}
+impl SaveSnapshot {
+    fn title(&self) -> &'static str {
+        if Studio::saved_names(&self.scene) + self.scene.finish.labels.retained() > 0 {
+            "Save scene · Includes source labels and custom names. Review before sharing."
+        } else {
+            "Save editable scene"
+        }
+    }
 }
 
 impl Studio {
@@ -499,27 +520,39 @@ impl Studio {
             self.navigate(Page::Output);
             return;
         }
-        let title = if Self::saved_names(&self.scene) + self.scene.finish.labels.retained() > 0 {
-            "Save scene · Includes source labels and custom names. Review before sharing."
-        } else {
-            "Save editable scene"
-        };
-        if let Some(path) = save_named("json", "Weave.json", title) {
-            self.save_to(ctx, action, preview, path);
+        let snapshot = self.save_snapshot(preview);
+        if let Some(path) = save_named("json", "Weave.json", snapshot.title()) {
+            self.save_to(ctx, action, snapshot, path);
         } else {
             self.confirm = action;
         }
     }
-    fn save_to(&mut self, ctx: &Context, action: Option<Action>, preview: bool, path: PathBuf) {
-        // Keep both choices intact until the worker confirms the write.
+    fn save_snapshot(&self, preview: bool) -> SaveSnapshot {
         let apply_preview = preview && self.preview_import().is_some();
-        self.resume = action;
-        self.confirm = None;
         let scene = if apply_preview {
             self.render_scene()
         } else {
             self.scene.clone()
         };
+        SaveSnapshot {
+            scene,
+            apply_preview,
+        }
+    }
+    fn save_to(
+        &mut self,
+        ctx: &Context,
+        action: Option<Action>,
+        snapshot: SaveSnapshot,
+        path: PathBuf,
+    ) {
+        // Keep both choices intact until the worker confirms the write.
+        self.resume = action;
+        self.confirm = None;
+        let SaveSnapshot {
+            scene,
+            apply_preview,
+        } = snapshot;
         self.start(ctx, "Saving scene", 0, move |_, _| {
             export::save(&path, &scene)?;
             Ok(ResultKind::SceneSaved(path, Box::new(scene), apply_preview))
@@ -1351,6 +1384,27 @@ fn accessible_layout_matrix() {
 }
 
 #[test]
+fn daily_checks_can_be_reenabled_after_observing_another_windows_opt_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preferences.json");
+    let mut first = Preferences {
+        daily_updates: true,
+        ..Default::default()
+    };
+    first.save_at(&path).unwrap();
+    let mut other = Preferences::load_at(&path).0;
+    first.daily_updates = false;
+    first.contrast = true;
+    first.save_at(&path).unwrap();
+    assert_eq!(other.claim_daily_at(&path, 100_000).unwrap(), None);
+    assert!(!other.daily_updates);
+    other.daily_updates = true;
+    other.save_at(&path).unwrap();
+    let saved = Preferences::load_at(&path).0;
+    assert!(saved.daily_updates && saved.contrast);
+}
+
+#[test]
 fn independent_windows_preserve_privacy_and_unrelated_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("preferences.json");
@@ -1498,6 +1552,32 @@ fn close_dialogue_spacing_and_status() {
 }
 
 #[test]
+fn save_warning_uses_the_selected_scene() {
+    let mut app = Studio::new().unwrap();
+    app.scene = Scene::default();
+    let preview = activity::from_text("fn preview(){}").unwrap();
+    app.scene.finish.labels.source = preview.fingerprint.wrapping_add(1);
+    app.scene.finish.labels.pins.push(crate::finish::Pin {
+        side: 0,
+        offset: 0.,
+        module: 0,
+        function: None,
+        caption: "Private".into(),
+        detail: String::new(),
+    });
+    app.refresh = false;
+    app.pending = Some(preview);
+    assert!(
+        app.save_snapshot(false)
+            .title()
+            .contains("Review before sharing")
+    );
+    let snapshot = app.save_snapshot(true);
+    assert_eq!(snapshot.scene.finish.labels.retained(), 0);
+    assert_eq!(snapshot.title(), "Save editable scene");
+}
+
+#[test]
 fn failed_preview_save_preserves_both_scenes() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = Context::default();
@@ -1509,7 +1589,12 @@ fn failed_preview_save_preserves_both_scenes() {
     let preview = app.render_scene();
     let file = dir.path().join("file");
     std::fs::write(&file, "not a directory").unwrap();
-    app.save_to(&ctx, Some(Action::Exit), true, file.join("save.json"));
+    app.save_to(
+        &ctx,
+        Some(Action::Exit),
+        app.save_snapshot(true),
+        file.join("save.json"),
+    );
     for _ in 0..200 {
         app.poll(&ctx);
         if app.job.is_none() {
@@ -1524,7 +1609,7 @@ fn failed_preview_save_preserves_both_scenes() {
     app.prefs.history = false;
     app.prefs.restore = false;
     let dest = dir.path().join("preview.json");
-    app.save_to(&ctx, None, true, dest.clone());
+    app.save_to(&ctx, None, app.save_snapshot(true), dest.clone());
     for _ in 0..200 {
         app.poll(&ctx);
         if app.job.is_none() {

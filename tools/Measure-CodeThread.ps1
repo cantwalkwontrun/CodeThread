@@ -1,7 +1,7 @@
 # Launch only the supplied CodeThread build. Measure process CPU and the busiest
 # per-process Windows GPU engine. Requires English performance counter names.
 # The restore callback corresponds to tray-icon 0.28 on Windows.
-param([Parameter(Mandatory)][string]$Binary,[ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Label='CodeThread',[ValidateRange(3,600)][int]$IdleSeconds=30,[switch]$Autoplay)
+param([Parameter(Mandatory)][string]$Binary,[ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Label='CodeThread',[ValidateRange(3,600)][int]$IdleSeconds=30,[switch]$Autoplay,[string]$LogDirectory=$PSScriptRoot)
 $Binary=(Resolve-Path -LiteralPath $Binary).Path
 $ErrorActionPreference='Stop'
 if(-not ('CTProbe' -as [type])) {
@@ -54,7 +54,7 @@ function Measure-CodeThreadPhase([string]$phase,[int]$count) {
         throw "Expected visible, restored window in $phase"
     }
     $obj=[pscustomobject]@{phase=$phase;version=$Label; visible=[CTProbe]::IsWindowVisible($h);minimised=[CTProbe]::IsIconic($h);tray=([CTProbe]::Tray($proc.Id) -ne 0);wallSec=[math]::Round($secs,3);cpuMs=$ms;cpuPercent=[math]::Round($ms/10/$secs/[Environment]::ProcessorCount,5);oneCorePercent=[math]::Round($ms/10/$secs,4);gpuSampleCount=$gpu.Count;gpuAvg=$gpu.Average;gpuPeak=$gpu.Maximum;workingSetMiB=[math]::Round($proc.WorkingSet64/1MB,2)}
-    $obj | ConvertTo-Json -Compress | Tee-Object -FilePath (Join-Path $PSScriptRoot "$Label.jsonl") -Append
+    $obj | ConvertTo-Json -Compress | Tee-Object -FilePath (Join-Path $LogDirectory "$Label.jsonl") -Append
 }
 $proc=Start-Process -FilePath (Resolve-Path -LiteralPath $Binary).Path -WorkingDirectory (Split-Path -Parent $Binary) -WindowStyle Normal -PassThru
 try {
@@ -62,9 +62,9 @@ try {
         Start-Sleep -Milliseconds 200
         $proc.Refresh()
         $h=$proc.MainWindowHandle
-        if($h -ne 0 -and $proc.MainWindowTitle -eq "CodeThread"){break}
+        if($h -ne 0 -and $proc.MainWindowTitle -match "^CodeThread(?:\s|$)"){break}
     }
-    if($proc.MainWindowTitle -ne 'CodeThread'){throw "Window not ready"}
+    if($proc.MainWindowTitle -notmatch '^CodeThread(?:\s|$)'){throw "Window not ready"}
     $tray=[CTProbe]::Tray($proc.Id)
     Start-Sleep -Seconds 2
     # Use -Autoplay only for an explicitly configured autoplay profile.

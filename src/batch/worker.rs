@@ -367,13 +367,13 @@ fn free_mib(_: &Path) -> Option<u64> {
 fn codecs(cancel: &AtomicBool) -> Result<String, String> {
     use std::process::Stdio;
     let mut log = tempfile::tempfile().map_err(err)?;
-    let mut child = export::encoder_command()
-        .args(["-hide_banner", "-encoders"])
+    let mut cmd = export::encoder_command();
+    cmd.args(["-hide_banner", "-encoders"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdout(log.try_clone().map_err(err)?)
-        .spawn()
-        .map_err(|e| format!("Cannot start FFmpeg. {e}"))?;
+        .stdout(log.try_clone().map_err(err)?);
+    let mut child =
+        crate::child_job::spawn(cmd).map_err(|e| format!("Cannot start FFmpeg. {e}"))?;
     let started = Instant::now();
     loop {
         match child.try_wait() {
@@ -760,7 +760,8 @@ fn encode(
     let n = if probe { 1 } else { s.total() };
     let stage = if probe { "Testing encoder" } else { "Encoding" };
     state.update(stage, 0, n, 0., 0);
-    export::run_encoder(cmd.arg(&tmp), &state.cancel, |pipe| {
+    cmd.arg(&tmp);
+    export::run_encoder(cmd, &state.cancel, |pipe| {
         let mut elapsed = Duration::ZERO;
         let mut sequence = OFFSET;
         for i in 0..n {

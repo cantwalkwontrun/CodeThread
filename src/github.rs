@@ -91,11 +91,6 @@ fn download(
     );
     #[cfg(not(windows))]
     let mut cmd = Command::new("curl");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
     cmd.arg("--disable");
     let url = if let Some(id) = asset {
         cmd.args([
@@ -113,47 +108,57 @@ fn download(
     } else {
         format!("https://api.github.com/{path}")
     };
-    let mut child = cmd
-        .args([
-            "--silent",
-            "--globoff",
-            "--max-time",
-            if package { "180" } else { "30" },
-            "--max-filesize",
-            if package {
-                "134217728"
-            } else if asset.is_some() {
-                "65536"
-            } else {
-                "16777216"
-            },
-            "--user-agent",
-            "CodeThread",
-            "--output",
-        ])
-        .arg(&file)
-        .args(["--write-out", "%{http_code}", "--"])
-        .arg(url)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("GitHub listing needs curl. {e}"))?;
-    let job = crate::child_job::Job::new(&child);
-    loop {
+    cmd.args([
+        "--silent",
+        "--globoff",
+        "--max-time",
+        if package { "180" } else { "30" },
+        "--max-filesize",
+        if package {
+            "134217728"
+        } else if asset.is_some() {
+            "65536"
+        } else {
+            "16777216"
+        },
+        "--user-agent",
+        "CodeThread",
+        "--output",
+    ])
+    .arg(&file)
+    .args(["--write-out", "%{http_code}", "--"])
+    .arg(url)
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .stdout(Stdio::piped());
+    let mut child =
+        crate::child_job::spawn(cmd).map_err(|e| format!("GitHub listing needs curl. {e}"))?;
+    let status = loop {
         if cancel.load(Ordering::Relaxed) {
-            job.terminate(&mut child);
+            let _ = child.kill();
             let _ = child.wait();
             return Err("Cancelled".into());
         }
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
         }
-        std::thread::sleep(Duration::from_millis(40));
+    };
+    #[cfg(windows)]
+    let stdout = child.stdout();
+    #[cfg(not(windows))]
+    let stdout = &mut child.stdout;
+    let mut code = [0; 3];
+    if std::io::Read::read_exact(stdout.as_mut().unwrap(), &mut code).is_err() {
+        return Err("GitHub request failed before returning an HTTP status.".into());
     }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    match output.stdout.as_slice() {
-        b"200" if output.status.success() => {}
+    match &code {
+        b"200" if status.success() => {}
         b"403" | b"429" => {
             return Err(
                 "GitHub API limit or access restriction. Try later or paste a repository URL."
@@ -551,13 +556,34 @@ fn list(owner: String, stop: &AtomicBool) -> Result<Discovery, String> {
     rows.retain(|row| row.owned(&owner) && seen.insert(row.name.to_ascii_lowercase()));
     Ok(Discovery::List(owner, rows))
 }
-fn releases(owner: String, name: String, stop: &AtomicBool) -> Result<Discovery, String> {
-    let tags = pages::<Release>(&format!("repos/{owner}/{name}/releases"), stop)?
-        .into_iter()
-        .filter(|r| !r.draft && !r.tag_name.is_empty())
-        .map(|r| r.tag_name)
-        .collect();
-    Ok(Discovery::Tags(owner, name, tags))
+fn releases(owner: &str, name: &str, stop: &AtomicBool) -> Result<Vec<String>, String> {
+    Ok(
+        pages::<Release>(&format!("repos/{owner}/{name}/releases"), stop)?
+            .into_iter()
+            .filter(|r| !r.draft && !r.tag_name.is_empty())
+            .map(|r| r.tag_name)
+            .collect(),
+    )
+}
+fn refresh_pins(
+    rows: &mut [Repo],
+    pinned: &std::collections::HashSet<String>,
+    stop: &AtomicBool,
+    mut lookup: impl FnMut(&str) -> Result<Vec<String>, String>,
+) -> Result<(), String> {
+    for row in rows {
+        if stop.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        if pinned.contains(&row.name.to_ascii_lowercase()) {
+            // Reconciliation preserves the pin. None blocks import until verified.
+            row.tags = lookup(&row.name).ok();
+            if stop.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+        }
+    }
+    Ok(())
 }
 #[derive(Default, PartialEq, Copy, Clone)]
 enum Choice {
@@ -884,15 +910,23 @@ impl Picker {
                                         );
                                     }
                                 }
+                            } else if !r.tag.is_empty() {
+                                ComboBox::from_id_salt("revision")
+                                    .width(105.)
+                                    .truncate()
+                                    .selected_text(RichText::new(format!("! {}", r.tag)).color(AMBER))
+                                    .show_ui(ui, |ui| {
+                                        changed |= ui.choice(&mut r.tag, String::new(), "Default branch").changed();
+                                    })
+                                    .response.on_hover_text(format!("{} is unverified. Verify this release or choose the default branch.", r.tag));
+                                if ui.button("Verify").on_hover_text(format!("Reload releases for {}", r.name)).clicked() {
+                                    request = Some(r.name.clone());
+                                }
                             } else {
-                                let source = if r.tag.is_empty() {
-                                    "Default branch".to_owned()
-                                } else {
-                                    format!("Release · {}", r.tag)
-                                };
+                                let source = "Default branch";
                                 ui.allocate_ui_with_layout(vec2(105., 30.), Layout::left_to_right(Align::Center), |ui| {
                                     ui.set_width(105.);
-                                    ui.add(Label::new(&source).truncate()).on_hover_text(&source);
+                                    ui.add(Label::new(source).truncate()).on_hover_text(source);
                                 });
                                 ui.spacing_mut().button_padding.x = 8.;
                                 let releases = ui
@@ -1029,7 +1063,7 @@ impl Studio {
             let conflict = comparison && (count > 1 || selected.any(|(_, r)| !r.tag.is_empty()));
             let missing = self.picker.unavailable();
             if missing {
-                ui.colored_label(AMBER,"A selected release is unavailable. Choose another source or deselect the repository.");
+                ui.colored_label(AMBER,"Verify the selected release, choose another source or deselect the repository.");
             } else if conflict {
                 ui.colored_label(
                     AMBER,
@@ -1069,7 +1103,8 @@ impl Studio {
         } else if let Some(repo) = request {
             let owner = self.picker.owner.clone();
             self.start(ctx, "Loading releases", 0, move |_, c| {
-                releases(owner, repo, c).map(ResultKind::Discovery)
+                let tags = releases(&owner, &repo, c)?;
+                Ok(ResultKind::Discovery(Discovery::Tags(owner, repo, tags)))
             });
         }
     }
@@ -1105,22 +1140,14 @@ impl Studio {
                     .picker
                     .repos
                     .iter()
-                    .filter(|r| !r.tag.is_empty())
-                    .map(|r| r.name.to_ascii_lowercase())
+                    .enumerate()
+                    .filter(|(i, r)| self.picker.selected(*i) && !r.tag.is_empty())
+                    .map(|(_, r)| r.name.to_ascii_lowercase())
                     .collect();
                 self.start(ui.ctx(), "Listing repositories", 0, move |_, c| {
                     let mut result = list(owner.clone(), c)?;
                     if let Discovery::List(_, rows) = &mut result {
-                        for r in rows
-                            .iter_mut()
-                            .filter(|r| pinned.contains(&r.name.to_ascii_lowercase()))
-                        {
-                            if let Discovery::Tags(_, _, tags) =
-                                releases(owner.clone(), r.name.clone(), c)?
-                            {
-                                r.tags = Some(tags);
-                            }
-                        }
+                        refresh_pins(rows, &pinned, c, |name| releases(&owner, name, c))?;
                     }
                     Ok(ResultKind::Discovery(result))
                 });
@@ -1281,6 +1308,55 @@ mod tests {
         assert_ne!(app.git_stamp(), old);
     }
     #[test]
+    fn failed_pin_refresh_keeps_list_and_requires_verification() {
+        let mut app = Studio::new().unwrap();
+        app.url = "https://github.com/demo".into();
+        let rows = || vec![row("demo", "api"), row("demo", "ui")];
+        app.github_result(Discovery::List("demo".into(), rows()));
+        app.picker.choice = Choice::All;
+        for repo in &mut app.picker.repos {
+            repo.tag = "v1".into();
+            repo.tags = Some(vec!["v1".into()]);
+        }
+        let mut fresh = rows();
+        fresh.push(row("demo", "new"));
+        let pinned = ["api".into(), "ui".into()].into_iter().collect();
+        refresh_pins(
+            &mut fresh,
+            &pinned,
+            &AtomicBool::new(false),
+            |name| match name {
+                "api" => Err("offline".into()),
+                "ui" => Ok(vec!["v1".into()]),
+                _ => panic!("unexpected lookup"),
+            },
+        )
+        .unwrap();
+        app.github_result(Discovery::List("demo".into(), fresh));
+        assert_eq!(app.picker.repos.len(), 3);
+        assert_eq!(app.picker.repos[0].tag, "v1");
+        assert!(app.picker.repos[0].tags.is_none());
+        assert!(app.picker.unavailable());
+        let blocked = app.git_stamp();
+        app.github_result(Discovery::Tags(
+            "demo".into(),
+            "api".into(),
+            vec!["v1".into()],
+        ));
+        assert!(!app.picker.unavailable());
+        assert_ne!(blocked, app.git_stamp());
+    }
+    #[test]
+    fn pin_refresh_propagates_cancellation_during_last_lookup() {
+        let stop = AtomicBool::new(false);
+        let pinned = ["api".into()].into_iter().collect();
+        let result = refresh_pins(&mut [row("demo", "api")], &pinned, &stop, |_| {
+            stop.store(true, Ordering::Relaxed);
+            Err("Cancelled".into())
+        });
+        assert_eq!(result, Err("Cancelled".into()));
+    }
+    #[test]
     fn compact_picker_stacks_source_under_name() {
         use egui_kittest::{Harness, kittest::Queryable};
         let mut app = Studio::new().unwrap();
@@ -1388,9 +1464,7 @@ mod tests {
         };
         assert!(rows.iter().all(|r| r.owned(&owner)));
         assert!(rows.iter().any(|r| r.name == repo));
-        let Discovery::Tags(_, _, tags) = releases(owner, repo.into(), &stop).unwrap() else {
-            panic!()
-        };
+        let tags = releases(&owner, repo, &stop).unwrap();
         let current = (url.clone(), String::new());
         let release = (url, tags[0].clone());
         let load = |sources: &[(String, String)]| {

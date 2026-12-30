@@ -176,10 +176,50 @@ fn notes(body: &str) -> Vec<String> {
     }
     out
 }
+// Only the per-user MSI location is replaced by Windows Installer. A
+// standalone copy must not launch an MSI then reopen its own old binary.
+fn installed_executable(exe: &std::path::Path, local: Option<&std::path::Path>) -> bool {
+    if !cfg!(windows) || exe.with_file_name("portable.flag").exists() {
+        return false;
+    }
+    local.is_some_and(|root| {
+        let expected = root
+            .join("Programs")
+            .join("CodeThread")
+            .join("CodeThread.exe");
+        std::fs::canonicalize(expected)
+            .is_ok_and(|path| std::fs::canonicalize(exe).is_ok_and(|p| p == path))
+    })
+}
+
+#[test]
+#[cfg(windows)]
+fn only_installed_copy_uses_msi() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path();
+    let install = local.join("Programs/CodeThread");
+    std::fs::create_dir_all(&install).unwrap();
+    let exe = install.join("CodeThread.exe");
+    std::fs::write(&exe, []).unwrap();
+    let copy = local.join("CodeThread.exe");
+    std::fs::copy(&exe, &copy).unwrap();
+    assert!(installed_executable(&exe, Some(local)));
+    assert!(!installed_executable(&copy, Some(local)));
+    assert!(!installed_executable(&exe, None));
+    std::fs::write(install.join("portable.flag"), []).unwrap();
+    assert!(!installed_executable(&exe, Some(local)));
+}
+
 impl Offer {
     pub(super) fn new(release: &Published, v: &str, same: bool) -> Self {
-        let portable =
-            std::env::current_exe().is_ok_and(|p| p.with_file_name("portable.flag").is_file());
+        let portable = std::env::current_exe().ok().is_none_or(|exe| {
+            !installed_executable(
+                &exe,
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .as_deref(),
+            )
+        });
         let suffix = if portable { "-Portable.zip" } else { ".msi" };
         let name = format!("CodeThread-{v}-Windows-x64{suffix}");
         let package = release

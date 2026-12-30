@@ -994,9 +994,12 @@ impl Studio {
                 .on_hover_text("Choose a keyframe by its position in the track.")
                 .labelled_by(l.id);
             d.key = k - 1;
+            let ready = !d.has_draft();
+            let resolve = "Apply or cancel the pending key edit first.";
             if ui
-                .button("Seek")
+                .add_enabled(ready, Button::new("Seek"))
                 .on_hover_text("Move the playhead to the selected key.")
+                .on_disabled_hover_text(resolve)
                 .clicked()
             {
                 let (_, frame) = s
@@ -1004,14 +1007,13 @@ impl Studio {
                     .key_frames(tr.keys[d.key][0], s.count(), s.reverse);
                 self.time = frame as f64 / s.rate();
                 self.playing = false;
-                d.edit = None;
             }
             if ui
-                .add(Icon::Trash.action("Delete key"))
+                .add_enabled(ready, Icon::Trash.action("Delete key"))
                 .on_hover_text("Remove only the selected keyframe.")
+                .on_disabled_hover_text(resolve)
                 .clicked()
             {
-                d.edit = None;
                 tr.keys.remove(d.key);
             }
             if ui
@@ -2705,6 +2707,38 @@ fn slider_key_uses_source_phase_and_replaces_only_the_current_key() {
     app.key_slider(1);
     assert_eq!(app.scene.animation.tracks.len(), 1);
     assert_eq!(app.desk.edit, Some((0, 1., phase)));
+}
+
+#[test]
+fn pending_key_edit_blocks_seek_and_delete_until_cancelled() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let mut a = Studio::new().unwrap();
+    a.page = Page::Animate;
+    a.desk.channel = 145;
+    a.scene.animation.tracks = Arc::new(vec![Track {
+        channel: 145,
+        ease: Default::default(),
+        keys: vec![[0.5, 0.15]],
+    }]);
+    a.time = 0.;
+    a.desk.edit = Some((145, 0.6, 0.));
+    let tracks = a.scene.animation.tracks.clone();
+    let mut h = Harness::builder()
+        .with_size(vec2(520., 1800.))
+        .build_ui_state(|ui, a: &mut Studio| a.timeline(ui), a);
+    h.run();
+    for label in ["Seek", "Delete key"] {
+        h.get_by_label(label).click();
+        h.run();
+        assert_eq!(h.state().desk.edit, Some((145, 0.6, 0.)));
+        assert_eq!(h.state().time, 0.);
+        assert_eq!(h.state().scene.animation.tracks, tracks);
+    }
+    h.get_by_label("Cancel key edit").click();
+    h.run();
+    h.get_by_label("Delete key").click();
+    h.run();
+    assert!(h.state().scene.animation.tracks.is_empty());
 }
 
 #[test]

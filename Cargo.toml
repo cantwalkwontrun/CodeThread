@@ -1,6 +1,6 @@
 [package]
 name = "codethread"
-version = "1.2.0"
+version = "1.3.0"
 license = "MIT"
 repository = "https://github.com/cantwalkwontrun/CodeThread"
 edition = "2024"
@@ -60,7 +60,9 @@ egui_kittest={version="0.38.0",features=["wgpu"]}
 
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility"] }
+windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
+process-wrap = { version = "10.0.2", default-features = false, features = ["std", "job-object", "creation-flags"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Cryptography", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility"] }
 tray-icon = { version = "0.28.0", default-features = false }
 
 [build-dependencies]

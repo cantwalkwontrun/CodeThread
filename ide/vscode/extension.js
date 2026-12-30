@@ -47,13 +47,12 @@ function activate(context) {
     if (!automatic && queued?.auto !== undefined) queued = undefined;
     vscode.window.showInformationMessage('CodeThread refresh on save ' + (automatic ? 'enabled for the active editor' : 'disabled'));
   });
-  async function open(args, source, requested = generation, auto) {
+  async function open(kind, args, source, requested = generation, auto) {
     if (requested !== generation) return;
     const destination = target;
-    // One helper at a time per connection. A newer snapshot replaces any
-    // unsent one, including during the first executable picker.
+    // One helper at a time per connection. Manual requests take priority.
     if (destination && busy) {
-      if (!queued || queued.auto !== undefined || auto === undefined) queued = { args, source, auto };
+      if (!queued || queued.auto !== undefined || auto === undefined) queued = { kind, args, source, auto };
       return;
     }
     busy = !!destination;
@@ -64,22 +63,24 @@ function activate(context) {
       busy = false;
       const next = queued;
       queued = undefined;
-      if (next) {
-        open(next.args, next.source, requested, next.auto).catch(error);
-      } else if (failure) {
-        automatic = false;
+      if (failure && (!next || auto === undefined)) {
+        if (!next) automatic = false;
         error(failure);
       }
+      if (next) open(next.kind, next.args, next.source, requested, next.auto).catch(error);
     };
     try {
       const saved = context.globalState.get('exe');
       const exe = saved && fs.existsSync(saved) ? saved : await pick();
       if (requested !== generation || (auto !== undefined && (!automatic || auto !== autoVersion))) return;
       if (!exe) { queued = undefined; return; }
-      if (destination && queued) return;
+      // A save can supersede the same buffer, never a selection or project.
+      if (destination && queued && (queued.auto === undefined || auto !== undefined ||
+          (kind === 'buffer' && args[1] === queued.args[1]))) return;
       if (destination) args = ['--refresh', destination, ...args];
       const child = spawn(exe, args, { cwd: path.dirname(exe), shell: false,
-        windowsHide: false, stdio: [source === undefined ? 'ignore' : 'pipe', 'ignore', 'ignore'] });
+        // Standalone previews must survive the extension host exiting.
+        detached: !destination, windowsHide: false, stdio: [source === undefined ? 'ignore' : 'pipe', 'ignore', 'ignore'] });
       child.once('error', destination ? complete : error);
       if (destination) {
         launched = true;
@@ -115,14 +116,14 @@ function activate(context) {
       const source = id === 'selection'
         ? 'selection-line-' + (editor.selection.start.line + 1) + path.extname(name)
         : name;
-      await open(['--editor-stdin', snapshotName(doc, source)], text);
+      await open(id, ['--editor-stdin', snapshotName(doc, source)], text);
     });
   }
   if (vscode.workspace.onDidSaveTextDocument) context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument(doc => {
       if (!automatic || !target || doc !== vscode.window.activeTextEditor?.document) return;
       const source = doc.getText();
-      if (source.trim()) open(['--editor-stdin', snapshotName(doc, bufferName(doc))], source, generation, autoVersion).catch(error);
+      if (source.trim()) open('buffer', ['--editor-stdin', snapshotName(doc, bufferName(doc))], source, generation, autoVersion).catch(error);
     })
   );
   register('project', async () => {
@@ -133,7 +134,7 @@ function activate(context) {
       uri = folders.length === 1 ? folders[0].uri : (await vscode.window.showWorkspaceFolderPick())?.uri;
     }
     if (!uri || uri.scheme !== 'file') throw new Error('Open a local folder or saved workspace.');
-    await open(['--open', uri.fsPath], undefined, requested);
+    await open('project', ['--open', uri.fsPath], undefined, requested);
   });
 }
 module.exports = { activate };

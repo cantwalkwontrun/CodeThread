@@ -399,8 +399,30 @@ impl Index {
         }
     }
     pub fn finish(mut self) -> Profile {
-        let mut edges = BTreeMap::<(usize, usize), (u32, u32)>::new();
+        let mut edges = EdgeCounts::new();
+        let imports = self.resolve_imports(&mut edges);
+        self.resolve_calls(imports, &mut edges);
+        self.profile.mark_recursive();
+        self.profile.edges = edges
+            .into_iter()
+            .map(|((from, to), (calls, imports))| Edge {
+                from,
+                to,
+                calls,
+                imports,
+            })
+            .collect();
+        let local = &mut self.profile.local;
+        for edge in &self.profile.edges {
+            if let Some(&idx) = local.module_repository.get(edge.from) {
+                local.repositories[idx].links += 1;
+            }
+        }
+        self.profile
+    }
+    fn resolve_imports(&mut self, edges: &mut EdgeCounts) -> HashSet<(usize, usize)> {
         let mut imports = HashSet::new();
+        let mut direct = std::mem::take(&mut self.profile.local.direct_imports);
         let paths: HashMap<_, _> = self
             .profile
             .local
@@ -409,21 +431,9 @@ impl Index {
             .enumerate()
             .map(|(i, p)| (p.as_str(), i))
             .collect();
-        // Independently cloned projects can define the same symbol. Resolve within each repository.
-        let root = |i: usize| {
-            let prefix = self.profile.local.paths[i]
-                .split('/')
-                .next()
-                .unwrap_or_default();
-            self.profile
-                .local
-                .module_repository
-                .get(i)
-                .map(|&r| self.profile.local.repositories[r].checkout)
-                .ok_or(prefix)
-        };
+        let root = |i| self.profile.local.repository_scope(i);
         let related = |a, b| !self.isolate_repositories || root(a) == root(b);
-        for (from, s) in self.imports {
+        for (from, s) in std::mem::take(&mut self.imports) {
             let spec = s
                 .trim()
                 .trim_matches(|c| matches!(c, '(' | ')' | '\'' | '"' | '<' | '>' | ';'));
@@ -497,7 +507,7 @@ impl Index {
                             && self.langs[to] == "JS"
                         {
                             if to != from {
-                                self.profile.local.direct_imports.insert((from, to));
+                                direct.insert((from, to));
                             }
                             if to != from && imports.insert((from, to)) {
                                 edges.entry((from, to)).or_default().1 += 1;
@@ -537,19 +547,70 @@ impl Index {
                 }
             }
         }
-        for (from, owner, name) in self.calls {
+        self.profile.local.direct_imports = direct;
+        imports
+    }
+
+    fn resolve_calls(&mut self, imports: HashSet<(usize, usize)>, edges: &mut EdgeCounts) {
+        let root = |i| self.profile.local.repository_scope(i);
+        // Each scope records a unique definition or None for an ambiguous name.
+        // Imports are already restricted to the same language and checkout.
+        let module_scoped =
+            |m: usize| !matches!(self.langs[m], "Go" | "C" | "C#" | "Java" | "Rust");
+        let scope = |m: usize| {
+            let lang = self.langs[m];
+            (
+                lang,
+                self.isolate_repositories.then(|| root(m)),
+                module_scoped(m).then_some(m),
+            )
+        };
+        let mut visible = vec![HashSet::new(); self.langs.len()];
+        for (from, to) in imports {
+            if module_scoped(from) {
+                visible[from].insert(to);
+            }
+        }
+        let mut definitions = HashMap::new();
+        for (name, ids) in &self.defs {
+            for &id in ids {
+                let key = (scope(self.profile.functions[id].module), name.as_str());
+                definitions
+                    .entry(key)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(id));
+            }
+        }
+        fn unique(mut candidates: impl Iterator<Item = Option<usize>>) -> Option<usize> {
+            let first = candidates.next()??;
+            candidates.next().is_none().then_some(first)
+        }
+        // add() appends calls in module order, so only retain one module's cache.
+        let mut resolved = HashMap::new();
+        let mut previous = None;
+        for (from, owner, name) in std::mem::take(&mut self.calls) {
             let Some(ids) = self.defs.get(&name) else {
                 continue;
             };
-            let mut possible = ids.iter().copied().filter(|&id| {
-                let m = self.profile.functions[id].module;
-                related(from, m)
-                    && self.langs[m] == self.langs[from]
-                    && (m == from
-                        || imports.contains(&(from, m))
-                        || matches!(self.langs[from], "Go" | "C" | "C#" | "Java" | "Rust"))
+            if previous != Some(from) {
+                resolved.clear();
+                previous = Some(from);
+            }
+            let target = *resolved.entry(name).or_insert_with_key(|name| {
+                // Search the smaller of the definition list and the visible scopes.
+                let imported = &visible[from];
+                if ids.len() <= imported.len() {
+                    return unique(ids.iter().filter_map(|&id| {
+                        let m = self.profile.functions[id].module;
+                        (m == from || imported.contains(&m)).then_some(Some(id))
+                    }));
+                }
+                unique(
+                    std::iter::once(from)
+                        .chain(imported.iter().copied())
+                        .filter_map(|m| definitions.get(&(scope(m), name.as_str())).copied()),
+                )
             });
-            let target = possible.next().filter(|_| possible.next().is_none());
             let Some(id) = target else { continue };
             let func = &mut self.profile.functions[id];
             func.incoming += 1;
@@ -560,49 +621,49 @@ impl Index {
                 self.profile.links.push((parent, id));
             }
         }
+    }
+}
+
+type EdgeCounts = BTreeMap<(usize, usize), (u32, u32)>;
+
+impl Local {
+    // Independently cloned projects can define the same symbol. Prefer
+    // checkout identity and fall back to the root prefix for local folders.
+    fn repository_scope(&self, i: usize) -> Result<usize, &str> {
+        self.module_repository
+            .get(i)
+            .map(|&r| self.repositories[r].checkout)
+            .ok_or_else(|| self.paths[i].split('/').next().unwrap_or_default())
+    }
+}
+
+impl Profile {
+    fn mark_recursive(&mut self) {
         // Strongly connected components identify both direct and mutual recursion.
         let mut graph = petgraph::graph::DiGraph::<(), ()>::new();
-        for _ in &self.profile.functions {
+        for _ in &self.functions {
             graph.add_node(());
         }
-        for &(a, b) in &self.profile.links {
+        for &(a, b) in &self.links {
             graph.add_edge((a as u32).into(), (b as u32).into(), ());
             if a == b {
-                self.profile.functions[a].recursive = true;
+                self.functions[a].recursive = true;
             }
         }
         for component in petgraph::algo::kosaraju_scc(&graph) {
             if component.len() > 1 {
                 for id in component {
-                    self.profile.functions[id.index()].recursive = true;
+                    self.functions[id.index()].recursive = true;
                 }
             }
         }
-        for f in &self.profile.functions {
+        for f in &self.functions {
             if f.recursive {
-                self.profile.modules[f.module].recursive += 1;
+                self.modules[f.module].recursive += 1;
             }
         }
-        self.profile.edges = edges
-            .into_iter()
-            .map(|((from, to), (calls, imports))| Edge {
-                from,
-                to,
-                calls,
-                imports,
-            })
-            .collect();
-        let local = &mut self.profile.local;
-        for edge in &self.profile.edges {
-            if let Some(&idx) = local.module_repository.get(edge.from) {
-                local.repositories[idx].links += 1;
-            }
-        }
-        self.profile
     }
-}
 
-impl Profile {
     // Assign related modules to the same primary stream. Only numeric routing
     // survives a save. Paths and workspace names belong to the active import.
     pub fn group_sources(&mut self) -> Option<[u64; 4]> {
@@ -695,6 +756,36 @@ impl Profile {
         }
         Ok(())
     }
+}
+
+#[test]
+fn repeated_calls_preserve_scope_ambiguity_and_order() {
+    let mut index = Index::default();
+    index.add("a.js", "export function run() {}", 24);
+    index.add(
+        "b.js",
+        "function run() {} function local() {run(); run();}",
+        50,
+    );
+    index.add(
+        "c.js",
+        "import './a.js'; function useIt() {run(); run();}",
+        49,
+    );
+    index.add(
+        "d.js",
+        "import './a.js'; import './b.js'; function both() {run(); run();}",
+        65,
+    );
+    index.add(
+        "e.js",
+        "function run() {} function run() {} function dup() {run(); run();}",
+        66,
+    );
+    let p = index.finish();
+    assert_eq!(p.links, [(2, 1), (2, 1), (3, 0), (3, 0)]);
+    assert_eq!(p.functions[0].incoming, 2);
+    assert_eq!(p.functions[1].incoming, 2);
 }
 
 #[test]

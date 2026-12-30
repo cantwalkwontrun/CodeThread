@@ -191,8 +191,14 @@ impl Studio {
     pub(super) fn effects(&mut self, ui: &mut Ui) {
         let locks = &mut self.prefs.locks;
         let f = &mut self.scene.finish.fx;
-        ui.checkbox(&mut f.enabled, "Enable effects")
-            .on_hover_text("Bypass all effects without losing the mix.");
+        let mut enabled = f.enabled;
+        if ui
+            .checkbox(&mut enabled, "Enable effects")
+            .on_hover_text("Bypass all effects without losing the mix.")
+            .changed()
+        {
+            f.toggle_enabled();
+        }
         locks.slider(ui, Field::FxMix, "Mix", &mut f.mix, 0.0..=1., 0.8);
         let keyed = self
             .scene

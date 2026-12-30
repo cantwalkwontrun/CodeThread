@@ -10,6 +10,7 @@ import uuid
 import zipfile
 import warnings
 from xml.etree import ElementTree as ET
+from release_files import publish
 from release_checks import verify_executable, verify_payload, verify_portable, verify_vsix, file_id
 
 
@@ -24,6 +25,33 @@ class ReleaseChecks(unittest.TestCase):
         self.payload = root / "extracted"
         self.payload.mkdir()
         self.exe.write_bytes(b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86")
+
+    def test_publish_rollback_and_retry(self):
+        out = self.stage.parent / "downloads"
+        out.mkdir()
+        sources = [self.stage / name for name in ("new.zip", "app.msi", "extension.vsix", "checksums")]
+        for src in sources:
+            src.write_bytes(b"new")
+        for name in ("app.msi", "extension.vsix", "checksums", "unrelated"):
+            (out / name).write_bytes(b"old")
+        rename = Path.rename
+
+        def fail_extension(src, dest):
+            if src == sources[2]:
+                raise PermissionError("simulated replacement failure")
+            return rename(src, dest)
+
+        with patch.object(Path, "rename", fail_extension), self.assertRaises(PermissionError):
+            publish(sources, out)
+        self.assertFalse((out / "new.zip").exists())
+        self.assertEqual({f.name: f.read_bytes() for f in out.iterdir()},
+                         {n: b"old" for n in ("app.msi", "extension.vsix", "checksums", "unrelated")})
+        for src in sources:
+            src.write_bytes(b"new")
+        publish(sources, out)
+        for src in sources:
+            self.assertEqual((out / src.name).read_bytes(), b"new")
+        self.assertEqual((out / "unrelated").read_bytes(), b"old")
 
     def test_product_version(self):
         with patch("release_checks.subprocess.check_output", return_value=(

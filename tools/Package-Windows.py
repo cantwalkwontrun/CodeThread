@@ -6,6 +6,7 @@ import argparse
 from xml.etree import ElementTree as ET
 import hashlib
 import shutil
+from release_files import check_path, publish
 import subprocess
 import tempfile
 import time
@@ -29,10 +30,14 @@ parser.add_argument("--notices", type=Path, required=True)
 parser.add_argument("--wix", default="wix")
 parser.add_argument("--out", type=Path, required=True)
 args = parser.parse_args()
-out = args.out.resolve()
+out = args.out.absolute()
+check_path(out)
+if args.vsix.suffix.lower() != ".vsix" or ":" in args.vsix.name:
+    raise ValueError("Expected a .vsix filename")
+check_path(args.vsix.absolute())
 out.mkdir(parents=True, exist_ok=True)
 
-def package(stage, temp):
+def package(stage, temp, release):
     doc = ET.Element("Wix", xmlns="http://wixtoolset.org/schemas/v4/wxs")
     elem = ET.SubElement
     app = elem(doc,"Package", Name=product, Manufacturer=product, Version=version,
@@ -82,7 +87,7 @@ def package(stage, temp):
              Target="[#Program]",WorkingDirectory="INSTALLFOLDER",Icon="app.ico")
     source=temp/"app.wxs"
     ET.ElementTree(doc).write(source,encoding="utf-8",xml_declaration=True)
-    target=out/(name+".msi")
+    target=release/(name+".msi")
     subprocess.run([args.wix,"build","-arch","x64","-pdbtype","none","-o",target,source],cwd=temp,check=True)
     # Verify the compiled MSI, including where Windows will place each link.
     check = temp/"verify.wxs"
@@ -103,14 +108,16 @@ def package(stage, temp):
         raise ValueError("Expected one CodeThread shortcut in Start and one on the desktop")
     return target
 
-with tempfile.TemporaryDirectory() as td:
+with tempfile.TemporaryDirectory(dir=out, prefix=".package-") as td:
     temp=Path(td)
+    release=temp/"release"
+    release.mkdir()
     stage=temp/"CodeThread"
     stage.mkdir()
-    with zipfile.ZipFile(args.vsix) as z:
+    vsix=release/args.vsix.name
+    shutil.copyfile(args.vsix,vsix)
+    with zipfile.ZipFile(vsix) as z:
         verify_vsix(z,root/"ide/vscode",version)
-    if args.vsix.resolve().parent != out:
-        shutil.copyfile(args.vsix,out/args.vsix.name)
     items = ["README.md","LICENSE","Obsidian.json",
         "assets/CodeThread-banner.svg","assets/CodeThread-logo.svg","assets/CodeThread.ico",
         "assets/CodeThread.png","assets/CodeThread.svg","assets/Obsidian.png","assets/Tray-16.png",
@@ -126,7 +133,7 @@ with tempfile.TemporaryDirectory() as td:
         (stage/item).parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(source,stage/item)
     shutil.copyfile(args.exe,stage/"CodeThread.exe")
-    shutil.copyfile(args.vsix,stage/f"CodeThread-VSCode-{version}.vsix")
+    shutil.copyfile(vsix,stage/f"CodeThread-VSCode-{version}.vsix")
     verify_executable(stage/"CodeThread.exe",product,version)
     (stage/"THIRD-PARTY-NOTICES.txt").write_text(verified_notices(root,args.notices), encoding="utf8")
     # Both distributions carry the same identity. Repacking identical files
@@ -138,16 +145,19 @@ with tempfile.TemporaryDirectory() as td:
             payload.update(hashlib.sha256(path.read_bytes()).digest())
     build = f"# CodeThread-build {version} {time.time_ns()} {payload.hexdigest()}"
     (stage/"CodeThread-build.txt").write_text(build+"\n", encoding="ascii")
-    installer=package(stage,temp)
+    installer=package(stage,temp,release)
     (stage/"portable.flag").write_text("Keep this file to store settings in Data next to CodeThread.exe.\n")
-    archive=out/(name+"-Portable.zip")
+    archive=release/(name+"-Portable.zip")
     with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED,compresslevel=8) as z:
         for f in sorted(stage.rglob("*")):
             if f.is_file():
                 z.write(f,f.relative_to(temp).as_posix())
     with zipfile.ZipFile(archive) as z:
         verify_portable(stage,z)
-    sums=out/f"CodeThread-{version}-SHA256SUMS.txt"
+    sums=release/f"CodeThread-{version}-SHA256SUMS.txt"
     sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
-                            for p in [installer,archive,args.vsix]) + build + "\n",encoding="utf8")
-    print(sums.read_text())
+                            for p in [installer,archive,vsix]) + build + "\n",encoding="utf8")
+    if args.vsix.resolve().parent == out.resolve() and args.vsix.read_bytes() != vsix.read_bytes():
+        raise ValueError("The extension changed during packaging. Retry with the updated file.")
+    publish([installer, archive, vsix, sums], out)
+    print((out/sums.name).read_text(encoding="utf8"))

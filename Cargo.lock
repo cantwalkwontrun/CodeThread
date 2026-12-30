@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "codethread"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "arboard",
  "base64",
@@ -653,6 +653,7 @@ dependencies = [
  "petgraph",
  "png",
  "pollster 0.4.0",
+ "process-wrap",
  "rfd",
  "roxmltree",
  "serde",
@@ -677,6 +678,7 @@ dependencies = [
  "unicode-segmentation",
  "walkdir",
  "wgpu",
+ "windows",
  "windows-sys 0.61.2",
  "winresource",
  "zip",
@@ -2001,6 +2003,18 @@ dependencies = [
 
 [[package]]
 name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
+name = "nix"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
@@ -2725,6 +2739,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "process-wrap"
+version = "10.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89291549ac1d51b93677833a3de18d4ad0bc97b25cbea8a7b3dc5377c3990dab"
+dependencies = [
+ "indexmap",
+ "nix 0.31.4",
+ "windows",
 ]
 
 [[package]]
@@ -4750,7 +4775,7 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "nix",
+ "nix 0.32.0",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",

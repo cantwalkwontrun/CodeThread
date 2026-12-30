@@ -27,19 +27,17 @@ local function run(args, input, auto)
   local ok, err = pcall(vim.system, args, { stdin = input, stdout = false, detach = true }, function(res)
     vim.schedule(function()
       if session ~= generation then return end
+      local pending
       if connected then
         busy = false
-        local pending = queued
+        pending = queued
         queued = nil
-        if pending then
-          run(pending.args, pending.input, pending.auto)
-          return
-        end
       end
-      if res.code ~= 0 then
-        automatic = false
+      if res.code ~= 0 and (not pending or not auto) then
+        if not pending then automatic = false end
         vim.notify('CodeThread failed to open. ' .. (res.stderr or ''), vim.log.levels.ERROR)
       end
+      if pending then run(pending.args, pending.input, pending.auto) end
     end)
   end)
   if not ok then error(err) end

@@ -99,6 +99,27 @@ struct Prepared {
     params: [[f32; 4]; 29],
     spine: Vec<scene::Sample>,
 }
+impl Prepared {
+    fn set_effects(&mut self, centre: &Scene, frame: u32, mid: f64) {
+        // Only the final pass composites the post effects. Sample them at
+        // frame centre regardless of the final shutter sample's animation.
+        let params = &mut self.params;
+        let fx = &centre.finish.fx;
+        if fx.active() {
+            params[24].copy_from_slice(&fx.levels[..4]);
+            params[25][..3].copy_from_slice(&fx.levels[4..7]);
+            params[26].copy_from_slice(&fx.levels[7..11]);
+            params[27].copy_from_slice(&fx.levels[11..]);
+            params[28][0] = mid as f32;
+            params[25][3] = fx.mix;
+            // Use the output frame rather than warped source time, including for shutter samples.
+            // Pack the index into normal f32 bits. A numeric cast aliases
+            // consecutive frames beyond 2^24 (1000 fps × 3600 s / 0.125).
+            let index = frame % centre.count() / fx.grain_hold.max(1);
+            params[14][3] = f32::from_bits(1_f32.to_bits() + index);
+        }
+    }
+}
 pub struct Renderer {
     geometry: Option<Geometry>,
     original: Shading,
@@ -114,6 +135,10 @@ pub struct Renderer {
     strands: Buffer,
     targets: Option<Targets>,
     routes: Option<RouteKey>,
+    #[cfg(test)]
+    reference_dispatch: bool,
+    #[cfg(test)]
+    dispatch_count: usize,
 }
 const ANCHOR_FLOATS: usize = crate::finish::MAX * 2 + 1;
 // Streak taps reach 64 reference pixels in each direction at every budget.
@@ -262,7 +287,10 @@ impl Renderer {
         Self::for_adapter("")
     }
     pub(crate) fn for_adapter(name: &str) -> Result<Self, String> {
-        let instance = Instance::default();
+        // Reuse backend discovery across the preview, gallery and export workers.
+        // Each renderer still owns its device, queue, resources and adapter choice.
+        static INSTANCE: std::sync::OnceLock<Instance> = std::sync::OnceLock::new();
+        let instance = INSTANCE.get_or_init(Instance::default);
         let list = || pollster::block_on(instance.enumerate_adapters(Backends::all()));
         ADAPTERS.get_or_init(|| list().iter().map(adapter_name).collect());
         let adapter = if name.is_empty() {
@@ -289,7 +317,11 @@ impl Renderer {
             })
         };
         let weave = module(include_str!("weave.wgsl"));
-        let light = module(include_str!("light.wgsl"));
+        let light = module(concat!(
+            include_str!("light.wgsl"),
+            "\n",
+            include_str!("bloom.wgsl")
+        ));
         let high = pipeline(d, &light, "full", "combine", Output::Hdr.format(), false);
         let png = pipeline(d, &light, "full", "png16", Output::Png16.format(), false);
         let params = buffer(d, BufferUsages::UNIFORM | BufferUsages::COPY_DST, 29 * 16);
@@ -343,7 +375,11 @@ impl Renderer {
         };
         let original = shading(
             &module(include_str!("obsidian_weave.wgsl")),
-            &module(include_str!("obsidian_light.wgsl")),
+            &module(concat!(
+                include_str!("obsidian_light.wgsl"),
+                "\n",
+                include_str!("bloom.wgsl")
+            )),
         );
         let cinema = shading(&weave, &light);
         Ok(Self {
@@ -362,6 +398,10 @@ impl Renderer {
 
             targets: None,
             routes: None,
+            #[cfg(test)]
+            reference_dispatch: false,
+            #[cfg(test)]
+            dispatch_count: 0,
         })
     }
     fn ensure_capacity(&mut self, points: u32) -> Result<(), String> {
@@ -480,7 +520,11 @@ impl Renderer {
             groups.push(group(
                 d,
                 self.shading(output).down.get_bind_group_layout(0),
-                &[(1, BindingResource::Sampler(&smp)), (2, view(i))],
+                &[
+                    (0, self.params.as_entire_binding()),
+                    (1, BindingResource::Sampler(&smp)),
+                    (2, view(i)),
+                ],
             ));
         }
         groups.push(group(
@@ -664,26 +708,10 @@ impl Renderer {
             };
             prepared.push(value);
         }
-        // Only the final pass composites the post effects. Sample them at
-        // frame centre regardless of the final shutter sample's animation.
-        let params = &mut prepared
+        prepared
             .last_mut()
             .expect("at least one shutter sample")
-            .params;
-        let fx = &centre.finish.fx;
-        if fx.active() {
-            params[24].copy_from_slice(&fx.levels[..4]);
-            params[25][..3].copy_from_slice(&fx.levels[4..7]);
-            params[26].copy_from_slice(&fx.levels[7..11]);
-            params[27].copy_from_slice(&fx.levels[11..]);
-            params[28][0] = mid as f32;
-            params[25][3] = fx.mix;
-            // Use the output frame rather than warped source time, including for shutter samples.
-            // Pack the index into normal f32 bits. A numeric cast aliases
-            // consecutive frames beyond 2^24 (1000 fps × 3600 s / 0.125).
-            let index = frame % s.count() / fx.grain_hold.max(1);
-            params[14][3] = f32::from_bits(1_f32.to_bits() + index);
-        }
+            .set_effects(&centre, frame, mid);
         let composite = if optics.shutter > 0. {
             let middle = prepared.len() / 2;
             if prepared.len() % 2 == 1 {
@@ -756,15 +784,33 @@ impl Renderer {
             check()?;
             out.write_all(&pixels).map_err(|e| e.to_string())
         };
+        // Geometry depends on the shutter time and lens, but pixel offsets
+        // are applied by the vertex shader. Scope reuse to this render only.
+        let mut resident = None;
         let mut draw = |rect: [u32; 4],
                         region: [u32; 4],
                         diagram: &mut Option<crate::finish::Diagram>|
          -> Result<Vec<u8>, String> {
             for i in 0..samples {
                 check()?;
-                let sample = &prepared[(i / spatial) as usize];
+                let index = (i / spatial) as usize;
+                let sample = &prepared[index];
                 if samples > 1 {
-                    self.dispatch(sample, passes[i as usize])?;
+                    let pass = passes[i as usize];
+                    let reuse = sample.layout.visual.aperture == 0. && resident == Some(index);
+                    #[cfg(test)]
+                    let reuse = reuse && !self.reference_dispatch;
+                    if reuse {
+                        self.queue.write_buffer(
+                            &self.params,
+                            17 * 16,
+                            bytemuck::cast_slice(&pass.pixel),
+                        );
+                    } else {
+                        self.dispatch(sample, pass)?;
+                        // The composite can change uniforms at the end of a tile.
+                        resident = (optics.shutter == 0. || prepared.len() > 1).then_some(index);
+                    }
                 }
                 let end = i + 1 == samples;
                 let mut layout = &sample.layout;
@@ -953,6 +999,10 @@ impl Renderer {
         }
     }
     fn dispatch(&mut self, sample: &Prepared, pass: Pass) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            self.dispatch_count += 1;
+        }
         let s = &sample.layout;
         self.ensure_capacity(s.steps() * s.filaments)?;
         let v = &s.visual;
@@ -1540,3 +1590,27 @@ fn shutter_uses_centre_for_backdrop() {
 #[cfg(test)]
 #[path = "render_finish_tests.rs"]
 mod render_finish_tests;
+
+#[test]
+fn spatial_jitter_reuses_only_identical_geometry() {
+    let _guard = test_adapter();
+    let mut renderer = Renderer::new().unwrap();
+    let mut scene = Scene {
+        width: 480,
+        height: 270,
+        ..Default::default()
+    };
+    scene.visual.spatial = 4;
+    scene.visual.temporal = 2;
+    for (shutter, aperture, count) in [(0., 0., 1), (120., 0., 2), (0., 1., 4)] {
+        scene.visual.shutter = shutter;
+        scene.visual.aperture = aperture;
+        renderer.reference_dispatch = true;
+        let reference = renderer.draw(&scene, 9).unwrap();
+        renderer.reference_dispatch = false;
+        renderer.dispatch_count = 0;
+        let result = renderer.draw(&scene, 9).unwrap();
+        assert_eq!(renderer.dispatch_count, count);
+        assert!(reference == result, "shutter={shutter} aperture={aperture}");
+    }
+}

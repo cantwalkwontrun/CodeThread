@@ -18,13 +18,6 @@ struct V { @builtin(position) pos:vec4f, @location(0) uv:vec2f }
     let uv=vec2f(f32((id<<1u)&2u),f32(id&2u));
     return V(vec4f(uv*vec2f(2.,-2.)+vec2f(-1.,1.),0.,1.),uv);
 }
-fn blur(tex:texture_2d<f32>,uv:vec2f)->vec3f{
-    let d=vec2f(0.72)/vec2f(textureDimensions(tex));
-    let e=d*vec2f(1.,-1.);
-    return 0.25*(textureSample(tex,smp,uv+d).rgb+textureSample(tex,smp,uv-d).rgb+
-        textureSample(tex,smp,uv+e).rgb+textureSample(tex,smp,uv-e).rgb);
-}
-@fragment fn down(v:V)->@location(0) vec4f{return vec4f(blur(raw,v.uv),1.);}
 fn composite(v:V)->vec4f{
     let uv=v.uv;
     // Heavy overlap can saturate an additive RGBA16F attachment. Cap at
@@ -32,7 +25,7 @@ fn composite(v:V)->vec4f{
     let base=min(textureSample(raw,smp,uv).rgb,vec3f(65504.));
     var halo=vec3f(0.);
     if p.light.y>0. || (p.film.w>0. && p.film.x>0.) {
-        halo=0.24*blur(soft,uv)+0.34*blur(mid,uv)+0.43*blur(far,uv)+0.55*blur(mist,uv);
+        halo=0.24*halo_sample(soft,uv)+0.34*halo_sample(mid,uv)+0.43*halo_sample(far,uv)+0.55*halo_sample(mist,uv);
     }
     let pixel=v.pos.xy+p.tile.xy;
     let r=length((pixel/p.view.xy-0.5)*vec2f(1.35,1.6));

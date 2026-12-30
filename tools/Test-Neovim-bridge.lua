@@ -61,4 +61,18 @@ vim.bo.filetype = 'rust'
 vim.api.nvim_buf_set_lines(0, 0, -1, false, {'another'})
 vim.cmd('CodeThreadBuffer')
 assert(calls[7].name ~= calls[8].name)
+local errors = {}
+vim.notify = function(message, level)
+  if level == vim.log.levels.ERROR then errors[#errors + 1] = message end
+end
+vim.cmd('CodeThreadAuto')
+save('queued after manual')
+assert(#calls == 8)
+finish(8, 1)
+assert(#errors == 1 and errors[1]:find('CodeThread failed to open', 1, true))
+assert(#calls == 9 and calls[9].input == 'queued after manual\n')
+finish(9, 0)
+save('still automatic')
+assert(#calls == 10 and calls[10].input == 'still automatic\n')
+finish(10, 0)
 print('Neovim save ordering, document identity, auto disable and reconnect passed')

@@ -12,7 +12,7 @@ CodeThread turns source code, prose, Git history and execution traces into anima
 
 Download the MSI or portable ZIP from [GitHub releases](https://github.com/cantwalkwontrun/CodeThread/releases).
 
-- **Windows x64 MSI** installs CodeThread for your account in `%LOCALAPPDATA%\Programs\CodeThread` and creates a **CodeThread** shortcut in Start and on the desktop. Close CodeThread before upgrading. The v1.2.0 MSI upgrades v0.5.x through v1.1.0 in place. If you have a manually extracted copy in the destination folder, move it elsewhere first. Settings, palettes and recovery files stay in `%LOCALAPPDATA%\CodeThread`. Uninstall through Windows Settings → Apps → Installed apps.
+- **Windows x64 MSI** installs CodeThread for your account in `%LOCALAPPDATA%\Programs\CodeThread` and creates a **CodeThread** shortcut in Start and on the desktop. Close CodeThread before upgrading. The v1.3.0 MSI upgrades v0.5.x through v1.2.0 in place. If you have a manually extracted copy in the destination folder, move it elsewhere first. Settings, palettes and recovery files stay in `%LOCALAPPDATA%\CodeThread`. Uninstall through Windows Settings → Apps → Installed apps.
 - **Portable ZIP** works without registration. Extract the whole archive into a writable folder. Keep `portable.flag` beside **CodeThread.exe**. Preferences, palettes, editor profiles and optional recovery copies use the adjacent `Data` directory. For an update, extract the next version into a fresh folder and copy your Data directory. Back up scenes and exports before removing the folder. External programs such as Git and FFmpeg still use their own settings.
 - **Check for updates** in **Edit → Preferences** or the Windows tray menu checks the latest stable GitHub release. For matching version numbers, CodeThread compares the installed package identifier with the build information in the release checksums. Both the MSI and portable ZIP support replacement builds. Keep `CodeThread-build.txt` beside the executable.
 - **Check daily** in the tray menu and **Edit → Preferences → Check for updates daily** control the same preference. It starts off. When enabled, CodeThread checks when due while running, at most once every 24 hours across windows using the same preferences. Missed checks run on the next launch. Updates appear in the editor without restoring a hidden window. The Windows packages are unsigned. The optional VS Code extension and Neovim plug-in are bundled and installed separately.
@@ -266,7 +266,7 @@ In **Activity → Connect an editor**, choose the editor or use **Add IDE**. Kee
 - `:CodeThreadSelection` sends the last visual selection. You can also supply a range such as `:10,30CodeThreadSelection`.
 - `:CodeThreadProject` finds a project marker near the current file and falls back to the working directory. Supply a local directory to override it.
 
-**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-1.2.0.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
+**VS Code** — Select **Extensions → Install from VSIX** and choose `CodeThread-VSCode-1.3.0.vsix`. In a trusted local workspace run **CodeThread: Choose CodeThread.exe** from the Command Palette. Then run **Visualise active file**, **Visualise selection** or **Visualise project** under CodeThread.
 
 **Visual Studio and JetBrains** — Choose the preset, then use **Copy program** and **Copy arguments** to configure an external tool in your IDE. They pass the saved solution or project folder.
 
@@ -330,10 +330,31 @@ cargo test --release --locked
 cargo clippy --release --locked --all-targets -- -D warnings
 ```
 
-Run `node --test tools/Test-VSCode-bridge.cjs` to exercise reconnection, pending selections and automatic updates without opening an editor. The Windows tray test in `tools/Measure-CodeThread.ps1` launches a visible test window, minimises it and measures its process before restoring and closing it. Run that test only in an interactive desktop session.
+The editor bridge checks use synthetic documents and simulated helper processes. The packaging tests use temporary files and do not run WiX.
 
-The build produces `target\release\CodeThread.exe`. Project loading, analysis, IDE settings and visual mapping live in `src/project.rs`, `src/structure.rs`, `src/ides.rs` and `src/mapping.rs`. Motion and event logic live in `src/scene.rs` and `src/activity.rs`. Rendering uses `src/gpu.rs`, `src/weave.wgsl` and `src/light.wgsl`. The editor is split across `src/studio.rs`, `src/controls.rs`, `src/session.rs`, `src/motion.rs` and `src/transport.rs`. Export lives in `src/export.rs`. Rebuild after source or shader changes.
+```powershell
+node --test tools/Test-VSCode-bridge.cjs
+nvim --headless -u NONE -i NONE -n -l tools/Test-Neovim-bridge.lua
+py -B -m unittest discover -s tools
+```
 
+Optional Rust tests exercise live GitHub requests, the native Windows tray, FFmpeg and large GPU workloads. Set `CT_PUBLIC_REPO` to an HTTPS GitHub repository with published releases. Run `cargo test --release --locked -- --ignored --test-threads=1` on an interactive Windows desktop with the required tools installed. The tray test briefly shows a menu. For separate CPU and GPU measurements, `tools/Measure-CodeThread.ps1` launches the supplied binary, minimises it, restores it and closes it. Use `-LogDirectory` to direct measurements to an existing folder.
+
+### Code organisation
+
+The build produces `target\release\CodeThread.exe`. Rebuild after changing source files or shaders.
+
+| Responsibility | Source files under `src/` |
+| --- | --- |
+| Application startup and command-line options | `main.rs`, `cli.rs` |
+| Project loading, Git history and trace decoding | `project.rs`, `project/history.rs`, `project/trace.rs` |
+| Source analysis and visual mapping | `structure.rs`, `activity.rs`, `mapping.rs` |
+| IDE connections and live refresh | `ides.rs`, `bridge.rs`, `live.rs` |
+| Scene state, animation and camera | `scene.rs`, `animate.rs`, `camera.rs` |
+| Editor lifecycle, preferences and controls | `studio.rs`, `session.rs`, `controls.rs`, `workspace.rs` |
+| Preview requests, playback and interaction | `preview.rs`, `motion.rs`, `transport.rs` |
+| Rendering and shaders | `gpu.rs`, `weave.wgsl`, `light.wgsl` and the two `obsidian_*.wgsl` shaders |
+| Export and queue recovery | `export.rs`, `batch.rs`, `batch/worker.rs`, `batch/precision.rs` |
 
 ## Licence
 

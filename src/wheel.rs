@@ -39,6 +39,9 @@ fn delta(i: &InputState, zoom: bool) -> [f32; 2] {
 // Camera zoom interpolates continuously, including fractional trackpad input.
 // Read the gesture once, without also applying egui's inertial scroll tail.
 pub(super) fn camera_delta(ui: &Ui) -> f32 {
+    if ui.ctx().text_edit_focused() {
+        return 0.;
+    }
     ui.input(|i| delta(i, false).iter().sum::<f32>() * 0.08)
 }
 

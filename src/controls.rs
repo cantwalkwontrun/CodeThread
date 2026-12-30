@@ -71,6 +71,13 @@ impl ImportFilter {
         }
     }
 }
+#[derive(PartialEq)]
+enum OutputJob {
+    Preflight,
+    CheckLoop,
+    Sequence,
+}
+
 impl Studio {
     pub(super) fn repository_highlight(ctx: &Context, w: &Workflow) -> Option<usize> {
         ctx.data(|d| d.get_temp::<RepositorySelection>(Id::unique("preview repository")))
@@ -637,7 +644,12 @@ impl Studio {
         self.inspect = open && !close;
     }
     pub(super) fn output(&mut self, ui: &mut Ui) {
-        let s = &mut self.scene;
+        Self::output_size(ui, &mut self.scene);
+        self.loop_timing(ui);
+        Self::encoding_controls(ui, &mut self.scene);
+        self.movie_output(ui);
+    }
+    fn output_size(ui: &mut Ui, s: &mut Scene) {
         if section(ui, "Output size", true, find_group(ui, "Output").is_some()) {
             ui.horizontal_wrapped(|ui| {
                 for (label, w, h) in [
@@ -698,6 +710,9 @@ impl Studio {
                 }
             }
         }
+    }
+    fn loop_timing(&mut self, ui: &mut Ui) {
+        let s = &mut self.scene;
         if section(
             ui,
             "Loop timing",
@@ -816,6 +831,8 @@ impl Studio {
             });
             motion::speed(ui, s);
         }
+    }
+    fn encoding_controls(ui: &mut Ui, s: &mut Scene) {
         if section(ui, "Encoding", true, find_group(ui, "Output").is_some()) {
             if s.background != crate::Background::Transparent {
                 value_reset(
@@ -839,6 +856,47 @@ impl Studio {
             }
             }
         }
+    }
+    fn render_results(&self, ui: &mut Ui, s: &Scene) {
+        for (i, result) in self.checks.iter().enumerate() {
+            if let Some((old, msg)) = result {
+                let stale = old != s || self.rate_error.is_some();
+                let format = if old.background == crate::Background::Transparent {
+                    "MOV"
+                } else {
+                    "MP4"
+                };
+                ui.colored_label(
+                    if stale { AMBER } else { MUTED },
+                    format!(
+                        "{}{} · {} × {} · {} fps · {format}",
+                        if i == 0 { "Encoder" } else { "Loop" },
+                        if stale { " (out of date)" } else { "" },
+                        old.width,
+                        old.height,
+                        old.rate_name()
+                    ),
+                );
+                ui.label(msg);
+            }
+        }
+        if let Some((old, images)) = &self.ends {
+            if old != s || self.rate_error.is_some() {
+                ui.colored_label(AMBER, "Comparison out of date");
+            }
+            ui.columns(2, |cols| {
+                for (i, col) in cols.iter_mut().enumerate() {
+                    col.label(if i == 0 { "Last frame" } else { "First frame" });
+                    col.add(
+                        Image::new(&images[i])
+                            .max_width(col.available_width())
+                            .max_height(170.),
+                    );
+                }
+            });
+        }
+    }
+    fn movie_output(&mut self, ui: &mut Ui) {
         let source = self.render_scene();
         let s = &source;
         title(ui, "MOVIE OUTPUT");
@@ -923,43 +981,7 @@ impl Studio {
         )
         .header_response
         .on_hover_text("Test encoding, inspect the loop and estimate memory use.");
-        for (i, result) in self.checks.iter().enumerate() {
-            if let Some((old, msg)) = result {
-                let stale = old != s || self.rate_error.is_some();
-                let format = if old.background == crate::Background::Transparent {
-                    "MOV"
-                } else {
-                    "MP4"
-                };
-                ui.colored_label(
-                    if stale { AMBER } else { MUTED },
-                    format!(
-                        "{}{} · {} × {} · {} fps · {format}",
-                        if i == 0 { "Encoder" } else { "Loop" },
-                        if stale { " (out of date)" } else { "" },
-                        old.width,
-                        old.height,
-                        old.rate_name()
-                    ),
-                );
-                ui.label(msg);
-            }
-        }
-        if let Some((old, images)) = &self.ends {
-            if old != s || self.rate_error.is_some() {
-                ui.colored_label(AMBER, "Comparison out of date");
-            }
-            ui.columns(2, |cols| {
-                for (i, col) in cols.iter_mut().enumerate() {
-                    col.label(if i == 0 { "Last frame" } else { "First frame" });
-                    col.add(
-                        Image::new(&images[i])
-                            .max_width(col.available_width())
-                            .max_height(170.),
-                    );
-                }
-            });
-        }
+        self.render_results(ui, s);
         if ends {
             let scene = s.preview(640);
             self.start(ui.ctx(), "Comparing ends", 2, move |p, c| {
@@ -989,7 +1011,7 @@ impl Studio {
                 "mp4"
             };
             if let Some(path) = save_dialog(ext, &format!("CodeThread-test.{ext}")) {
-                let s = s.clone();
+                let s = source;
                 let count = s.total().min((2. * s.rate()).floor() as u32);
                 self.start(ui.ctx(), "Rendering test", count, move |p, c| {
                     export::encode(
@@ -1009,64 +1031,77 @@ impl Studio {
             return;
         }
         if test || check || sequence {
-            if let Err(e) = s.validate() {
-                self.note(Err(e));
-                return;
-            }
-            let s = s.clone();
-            if test {
-                self.checks[0] = None;
-                self.start(
-                    ui.ctx(),
-                    "Testing encoder",
-                    s.total().min(export::PROBE_FRAMES),
-                    move |p, c| {
-                        Ok(ResultKind::Check(
-                            0,
-                            export::preflight(
-                                &s,
-                                |i| {
-                                    p.store(i, Ordering::Relaxed);
-                                    !c.load(Ordering::Relaxed)
-                                },
-                                c,
-                            ),
-                            Box::new(s),
-                        ))
-                    },
-                );
-            } else if check {
-                self.checks[1] = None;
-                self.start(ui.ctx(), "Checking loop", 0, move |_, c| {
+            self.start_output_job(
+                ui.ctx(),
+                source,
+                if test {
+                    OutputJob::Preflight
+                } else if check {
+                    OutputJob::CheckLoop
+                } else {
+                    OutputJob::Sequence
+                },
+            );
+        }
+    }
+    fn start_output_job(&mut self, ctx: &Context, s: Scene, action: OutputJob) {
+        if let Err(e) = s.validate() {
+            self.note(Err(e));
+            return;
+        }
+
+        if action == OutputJob::Preflight {
+            self.checks[0] = None;
+            self.start(
+                ctx,
+                "Testing encoder",
+                s.total().min(export::PROBE_FRAMES),
+                move |p, c| {
                     Ok(ResultKind::Check(
-                        1,
-                        export::check_loop(&s, &mut Renderer::for_adapter(&s.visual.gpu)?, c),
+                        0,
+                        export::preflight(
+                            &s,
+                            |i| {
+                                p.store(i, Ordering::Relaxed);
+                                !c.load(Ordering::Relaxed)
+                            },
+                            c,
+                        ),
                         Box::new(s),
                     ))
-                });
-            } else if let Some(folder) = rfd::FileDialog::new()
-                .set_title("Choose parent for a new sequence folder")
-                .pick_folder()
-            {
-                self.start(ui.ctx(), "PNG sequence", s.total(), move |p, c| {
-                    let stamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let path = folder.join(format!("CodeThread-{stamp}"));
-                    export::sequence(
-                        &path,
-                        &s,
-                        &mut Renderer::for_adapter(&s.visual.gpu)?,
-                        |i| {
-                            p.store(i, Ordering::Relaxed);
-                            !c.load(Ordering::Relaxed)
-                        },
-                        c,
-                    )?;
-                    Ok(ResultKind::Saved(path))
-                });
-            }
+                },
+            );
+        } else if action == OutputJob::CheckLoop {
+            self.checks[1] = None;
+            self.start(ctx, "Checking loop", 0, move |_, c| {
+                Ok(ResultKind::Check(
+                    1,
+                    export::check_loop(&s, &mut Renderer::for_adapter(&s.visual.gpu)?, c),
+                    Box::new(s),
+                ))
+            });
+        } else if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Choose parent for a new sequence folder")
+            .pick_folder()
+        {
+            self.start(ctx, "PNG sequence", s.total(), move |p, c| {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let path = folder.join(format!("CodeThread-{stamp}"));
+                export::sequence(
+                    &path,
+                    &s,
+                    &mut Renderer::for_adapter(&s.visual.gpu)?,
+                    |i| {
+                        p.store(i, Ordering::Relaxed);
+                        !c.load(Ordering::Relaxed)
+                    },
+                    c,
+                )?;
+                Ok(ResultKind::Saved(path))
+            });
         }
     }
 }

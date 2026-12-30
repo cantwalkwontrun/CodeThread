@@ -24,13 +24,13 @@ const ID: usize = 0x4354;
 use super::tray::{Action, ITEMS};
 pub(super) struct Skin {
     hwnd: HWND,
-    brush: HBRUSH,
     #[cfg(test)]
     menu: HMENU,
 }
 impl Skin {
     #[cfg(test)]
-    pub(super) fn test_popup(&self) {
+    pub(super) fn test_popup(&self, native: bool, simulate: bool) {
+        NATIVE_TEST.set(simulate && native);
         unsafe {
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
@@ -57,12 +57,11 @@ impl Skin {
                 (result, rect)
             });
             SendMessageW(self.hwnd, OPEN, p.x as usize, p.y as isize);
+            NATIVE_TEST.set(false);
             let (result, r) = probe.join().unwrap();
             assert_ne!(result, 0);
-            assert!(
-                ROUNDED.load(std::sync::atomic::Ordering::Relaxed),
-                "Expected rounded popup window"
-            );
+            assert_eq!(ROUNDED.load(std::sync::atomic::Ordering::Relaxed), !native);
+            assert_eq!(GetMenuState(self.menu, 0, MF_BYPOSITION) & MFT_OWNERDRAW, 0);
             let work = info.rcWork;
             let gap = (8 * dpi / 96) as i32;
             let edge = taskbar.unwrap_or(y + bottom_offset(dpi));
@@ -71,7 +70,10 @@ impl Skin {
                 work.right - r.right,
                 edge - r.bottom
             );
-            assert!(r.right <= work.right - gap && (1..=10).contains(&(edge - r.bottom)));
+            assert!(r.right <= work.right && r.bottom <= edge);
+            if !native {
+                assert!(r.right <= work.right - gap && (1..=10).contains(&(edge - r.bottom)));
+            }
         }
     }
     pub(super) fn request(window: usize, x: i32, y: i32) {
@@ -85,51 +87,14 @@ impl Skin {
         // borrows the HMENU and is detached before the tray is dropped.
         unsafe {
             let hwnd = icon.window_handle();
-            let mut hc = HIGHCONTRASTW {
-                cbSize: size_of::<HIGHCONTRASTW>() as u32,
-                ..Default::default()
-            };
             if menu.is_null() || SetWindowSubclass(hwnd, Some(handler), ID, menu as usize) == 0 {
                 return None;
             }
-            // Native high contrast still needs work-area placement.
-            let mut skin = Self {
+            Some(Self {
                 hwnd,
-                brush: std::ptr::null_mut(),
                 #[cfg(test)]
                 menu,
-            };
-            if SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0) == 0
-                || hc.dwFlags & HCF_HIGHCONTRASTON != 0
-            {
-                return Some(skin);
-            }
-            let brush = CreateSolidBrush(BG);
-            if brush.is_null() {
-                return Some(skin);
-            }
-            skin.brush = brush;
-            let mut item = MENUITEMINFOW {
-                cbSize: size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_FTYPE,
-                fType: MFT_OWNERDRAW,
-                ..Default::default()
-            };
-            let info = MENUINFO {
-                cbSize: size_of::<MENUINFO>() as u32,
-                fMask: MIM_BACKGROUND,
-                hbrBack: brush,
-                ..Default::default()
-            };
-            if (0..ITEMS.len() as u32).any(|pos| SetMenuItemInfoW(menu, pos, 1, &item) == 0)
-                || SetMenuInfo(menu, &info) == 0
-            {
-                item.fType = MFT_STRING;
-                for pos in 0..ITEMS.len() as u32 {
-                    SetMenuItemInfoW(menu, pos, 1, &item);
-                }
-            }
-            Some(skin)
+            })
         }
     }
 }
@@ -137,9 +102,151 @@ impl Drop for Skin {
     fn drop(&mut self) {
         unsafe {
             RemoveWindowSubclass(self.hwnd, Some(handler), ID);
-            if !self.brush.is_null() {
-                DeleteObject(self.brush);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Only the explicitly opted-in interactive test may change the session.
+#[cfg(test)]
+pub(super) fn with_system_contrast(check: impl FnOnce()) {
+    struct Restore(HIGHCONTRASTW);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // Restore even if a popup assertion fails. No user profile writes.
+            unsafe {
+                SystemParametersInfoW(
+                    SPI_SETHIGHCONTRAST,
+                    self.0.cbSize,
+                    (&raw mut self.0).cast(),
+                    0,
+                );
             }
+        }
+    }
+    let mut original = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    assert_ne!(
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                original.cbSize,
+                (&raw mut original).cast(),
+                0,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        original.dwFlags & HCF_HIGHCONTRASTON,
+        0,
+        "Start in normal contrast"
+    );
+    // Keep the existing scheme, never reuse the OS-owned string pointer.
+    original.lpszDefaultScheme = std::ptr::null_mut();
+    let restore = Restore(original);
+    let mut active = original;
+    active.dwFlags |= HCF_HIGHCONTRASTON;
+    assert_ne!(
+        unsafe {
+            SystemParametersInfoW(
+                SPI_SETHIGHCONTRAST,
+                active.cbSize,
+                (&raw mut active).cast(),
+                0,
+            )
+        },
+        0
+    );
+    assert!(high_contrast());
+    check();
+    drop(restore);
+    assert!(!high_contrast(), "Windows did not restore normal contrast");
+}
+
+pub(super) fn high_contrast() -> bool {
+    #[cfg(test)]
+    if NATIVE_TEST.get() {
+        return true;
+    }
+    let mut hc = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // Prefer a native menu if the current setting cannot be read.
+    unsafe {
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0) == 0
+            || hc.dwFlags & HCF_HIGHCONTRASTON != 0
+    }
+}
+
+// Custom painting lasts only for the synchronous popup. Windows can change
+// contrast while the editor is hidden, without notifying the tray owner.
+struct PopupStyle {
+    menu: HMENU,
+    original: MENUINFO,
+    brush: HBRUSH,
+}
+impl PopupStyle {
+    fn apply(menu: HMENU, native: bool) -> Option<Self> {
+        if native {
+            return None;
+        }
+        let mut original = MENUINFO {
+            cbSize: size_of::<MENUINFO>() as u32,
+            fMask: MIM_BACKGROUND,
+            ..Default::default()
+        };
+        // SAFETY: the tray owns this menu for the whole TrackPopupMenu call.
+        unsafe {
+            if GetMenuInfo(menu, &mut original) == 0 {
+                return None;
+            }
+            let brush = CreateSolidBrush(BG);
+            if brush.is_null() {
+                return None;
+            }
+            let style = Self {
+                menu,
+                original,
+                brush,
+            };
+            let info = MENUINFO {
+                hbrBack: brush,
+                ..original
+            };
+            if SetMenuInfo(menu, &info) == 0 || !style.item_type(MFT_OWNERDRAW) {
+                return None;
+            }
+            Some(style)
+        }
+    }
+    fn item_type(&self, kind: u32) -> bool {
+        let item = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_FTYPE,
+            fType: kind,
+            ..Default::default()
+        };
+        let mut ok = true;
+        for pos in 0..ITEMS.len() as u32 {
+            ok &= unsafe { SetMenuItemInfoW(self.menu, pos, 1, &item) != 0 };
+        }
+        ok
+    }
+}
+impl Drop for PopupStyle {
+    fn drop(&mut self) {
+        self.item_type(MFT_STRING);
+        unsafe {
+            SetMenuInfo(self.menu, &self.original);
+            DeleteObject(self.brush);
         }
     }
 }
@@ -365,6 +472,7 @@ unsafe extern "system" fn handler(
     unsafe {
         let menu = data as HMENU;
         if msg == OPEN {
+            let _style = PopupStyle::apply(menu, high_contrast());
             let (x, y, flags, dpi, taskbar) = placement(
                 POINT {
                     x: w as i32,

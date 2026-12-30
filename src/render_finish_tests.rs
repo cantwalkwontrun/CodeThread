@@ -436,3 +436,38 @@ fn compact_proof_readback_reuses_textures_and_keeps_label_grid() {
         assert!(full == r.draw(&s, 3).unwrap());
     }
 }
+
+#[test]
+fn unaligned_tile_boundaries_preserve_bloom_grid() {
+    let _guard = test_adapter();
+    let mut renderer = Renderer::new().unwrap();
+    let mut scene = Scene {
+        width: 1798,
+        height: 1452,
+        bloom: 1.5,
+        ..Default::default()
+    };
+    for auto in [false, true] {
+        scene.visual.auto_frame = auto;
+        scene.visual.budget = 1024;
+        let full = renderer.draw(&scene, 13).unwrap();
+        scene.visual.budget = 192;
+        let (w, h) = tile_shape(&scene, 4);
+        assert!(w < scene.width && h < scene.height);
+        let tiled = renderer.draw(&scene, 13).unwrap();
+        assert_eq!(tiled.len(), full.len());
+        let mut error = 0u64;
+        let mut count = 0;
+        for (idx, (a, b)) in full.iter().zip(&tiled).enumerate() {
+            let px = idx as u32 / 4;
+            if (px % scene.width).abs_diff(w - gutter(&scene)) <= 16
+                || (px / scene.width).abs_diff(h - 512) <= 16
+            {
+                error += u64::from(a.abs_diff(*b));
+                count += 1;
+            }
+        }
+        eprintln!("Seam error {error} over {count} channels");
+        assert!(error < count, "seam drift {error} over {count} channels");
+    }
+}

@@ -228,21 +228,23 @@ pub fn movie(
 }
 
 pub(crate) fn run_encoder(
-    cmd: &mut Command,
+    mut cmd: Command,
     cancel: &AtomicBool,
     feed: impl FnOnce(&mut ChildStdin) -> Result<(), String>,
 ) -> Result<(), String> {
     check(cancel)?;
     // Avoid blocking on an inherited stderr pipe or buffering unlimited diagnostics in memory.
     let mut log = tempfile::tempfile().map_err(|e| e.to_string())?;
-    let mut child = cmd
-        .stdin(Stdio::piped())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(log.try_clone().map_err(|e| e.to_string())?)
-        .spawn()
-        .map_err(|e| format!("FFmpeg is required on PATH. {e}"))?;
-    let job = crate::child_job::Job::new(&child);
-    let mut input = child.stdin.take().unwrap();
+        .stderr(log.try_clone().map_err(|e| e.to_string())?);
+    let mut child =
+        crate::child_job::spawn(cmd).map_err(|e| format!("FFmpeg is required on PATH. {e}"))?;
+    #[cfg(windows)]
+    let stdin = child.stdin();
+    #[cfg(not(windows))]
+    let stdin = &mut child.stdin;
+    let mut input = stdin.take().expect("encoder stdin configured as piped");
     // A pipe write can block while the encoder is stalled. Keep cancellation
     // independent of both writing frames and waiting for the final trailer.
     let (result, status) = std::thread::scope(|scope| {
@@ -262,14 +264,14 @@ pub(crate) fn run_encoder(
                         Ok(Some(status)) => return Ok(status),
                         Ok(None) => {}
                         Err(e) => {
-                            job.terminate(&mut child);
+                            let _ = child.kill();
                             let _ = child.wait();
                             return Err(e.to_string());
                         }
                     }
                 }
             }
-            job.terminate(&mut child);
+            let _ = child.kill();
             child.wait().map_err(|e| e.to_string())
         });
         let result = feed(&mut input);
@@ -406,7 +408,8 @@ pub(crate) fn encode(
         "-an",
     ]);
     configure_encoder(&mut cmd, s, "libx264", None, 0);
-    run_encoder(cmd.arg(&temp), cancel, |input| {
+    cmd.arg(&temp);
+    run_encoder(cmd, cancel, |input| {
         for frame in 0..count {
             if !progress(frame) {
                 return Err("Export cancelled".into());
@@ -740,7 +743,7 @@ mod tests {
             let cancel = AtomicBool::new(false);
             let start = std::time::Instant::now();
             let result = std::thread::scope(|scope| {
-                run_encoder(&mut cmd, &cancel, |stdin| {
+                run_encoder(cmd, &cancel, |stdin| {
                     scope.spawn(|| {
                         std::thread::sleep(Duration::from_millis(150));
                         cancel.store(true, Ordering::Release);

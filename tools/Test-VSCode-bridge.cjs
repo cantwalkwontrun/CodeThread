@@ -6,7 +6,7 @@ const { EventEmitter } = require('node:events');
 const vm = require('node:vm');
 const { test } = require('node:test');
 
-function fixture() {
+function fixture(onError = assert.fail) {
   const commands = {};
   const sent = [];
   let choose, folder, onSave, saved;
@@ -14,18 +14,18 @@ function fixture() {
   const vscode = {
     commands: { registerCommand: (id, run) => { commands[id] = run; } },
     window: {
-      activeTextEditor: { document },
+      activeTextEditor: { document, selection: { start: { line: 2 } } },
       showInputBox: async () => '10000-' + '0'.repeat(32),
       showOpenDialog: () => new Promise(resolve => { choose = resolve; }),
       showWorkspaceFolderPick: () => new Promise(resolve => { folder = resolve; }),
       showInformationMessage() {},
-      showErrorMessage(message) { assert.fail(message); },
+      showErrorMessage: onError,
     },
     workspace: { onDidSaveTextDocument: f => { onSave = f; } },
   };
   const proc = {
-    spawn(exe, args) {
-      const record = { args };
+    spawn(exe, args, options) {
+      const record = { args, options };
       const child = Object.assign(new EventEmitter(), {
         unref() {},
         stdin: Object.assign(new EventEmitter(), { end(source) { record.source = source; } }),
@@ -48,6 +48,7 @@ function fixture() {
     globalState: { get: () => saved, update: async (_, value) => { saved = value; } },
   });
   return {
+    document,
     switchFile: () => { vscode.window.activeTextEditor.document = { ...document }; },
     run: name => commands['codethread.' + name](),
     choose: () => choose([{ fsPath: path.resolve('CodeThread.exe') }]),
@@ -99,9 +100,10 @@ test('rapid saves send the latest snapshot after a slow helper finishes', async 
   const f = fixture();
   await f.run('connect');
   await f.run('auto');
-  const pending = f.run('buffer');
+  const pending = f.run('choose');
   f.choose();
   await pending;
+  f.save('first');
   f.save('second');
   f.save('third');
   assert.equal(f.sent.length, 1);
@@ -116,6 +118,43 @@ test('rapid saves send the latest snapshot after a slow helper finishes', async 
   await f.run('disconnect');
   f.sent[2].child.emit('exit', 0);
   assert.equal(f.sent.length, 3);
+});
+
+test('a save during executable selection follows a manual selection even if it fails', async () => {
+  const errors = [];
+  const f = fixture(message => errors.push(message));
+  await f.run('connect');
+  await f.run('auto');
+  const pending = f.run('selection');
+  f.save('latest');
+  f.choose();
+  await pending;
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].args[3], /\/selection-line-3\.rs$/);
+  f.sent[0].child.emit('exit', 1);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /Refresh failed/);
+  assert.equal(f.sent[1].source, 'latest');
+  f.sent[1].child.emit('exit', 0);
+  f.save('next');
+  assert.equal(f.sent[2].source, 'next');
+});
+
+test('a save with the same filename as a pending selection still follows it', async () => {
+  const f = fixture();
+  Object.assign(f.document, { languageId: 'ruby', fileName: 'selection-line-3.rb', getText: () => 'selected' });
+  await f.run('connect');
+  await f.run('auto');
+  const pending = f.run('selection');
+  f.save('whole file');
+  f.choose();
+  await pending;
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].source, 'selected');
+  f.sent[0].child.emit('exit', 0);
+  assert.equal(f.sent[1].source, 'whole file');
+  assert.equal(f.sent[0].args[3], f.sent[1].args[3]);
+  f.sent[1].child.emit('exit', 0);
 });
 
 test('saves during executable selection retain only the newest snapshot', async () => {
@@ -164,4 +203,15 @@ test('disabling during picker invalidates a pending automatic save', async () =>
   f.choose();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.sent.length, 0);
+});
+
+test('only standalone editor windows detach from the extension host', async () => {
+  const f = fixture();
+  const pending = f.run('selection');
+  f.choose();
+  await pending;
+  assert.equal(f.sent[0].options.detached, true);
+  await f.run('connect');
+  await f.run('buffer');
+  assert.equal(f.sent[1].options.detached, false);
 });
