@@ -691,6 +691,7 @@ pub fn run(
                     Err(e) => studio.note(Err(e)),
                 }
             }
+            studio.start_output();
             if input.is_none()
                 && studio.prefs.restore
                 && let Some(path) = studio.prefs.last.clone()

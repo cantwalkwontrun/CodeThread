@@ -1,12 +1,99 @@
 use super::*;
 // Escape is always available, even when all configurable bindings are cleared.
 const CANCEL: usize = usize::MAX;
+// Keep output preferences independent of source paths, artwork, and export destinations.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct OutputDefaults {
+    width: u32,
+    height: u32,
+    fps: u32,
+    fps_den: u32,
+    seconds: u32,
+    repeats: u32,
+    speed: f32,
+    reverse: bool,
+    crf: u32,
+}
+impl OutputDefaults {
+    pub(super) fn capture(s: &Scene) -> Self {
+        Self {
+            width: s.width,
+            height: s.height,
+            fps: s.fps,
+            fps_den: s.fps_den,
+            seconds: s.seconds,
+            repeats: s.repeats,
+            speed: s.speed,
+            reverse: s.reverse,
+            crf: s.crf,
+        }
+    }
+    fn apply(self, s: &mut Scene) {
+        s.width = self.width;
+        s.height = self.height;
+        s.fps = self.fps;
+        s.fps_den = self.fps_den;
+        s.seconds = self.seconds;
+        s.repeats = self.repeats;
+        s.speed = self.speed;
+        s.reverse = self.reverse;
+        s.crf = self.crf;
+    }
+    fn validate(self) -> Result<(), String> {
+        let mut scene = Scene::default();
+        self.apply(&mut scene);
+        scene.video_ready()
+    }
+    fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        // A broken optional preset must not invalidate shortcuts and other preferences.
+        let value = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+        Ok(serde_json::from_value::<Self>(value)
+            .ok()
+            .filter(|p| p.validate().is_ok()))
+    }
+}
+
+impl Studio {
+    pub(super) fn apply_output(&mut self, output: OutputDefaults) {
+        output.apply(&mut self.scene);
+        self.rate = self.scene.rate_name();
+        self.rate_error = None;
+    }
+    pub(super) fn start_output(&mut self) {
+        if let Some(output) = self.prefs.output {
+            self.apply_output(output);
+            output.apply(&mut self.baseline);
+        }
+    }
+    pub(super) fn save_output(&mut self, output: Option<OutputDefaults>) -> Result<String, String> {
+        if let Some(value) = output {
+            if let Some(message) = &self.rate_error {
+                return Err(message.clone());
+            }
+            value.validate()?;
+        }
+        let previous = std::mem::replace(&mut self.prefs.output, output);
+        if let Err(e) = self.prefs.write() {
+            self.prefs.output = previous;
+            return Err(e);
+        }
+        Ok(if output.is_some() {
+            "Output defaults saved for new scenes."
+        } else {
+            "Output defaults cleared. This scene is unchanged."
+        }
+        .into())
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     // Snapshot this window actually observed. Kept out of both preference files.
     #[serde(skip)]
     observed: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "OutputDefaults::read")]
+    pub output: Option<OutputDefaults>,
     pub locks: crate::locks::Locks,
     pub lock_seconds: bool,
     pub paused: bool,
@@ -34,6 +121,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             observed: None,
+            output: None,
             locks: Default::default(),
             lock_seconds: false,
             paused: true,
@@ -1779,4 +1867,54 @@ fn confirm_shortcuts_update_is_non_destructive() {
     h.key_press_modifiers(Modifiers::ALT, Key::K);
     h.run();
     assert_eq!(h.state().1, Some(keys::KEEP));
+}
+
+#[test]
+fn saved_output_roundtrip_and_new_scene_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("preferences.json");
+    let mut scene = Scene {
+        width: 3840,
+        height: 2160,
+        seconds: 18,
+        repeats: 4,
+        speed: 0.5,
+        reverse: true,
+        crf: 15,
+        seed: 7,
+        ..Default::default()
+    };
+    scene.set_rate("30000/1001").unwrap();
+    let settings = OutputDefaults::capture(&scene);
+    settings.validate().unwrap();
+    let mut prefs = Preferences::load_at(&path).0;
+    prefs.output = Some(settings);
+    prefs.save_at(&path).unwrap();
+    let mut app = Studio::new().unwrap();
+    app.prefs = Preferences::load_at(&path).0;
+    app.start_shape(452);
+    let seed = app.scene.seed;
+    app.start_output();
+    assert_eq!(app.scene.seed, seed);
+    assert_eq!(app.rate, "30000/1001");
+    assert_eq!(app.scene, app.baseline);
+    assert_eq!(OutputDefaults::capture(&app.scene), settings);
+    app.loaded(
+        Scene::default(),
+        root.path().join("existing.json"),
+        Some(tempfile::tempfile().unwrap()),
+    );
+    assert_eq!(app.scene, Scene::default());
+    app.prefs.output = None;
+    app.prefs.save_at(&path).unwrap();
+    assert_eq!(Preferences::load_at(&path).0.output, None);
+    let mut bad = settings;
+    bad.width = 701;
+    assert!(bad.validate().is_err());
+    assert!(app.save_output(Some(bad)).is_err());
+    let legacy: Preferences = serde_json::from_str(r#"{"large":true}"#).unwrap();
+    assert!(legacy.large && legacy.output.is_none());
+    let corrupt: Preferences =
+        serde_json::from_str(r#"{"large":true,"output":{"width":1}}"#).unwrap();
+    assert!(corrupt.large && corrupt.output.is_none());
 }

@@ -1,6 +1,5 @@
 //! Versioned optical controls. Defaults use the original single-sample pipeline.
 use crate::studio::Choice as _;
-use crate::studio::NumericUi;
 use crate::{
     locks::{Field, Locks},
     scene::Scene,
@@ -142,22 +141,6 @@ impl Visual {
     }
 }
 
-fn named(response: egui::Response, axis: &str, name: &str) {
-    let caption = format!("{axis} {name}");
-    response
-        .ctx
-        .accesskit_node_builder(response.id, |node| node.set_label(caption.clone()));
-    response.on_hover_ui(|ui| {
-        ui.strong(caption);
-        ui.label(match name {
-            "Amplitude" => "Set the size of the main wave along this axis.",
-            "Frequency" => "Set the number of oscillations along this axis per circuit.",
-            "Phase in degrees" => "Shift where this axis begins its oscillation.",
-            _ => "Set the size of the second wave, which completes one extra oscillation.",
-        });
-    });
-}
-
 pub fn material(ui: &mut egui::Ui, v: &mut Visual, locks: &mut Locks) {
     let original = Visual::default();
 
@@ -200,8 +183,14 @@ pub fn family_panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
         Field::Family,
         crate::studio::controls_index::FAMILY,
         |ui| {
-            let family_label =
-                crate::studio::property_label(ui, crate::studio::controls_index::FAMILY);
+            let caption = if ui.available_width() < 280.
+                || ui.text_style_height(&egui::TextStyle::Body) > 16.
+            {
+                "Family"
+            } else {
+                crate::studio::controls_index::FAMILY
+            };
+            let family_label = crate::studio::property_label(ui, caption);
             let family = egui::ComboBox::from_id_salt("family")
                 .width((ui.available_width() - 4.).max(80.))
                 .selected_text(v.family.name())
@@ -258,24 +247,38 @@ pub fn family_panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
         ui.small("Each axis = A sin(nt + φ) + B sin((n + 1)t). Drag values or type. Phase is in degrees.");
         for (i, axis) in ["X", "Y", "Z", "W"].iter().enumerate() {
             ui.separator();
-            for (field, label) in [
-                (Field::Amplitude(i), "Amplitude"),
-                (Field::Frequency(i), "Frequency"),
-                (Field::Phase(i), "Phase in degrees"),
-                (Field::Harmonic(i), "Second amplitude"),
-            ] {
-                ui.horizontal(|ui| {
-                    locks.icon(ui, field, &format!("{axis} {label}"));
-                    let drag = match field {
-                        Field::Amplitude(_) => ui.dial(&mut v.amplitude[i], -720.0..=720., 1.),
-                        Field::Frequency(_) => ui.dial(&mut v.frequency[i], -24..=24, 1.),
-                        Field::Phase(_) => ui.dial(&mut v.offset[i], -720.0..=720., 1.),
-                        _ => ui.dial(&mut v.harmonic[i], -720.0..=720., 1.),
-                    };
-                    named(drag, axis, label);
-                    ui.label(format!("{axis} · {label}"));
-                });
-            }
+            locks.slider(
+                ui,
+                Field::Amplitude(i),
+                &format!("{axis} Amplitude A"),
+                &mut v.amplitude[i],
+                -720.0..=720.,
+                original.amplitude[i],
+            );
+            locks.slider(
+                ui,
+                Field::Frequency(i),
+                &format!("{axis} Frequency"),
+                &mut v.frequency[i],
+                -24..=24,
+                original.frequency[i],
+            );
+            locks.slider(
+                ui,
+                Field::Phase(i),
+                &format!("{axis} Phase (°)"),
+                &mut v.offset[i],
+                -720.0..=720.,
+                original.offset[i],
+            );
+            locks.slider(
+                ui,
+                Field::Harmonic(i),
+                &format!("{axis} Amplitude B"),
+                &mut v.harmonic[i],
+                -720.0..=720.,
+                original.harmonic[i],
+            );
         }
     }
 }
@@ -352,7 +355,10 @@ pub fn panel(ui: &mut egui::Ui, s: &mut Scene, locks: &mut Locks) {
 
 #[test]
 fn custom_geometry_names() {
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
     let mut s = Scene::default();
     s.visual.family = Family::Custom;
     let mut h = Harness::builder()
@@ -367,10 +373,19 @@ fn custom_geometry_names() {
             s,
         );
     h.run();
-    h.get_by_label("X Amplitude");
-    h.get_by_label("Y Frequency");
-    h.get_by_label("Z Phase in degrees");
-    h.get_by_label("W Second amplitude");
+    for label in [
+        "X Amplitude A",
+        "Y Frequency",
+        "Z Phase (°)",
+        "W Amplitude B",
+    ] {
+        let roles: Vec<_> = h
+            .query_all_by_label(label)
+            .map(|node| node.accesskit_node().role())
+            .collect();
+        assert!(roles.contains(&egui::Role::Slider), "{label}");
+        assert!(roles.contains(&egui::Role::SpinButton), "{label}");
+    }
     h.get_by_label("GPU and memory").click();
     h.run();
 }

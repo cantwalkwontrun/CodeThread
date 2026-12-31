@@ -644,6 +644,42 @@ impl Studio {
         self.inspect = open && !close;
     }
     pub(super) fn output(&mut self, ui: &mut Ui) {
+        let current = session::OutputDefaults::capture(&self.scene);
+        let saved = self.prefs.output;
+        let ready = self.rate_error.is_none();
+        ui.horizontal_wrapped(|ui| {
+            let wide = ui.available_width() >= 380. && ui.text_style_height(&TextStyle::Body) <= 16.;
+            let compact = ui.available_width() < 320. || ui.text_style_height(&TextStyle::Body) > 16.;
+            if ui.add_enabled(ready, Icon::Save.action("Save as default"))
+                .on_hover_text("Remember size, frame rate, duration, repeats, speed, direction and H.264 quality for new scenes.")
+                .on_disabled_hover_text("Apply or restore the frame rate first.")
+                .clicked() {
+                let result = self.save_output(Some(current));
+                self.note(result);
+            }
+            if let Some(defaults) = saved {
+                let apply = if compact {
+                    ui.add_enabled(ready && current != defaults, Icon::Check.compact("Apply defaults"))
+                } else {
+                    ui.add_enabled(ready && current != defaults, Icon::Check.action("Apply defaults"))
+                };
+                if apply.on_hover_text("Apply your saved output settings to this scene.")
+                    .on_disabled_hover_text(if ready {"This scene already uses your defaults."} else {"Apply or restore the frame rate first."})
+                    .clicked() {
+                    self.apply_output(defaults);
+                    self.note(Ok("Output defaults applied.".into()));
+                }
+                let clear = if wide {
+                    ui.add(Icon::Clear.action("Clear defaults"))
+                } else {
+                    ui.add(Icon::Clear.compact("Clear defaults"))
+                };
+                if clear.on_hover_text("Clear defaults for new scenes. Keep the current scene unchanged.").clicked() {
+                    let result = self.save_output(None);
+                    self.note(result);
+                }
+            }
+        });
         Self::output_size(ui, &mut self.scene);
         self.loop_timing(ui);
         Self::encoding_controls(ui, &mut self.scene);

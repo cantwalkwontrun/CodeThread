@@ -158,6 +158,14 @@ pub(crate) fn setting(name: &str) -> &'static str {
         }
         n if n.starts_with("Radius ") => "Set the local spread of the strands at this point.",
         n if n.starts_with("Stage ") => "Adjust the relative duration of this activity stage.",
+        n if n.ends_with(" Amplitude A") => "Set the size of the main wave along this axis.",
+        n if n.ends_with(" Frequency") => {
+            "Set the number of oscillations along this axis per circuit."
+        }
+        n if n.ends_with(" Phase (°)") => "Shift where this axis begins its oscillation.",
+        n if n.ends_with(" Amplitude B") => {
+            "Set the size of the second wave, which completes one extra oscillation."
+        }
         n if n.starts_with("Custom ") => "Change this axis of the custom curve before projection.",
         _ => "Adjust the activity weight of this stream relative to the others.",
     }

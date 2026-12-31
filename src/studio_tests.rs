@@ -1135,3 +1135,101 @@ fn pins_follow_edits_only_in_same_editor_document() {
     assert_eq!(s.finish.labels.unresolved.len(), 2);
     s.validate().unwrap();
 }
+
+#[test]
+fn custom_columns_and_output_actions() {
+    let _adapter = crate::gpu::test_adapter();
+    for width in [304, 408] {
+        let mut app = Studio::new().unwrap();
+        app.scene.visual.family = crate::visual::Family::Custom;
+        app.scene.visual.harmonic[0] = -118.994;
+        app.scene.visual.frequency[2] = -24;
+        app.prefs.output = Some(session::OutputDefaults::capture(&Scene {
+            width: 3840,
+            height: 2160,
+            ..Default::default()
+        }));
+        let mut h = Harness::builder()
+            .with_size(vec2(width as f32, 1240.))
+            .with_context_setup(theme)
+            .with_accessibility_check(true)
+            .wgpu()
+            .build_ui_state(
+                |ui, app: &mut Studio| {
+                    ui.spacing_mut().button_padding = vec2(7., 5.);
+                    ui.spacing_mut().item_spacing = vec2(7., 6.);
+                    if app.page == Page::Output {
+                        app.output(ui)
+                    } else {
+                        app.shape(ui)
+                    }
+                },
+                app,
+            );
+        h.run();
+        use egui_kittest::kittest::NodeT;
+        let cell = |name: &str, role: Role| {
+            h.query_all_by_label(name)
+                .find(|n| n.accesskit_node().role() == role)
+                .unwrap()
+                .rect()
+        };
+        let expected = h.get_by_label("Lock Filaments").rect();
+        for axis in ["X", "Y", "Z", "W"] {
+            for name in ["Amplitude A", "Frequency", "Phase (°)", "Amplitude B"] {
+                let name = format!("{axis} {name}");
+                for role in [Role::Slider, Role::SpinButton] {
+                    let reference = cell("Filaments", role);
+                    let actual = cell(&name, role);
+                    assert!(
+                        (actual.left() - reference.left()).abs() < 1.
+                            && (actual.right() - reference.right()).abs() < 1.,
+                        "{width} {name}: {actual:?} vs {reference:?}"
+                    );
+                }
+                let lock = h.get_by_label(&format!("Lock {name}")).rect();
+                let dice = h.get_by_label(&format!("Randomise {name}")).rect();
+                assert!(
+                    (lock.left() - expected.left()).abs() < 1.
+                        && dice.left() >= lock.right()
+                        && dice.right() <= width as f32,
+                    "{name} {lock:?} {dice:?} {expected:?}"
+                );
+            }
+        }
+        for page in [Page::Shape, Page::Output] {
+            h.state_mut().page = page;
+            h.run();
+            if let Some(dir) = std::env::var_os("CODETHREAD_TEST_IMAGES") {
+                let mut png = png::Encoder::new(
+                    std::fs::File::create(PathBuf::from(dir).join(format!(
+                        "{}-{width}.png",
+                        if page == Page::Shape {
+                            "shape"
+                        } else {
+                            "output"
+                        }
+                    )))
+                    .unwrap(),
+                    width,
+                    1240,
+                );
+                png.set_color(png::ColorType::Rgba);
+                png.write_header()
+                    .unwrap()
+                    .write_image_data(&h.render().unwrap())
+                    .unwrap();
+            }
+        }
+        let save = h.get_by_label("Save as default").rect();
+        let clear = h.get_by_label("Clear defaults").rect();
+        assert!(
+            (save.center().y - clear.center().y).abs() < 2.,
+            "{width} {save:?} {clear:?}"
+        );
+        h.get_by_label("Apply defaults").click();
+        h.run();
+        assert_eq!(h.state().scene.width, 3840);
+        assert_eq!(h.state().scene.visual.harmonic[0], -118.994);
+    }
+}
